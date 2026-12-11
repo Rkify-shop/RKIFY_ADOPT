@@ -4360,3 +4360,133 @@ if __name__ == "__main__":
 #|    app.router.add_post(a + "prize/delete", api_roulette_prize_delete)
 #|    app.router.add_get(a + "history", api_roulette_history)
 #|@@END
+#|@@FILE shopbot/roulette_bot.py
+#|"""Кнопки апгрейдера в Telegram-боті."""
+#|from aiogram import F, Router
+#|from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
+#|
+#|import config, roulette
+#|from services import esc
+#|
+#|rrouter = Router()
+#|
+#|
+#|def kb(rows): return InlineKeyboardMarkup(inline_keyboard=rows)
+#|
+#|
+#|def btn(text, cb=None, web=None):
+#|    if web: return InlineKeyboardButton(text=text, web_app=WebAppInfo(url=web))
+#|    return InlineKeyboardButton(text=text, callback_data=cb)
+#|
+#|
+#|@rrouter.callback_query(F.data == "roulette")
+#|async def cb_roulette(c: CallbackQuery, user: dict):
+#|    c_cfg = await roulette.cfg()
+#|    if c_cfg.get("enabled") != "1":
+#|        await c.answer("🎰 Апгрейдер тимчасово закритий адміном", show_alert=True); return
+#|    streak = await roulette.loss_streak(user["id"])
+#|    used = await roulette.spins_today(user["id"])
+#|    limit = int(c_cfg.get("daily_limit") or 0)
+#|    lines = ["🎰 <b>Апгрейдер / Колесо фортуни</b>", "",
+#|             f"Спроб сьогодні: <b>{used}</b>" + (f" / {limit}" if limit else ""),
+#|             f"Програшів поспіль: <b>{streak}</b>",
+#|             f"Гарантія після: <b>{c_cfg.get('pity_after', '0')}</b> програшів", "",
+#|             "Тисни «Крутити» — і хай щастить!"]
+#|    rows = [[btn("🎡 Крутити", "roulette_spin")]]
+#|    if config.WEBAPP_URL:
+#|        rows.append([btn("📱 Відкрити в міні-апці", web=config.WEBAPP_URL + "/#roulette")])
+#|    rows.append([btn("🏠 Меню", "menu")])
+#|    try: await c.message.edit_text("\n".join(lines), reply_markup=kb(rows))
+#|    except Exception: await c.message.answer("\n".join(lines), reply_markup=kb(rows))
+#|    await c.answer()
+#|
+#|
+#|@rrouter.callback_query(F.data == "roulette_spin")
+#|async def cb_roulette_spin(c: CallbackQuery, user: dict):
+#|    res = await roulette.spin(user["id"], user["lang"])
+#|    if not res.get("ok"):
+#|        msg = {"closed": "Апгрейдер закритий адміном", "daily_limit": "Ліміт спроб вичерпано",
+#|               "no_prizes": "Призи не налаштовані"}.get(res.get("error"), "Не вдалося крутити")
+#|        await c.answer(msg, show_alert=True); return
+#|    p = res["prize"]
+#|    if p["is_loss"]:
+#|        text = f"😢 Випало: <b>{esc(p['title'])}</b>\nСпробуй ще!"
+#|    else:
+#|        text = f"🎉 Випало: <b>{esc(p['title'])}</b>\nРідкість: <i>{esc(p['rarity'])}</i>"
+#|        if p["is_jackpot"]: text = "👑 <b>JACKPOT!</b>\n" + text
+#|    if res.get("pity_used"): text += "\n\n🛡 <i>Спрацювала гарантія (pity)</i>"
+#|    rows = [[btn("🎡 Ще раз", "roulette_spin")], [btn("🏠 Меню", "menu")]]
+#|    try: await c.message.edit_text(text, reply_markup=kb(rows))
+#|    except Exception: await c.message.answer(text, reply_markup=kb(rows))
+#|    await c.answer("Готово!")
+#|@@END
+#|@@FILE shopbot/admin_roulette.py
+#|"""API адмінки для апгрейдера (у т.ч. закрити/відкрити в будь-який момент)."""
+#|import json
+#|from aiohttp import web
+#|
+#|import db, roulette
+#|
+#|
+#|def j(data, status=200):
+#|    return web.json_response(data, status=status, dumps=lambda o: json.dumps(o, ensure_ascii=False))
+#|
+#|
+#|async def body(r):
+#|    try:
+#|        d = await r.json(); return d if isinstance(d, dict) else {}
+#|    except Exception: return {}
+#|
+#|
+#|async def api_cfg(r):
+#|    return j({"config": await roulette.cfg(), "stats": await roulette.stats()})
+#|
+#|
+#|async def api_cfg_save(r):
+#|    b = await body(r); v = b.get("values") or {}
+#|    await roulette.set_cfg(v)
+#|    await db.log(r["user"]["id"], "roulette_cfg", ", ".join(v.keys())[:200])
+#|    return j({"ok": True})
+#|
+#|
+#|async def api_close(r):
+#|    await roulette.set_cfg({"enabled": "0"})
+#|    await db.log(r["user"]["id"], "roulette_close", "admin")
+#|    return j({"ok": True})
+#|
+#|
+#|async def api_open(r):
+#|    await roulette.set_cfg({"enabled": "1"})
+#|    await db.log(r["user"]["id"], "roulette_open", "admin")
+#|    return j({"ok": True})
+#|
+#|
+#|async def api_prizes(r): return j(await roulette.prizes(active_only=False))
+#|
+#|
+#|async def api_prize_save(r):
+#|    return j({"ok": True, "id": await roulette.save_prize(await body(r))})
+#|
+#|
+#|async def api_prize_delete(r):
+#|    await roulette.delete_prize(int((await body(r)).get("id") or 0))
+#|    return j({"ok": True})
+#|
+#|
+#|async def api_history(r):
+#|    uid = r.query.get("user_id")
+#|    uid = int(uid) if uid and uid.isdigit() else None
+#|    return j(await roulette.history(uid, limit=200))
+#|
+#|
+#|def register(app):
+#|    a = "/api/admin/roulette/"
+#|    app.router.add_get(a + "config", api_cfg)
+#|    app.router.add_post(a + "config", api_cfg_save)
+#|    app.router.add_post(a + "close", api_close)
+#|    app.router.add_post(a + "open", api_open)
+#|    app.router.add_get(a + "prizes", api_prizes)
+#|    app.router.add_post(a + "prize", api_prize_save)
+#|    app.router.add_post(a + "prize/delete", api_prize_delete)
+#|    app.router.add_get(a + "history", api_history)
+#|@@END
