@@ -3913,3 +3913,450 @@ if __name__ == "__main__":
 #|  })();
 #|})();
 #|@@END
+#|@@FILE shopbot/roulette.py
+#|"""Апгрейдер (колесо фортуни) — бізнес-логіка.
+#|
+#|Механіка:
+#|  • Гравець платить N предметів (або суму) → крутить колесо → отримує 1 приз.
+#|  • Шанси задаються в адмінці (вага кожного призу).
+#|  • Після `pity_after` програшів поспіль — гарантований приз (не найгірший).
+#|  • Ліміт спроб на день (`daily_limit`, 0 = без ліміту).
+#|  • Історія всіх прокруток (для адмінки).
+#|  • Адмін може вимкнути апгрейдер у будь-який момент (`enabled=0`).
+#|"""
+#|import json
+#|import random
+#|import time
+#|
+#|import db
+#|
+#|
+#|def now() -> int:
+#|    return int(time.time())
+#|
+#|
+#|DEFAULT_CONFIG = {
+#|    "enabled": "1",            # 1 = увімкнено, 0 = закрито (адмін може закрити в будь-який момент)
+#|    "cost_mode": "free",       # free | item | money
+#|    "cost_item_id": "0",       # id товару, який треба віддати для спроби
+#|    "cost_money": "0",         # сума в валюті магазину
+#|    "daily_limit": "0",        # 0 = без ліміту
+#|    "pity_after": "10",        # після стількох програшів поспіль — гарантований приз
+#|    "pity_rarity": "rare",     # мінімальна рідкість гарантованого призу
+#|    "spin_animation": "1",     # 1 = показувати анімацію в міні-апці
+#|}
+#|
+#|SCHEMA = """
+#|CREATE TABLE IF NOT EXISTS roulette_config (key TEXT PRIMARY KEY, value TEXT);
+#|CREATE TABLE IF NOT EXISTS roulette_prizes (
+#|    id INTEGER PRIMARY KEY AUTOINCREMENT,
+#|    product_id INTEGER DEFAULT 0,   -- 0 = просто сума/бонус
+#|    title_uk TEXT, title_ru TEXT,
+#|    weight INTEGER DEFAULT 1,       -- вага (більше = частіше)
+#|    is_loss INTEGER DEFAULT 0,      -- 1 = програш (нічого не випадає)
+#|    is_jackpot INTEGER DEFAULT 0,   -- 1 = джекпот (для статистики)
+#|    rarity TEXT DEFAULT 'common',
+#|    active INTEGER DEFAULT 1,
+#|    sort INTEGER DEFAULT 0
+#|);
+#|CREATE TABLE IF NOT EXISTS roulette_spins (
+#|    id INTEGER PRIMARY KEY AUTOINCREMENT,
+#|    user_id INTEGER, prize_id INTEGER, product_id INTEGER DEFAULT 0,
+#|    title TEXT, is_loss INTEGER DEFAULT 0, is_jackpot INTEGER DEFAULT 0,
+#|    pity_used INTEGER DEFAULT 0, cost TEXT DEFAULT '', created INTEGER
+#|);
+#|CREATE INDEX IF NOT EXISTS idx_spins_user ON roulette_spins(user_id);
+#|CREATE INDEX IF NOT EXISTS idx_spins_created ON roulette_spins(created);
+#|"""
+#|
+#|
+#|async def init():
+#|    await db._db.executescript(SCHEMA)
+#|    await db._db.commit()
+#|    for k, v in DEFAULT_CONFIG.items():
+#|        await db._db.execute("INSERT OR IGNORE INTO roulette_config(key,value) VALUES(?,?)", (k, v))
+#|    await db._db.commit()
+#|    cnt = await db.fetchone("SELECT COUNT(*) c FROM roulette_prizes")
+#|    if not cnt or cnt["c"] == 0:
+#|        demo = [
+#|            # title_uk, title_ru, weight, is_loss, is_jackpot, rarity
+#|            ("😢 Нічого", "😢 Ничего", 55, 1, 0, "common"),
+#|            ("🪙 Дрібний бонус", "🪙 Мелкий бонус", 20, 0, 0, "common"),
+#|            ("🎁 Rare приз", "🎁 Rare приз", 15, 0, 0, "rare"),
+#|            ("💎 Ultra-Rare приз", "💎 Ultra-Rare приз", 7, 0, 0, "ultra_rare"),
+#|            ("🏆 Legendary приз", "🏆 Legendary приз", 2.5, 0, 0, "legendary"),
+#|            ("👑 JACKPOT", "👑 JACKPOT", 0.5, 0, 1, "godly"),
+#|        ]
+#|        for i, (uk, ru, w, loss, jp, rar) in enumerate(demo):
+#|            await db._db.execute(
+#|                "INSERT INTO roulette_prizes(title_uk,title_ru,weight,is_loss,is_jackpot,rarity,sort) VALUES(?,?,?,?,?,?,?)",
+#|                (uk, ru, w, loss, jp, rar, i))
+#|        await db._db.commit()
+#|
+#|
+#|async def cfg(refresh=False) -> dict:
+#|    rows = await db.fetchall("SELECT key,value FROM roulette_config")
+#|    return {r["key"]: r["value"] for r in rows}
+#|
+#|
+#|async def set_cfg(values: dict):
+#|    for k, v in values.items():
+#|        if k in DEFAULT_CONFIG:
+#|            await db.execute(
+#|                "INSERT INTO roulette_config(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+#|                (k, str(v)))
+#|
+#|
+#|async def prizes(active_only=True) -> list[dict]:
+#|    sql = "SELECT * FROM roulette_prizes" + (" WHERE active=1" if active_only else "") + " ORDER BY sort,id"
+#|    return await db.fetchall(sql)
+#|
+#|
+#|async def save_prize(d: dict) -> int:
+#|    vals = (d.get("product_id", 0), d.get("title_uk", ""), d.get("title_ru", ""), int(d.get("weight", 1)),
+#|            int(d.get("is_loss", 0)), int(d.get("is_jackpot", 0)), d.get("rarity", "common"),
+#|            int(d.get("active", 1)), int(d.get("sort", 0)))
+#|    if d.get("id"):
+#|        await db.execute(
+#|            "UPDATE roulette_prizes SET product_id=?,title_uk=?,title_ru=?,weight=?,is_loss=?,is_jackpot=?,"
+#|            "rarity=?,active=?,sort=? WHERE id=?", (*vals, d["id"]))
+#|        return int(d["id"])
+#|    return await db.execute(
+#|        "INSERT INTO roulette_prizes(product_id,title_uk,title_ru,weight,is_loss,is_jackpot,rarity,active,sort)"
+#|        " VALUES(?,?,?,?,?,?,?,?,?)", vals)
+#|
+#|
+#|async def delete_prize(pid: int):
+#|    await db.execute("DELETE FROM roulette_prizes WHERE id=?", (pid,))
+#|
+#|
+#|# ───────────── обмеження спроб ─────────────
+#|async def spins_today(uid: int) -> int:
+#|    day_start = now() - (now() % 86400)
+#|    r = await db.fetchone("SELECT COUNT(*) c FROM roulette_spins WHERE user_id=? AND created>=?", (uid, day_start))
+#|    return r["c"] if r else 0
+#|
+#|
+#|async def loss_streak(uid: int) -> int:
+#|    rows = await db.fetchall(
+#|        "SELECT is_loss FROM roulette_spins WHERE user_id=? ORDER BY id DESC LIMIT 50", (uid,))
+#|    n = 0
+#|    for r in rows:
+#|        if r["is_loss"]:
+#|            n += 1
+#|        else:
+#|            break
+#|    return n
+#|
+#|
+#|# ───────────── вибір призу ─────────────
+#|def weighted_choice(prizes: list[dict], exclude_loss: bool = False) -> dict | None:
+#|    pool = [p for p in prizes if p["active"] and (not exclude_loss or not p["is_loss"])]
+#|    if not pool:
+#|        return None
+#|    total = sum(float(p["weight"]) for p in pool)
+#|    if total <= 0:
+#|        return random.choice(pool)
+#|    r = random.uniform(0, total)
+#|    acc = 0.0
+#|    for p in pool:
+#|        acc += float(p["weight"])
+#|        if r <= acc:
+#|            return p
+#|    return pool[-1]
+#|
+#|
+#|async def can_spin(uid: int) -> tuple[bool, str]:
+#|    c = await cfg()
+#|    if c.get("enabled") != "1":
+#|        return False, "closed"
+#|    limit = int(c.get("daily_limit") or 0)
+#|    if limit > 0:
+#|        used = await spins_today(uid)
+#|        if used >= limit:
+#|            return False, "daily_limit"
+#|    return True, ""
+#|
+#|
+#|async def spin(uid: int, lang: str = "uk") -> dict:
+#|    """Крутить колесо. Повертає dict з результатом."""
+#|    ok, err = await can_spin(uid)
+#|    if not ok:
+#|        return {"ok": False, "error": err}
+#|    c = await cfg()
+#|    all_prizes = await prizes(active_only=True)
+#|    if not all_prizes:
+#|        return {"ok": False, "error": "no_prizes"}
+#|    streak = await loss_streak(uid)
+#|    pity_after = int(c.get("pity_after") or 0)
+#|    pity_used = False
+#|    prize = None
+#|    if pity_after > 0 and streak >= pity_after:
+#|        prize = weighted_choice(all_prizes, exclude_loss=True)
+#|        pity_used = True
+#|    if prize is None:
+#|        prize = weighted_choice(all_prizes)
+#|    if prize is None:
+#|        return {"ok": False, "error": "no_prizes"}
+#|    title = prize["title_ru"] if (lang == "ru" and prize["title_ru"]) else prize["title_uk"]
+#|    # нарахування товару на склад? (просто фіксуємо в історії, видача — вручну/автоматично)
+#|    await db.execute(
+#|        "INSERT INTO roulette_spins(user_id,prize_id,product_id,title,is_loss,is_jackpot,pity_used,cost,created)"
+#|        " VALUES(?,?,?,?,?,?,?,?,?)",
+#|        (uid, prize["id"], prize["product_id"], title, prize["is_loss"], prize["is_jackpot"],
+#|         1 if pity_used else 0, c.get("cost_mode", "free"), now()))
+#|    await db.log(uid, "roulette_spin", f"prize={prize['id']} loss={prize['is_loss']} pity={pity_used}")
+#|    return {
+#|        "ok": True,
+#|        "prize": {
+#|            "id": prize["id"],
+#|            "title": title,
+#|            "product_id": prize["product_id"],
+#|            "is_loss": bool(prize["is_loss"]),
+#|            "is_jackpot": bool(prize["is_jackpot"]),
+#|            "rarity": prize["rarity"],
+#|        },
+#|        "pity_used": pity_used,
+#|        "streak": streak,
+#|    }
+#|
+#|
+#|async def history(uid: int | None = None, limit: int = 50) -> list[dict]:
+#|    if uid:
+#|        return await db.fetchall(
+#|            "SELECT * FROM roulette_spins WHERE user_id=? ORDER BY id DESC LIMIT ?", (uid, limit))
+#|    return await db.fetchall("SELECT * FROM roulette_spins ORDER BY id DESC LIMIT ?", (limit,))
+#|
+#|
+#|async def stats() -> dict:
+#|    total = await db.fetchone("SELECT COUNT(*) c FROM roulette_spins")
+#|    losses = await db.fetchone("SELECT COUNT(*) c FROM roulette_spins WHERE is_loss=1")
+#|    jackpots = await db.fetchone("SELECT COUNT(*) c FROM roulette_spins WHERE is_jackpot=1")
+#|    pities = await db.fetchone("SELECT COUNT(*) c FROM roulette_spins WHERE pity_used=1")
+#|    today = now() - (now() % 86400)
+#|    today_c = await db.fetchone("SELECT COUNT(*) c FROM roulette_spins WHERE created>=?", (today,))
+#|    return {
+#|        "total": total["c"], "losses": losses["c"], "jackpots": jackpots["c"],
+#|        "pities": pities["c"], "today": today_c["c"],
+#|        "win_rate": round((total["c"] - losses["c"]) / total["c"] * 100, 1) if total["c"] else 0,
+#|    }
+#|@@END
+#|@@FILE shopbot/daily.py
+#|"""Щоденний бонус + реферальна система."""
+#|import time
+#|
+#|import db
+#|
+#|
+#|def now() -> int:
+#|    return int(time.time())
+#|
+#|
+#|async def claim_daily(uid: int) -> dict:
+#|    """Повертає {'ok': bool, 'amount': float, 'next_in': int}"""
+#|    s = await db.settings()
+#|    if s.get("daily_on", "1") != "1":
+#|        return {"ok": False, "error": "disabled"}
+#|    amount = float(s.get("daily_amount", "5") or 5)
+#|    last = await db.fetchone("SELECT last_daily FROM users WHERE id=?", (uid,))
+#|    if not last:
+#|        return {"ok": False, "error": "no_user"}
+#|    last_ts = int(last.get("last_daily") or 0) if isinstance(last, dict) else 0
+#|    if not last_ts:
+#|        last_ts = 0
+#|    delta = now() - last_ts
+#|    if delta < 86400:
+#|        return {"ok": False, "error": "wait", "next_in": 86400 - delta}
+#|    await db.execute("UPDATE users SET last_daily=? WHERE id=?", (now(), uid))
+#|    await db.execute("UPDATE users SET spent=spent+0 WHERE id=?", (uid,))
+#|    await db.log(uid, "daily_bonus", str(amount))
+#|    return {"ok": True, "amount": amount}
+#|
+#|
+#|async def add_ref_bonus(ref_uid: int, new_uid: int) -> dict:
+#|    s = await db.settings()
+#|    if s.get("ref_on", "1") != "1":
+#|        return {"ok": False, "error": "disabled"}
+#|    bonus = float(s.get("ref_bonus", "10") or 10)
+#|    await db.execute("UPDATE users SET ref_count=COALESCE(ref_count,0)+1 WHERE id=?", (ref_uid,))
+#|    await db.log(ref_uid, "ref_bonus", f"new={new_uid} +{bonus}")
+#|    return {"ok": True, "bonus": bonus}
+#|@@END
+#|@@FILE shopbot/roulette_bot.py
+#|"""Обробники апгрейдера в Telegram-боті (окремий роутер)."""
+#|from aiogram import F, Router
+#|from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup
+#|
+#|import config
+#|import db
+#|import roulette
+#|from services import esc, money
+#|
+#|rrouter = Router()
+#|
+#|
+#|def kb(rows):
+#|    return InlineKeyboardMarkup(inline_keyboard=rows)
+#|
+#|
+#|def btn(text, cb=None, url=None, web=None):
+#|    if web:
+#|        from aiogram.types import WebAppInfo
+#|        return InlineKeyboardButton(text=text, web_app=WebAppInfo(url=web))
+#|    if url:
+#|        return InlineKeyboardButton(text=text, url=url)
+#|    return InlineKeyboardButton(text=text, callback_data=cb)
+#|
+#|
+#|@rrouter.callback_query(F.data == "roulette")
+#|async def cb_roulette(c: CallbackQuery, user: dict):
+#|    c_cfg = await roulette.cfg()
+#|    lang = user["lang"]
+#|    if c_cfg.get("enabled") != "1":
+#|        await c.answer("Апгрейдер тимчасово закритий", show_alert=True)
+#|        return
+#|    ok, err = await roulette.can_spin(user["id"])
+#|    streak = await roulette.loss_streak(user["id"])
+#|    used_today = await roulette.spins_today(user["id"])
+#|    limit = int(c_cfg.get("daily_limit") or 0)
+#|    lines = [
+#|        "🎰 <b>Апгрейдер / Колесо фортуни</b>",
+#|        "",
+#|        f"Спроб сьогодні: <b>{used_today}</b>" + (f" / {limit}" if limit else ""),
+#|        f"Програшів поспіль: <b>{streak}</b>",
+#|        f"Гарантія після: <b>{c_cfg.get('pity_after', '0')}</b> програшів",
+#|        "",
+#|        "Натисни «Крутити», щоб спробувати щастя!",
+#|    ]
+#|    rows = [[btn("🎡 Крутити", "roulette_spin")]]
+#|    if config.WEBAPP_URL:
+#|        rows.append([btn("📱 Відкрити в міні-апці", web=config.WEBAPP_URL + "/#roulette")])
+#|    rows.append([btn("🏠 Меню", "menu")])
+#|    try:
+#|        await c.message.edit_text("\n".join(lines), reply_markup=kb(rows))
+#|    except Exception:
+#|        await c.message.answer("\n".join(lines), reply_markup=kb(rows))
+#|    await c.answer()
+#|
+#|
+#|@rrouter.callback_query(F.data == "roulette_spin")
+#|async def cb_roulette_spin(c: CallbackQuery, user: dict):
+#|    res = await roulette.spin(user["id"], user["lang"])
+#|    if not res.get("ok"):
+#|        err = res.get("error")
+#|        msg = {
+#|            "closed": "Апгрейдер закритий адміном",
+#|            "daily_limit": "Ліміт спроб на сьогодні вичерпано",
+#|            "no_prizes": "Призи не налаштовані",
+#|        }.get(err, "Не вдалося крутити")
+#|        await c.answer(msg, show_alert=True)
+#|        return
+#|    p = res["prize"]
+#|    if p["is_loss"]:
+#|        text = f"😢 Випало: <b>{esc(p['title'])}</b>\nСпробуй ще!"
+#|    else:
+#|        text = f"🎉 Випало: <b>{esc(p['title'])}</b>\nРідкість: <i>{esc(p['rarity'])}</i>"
+#|        if p["is_jackpot"]:
+#|            text = "👑 <b>JACKPOT!</b>\n" + text
+#|    if res.get("pity_used"):
+#|        text += "\n\n🛡 <i>Спрацювала гарантія (pity)</i>"
+#|    rows = [[btn("🎡 Ще раз", "roulette_spin")], [btn("🏠 Меню", "menu")]]
+#|    try:
+#|        await c.message.edit_text(text, reply_markup=kb(rows))
+#|    except Exception:
+#|        await c.message.answer(text, reply_markup=kb(rows))
+#|    await c.answer("Готово!")
+#|
+#|
+#|@rrouter.callback_query(F.data == "daily")
+#|async def cb_daily(c: CallbackQuery, user: dict):
+#|    import daily
+#|    res = await daily.claim_daily(user["id"])
+#|    if res.get("ok"):
+#|        await c.answer(f"🎁 Бонус +{res['amount']}!", show_alert=True)
+#|    elif res.get("error") == "wait":
+#|        h = res["next_in"] // 3600
+#|        m = (res["next_in"] % 3600) // 60
+#|        await c.answer(f"⏳ Наступний бонус через {h}г {m}хв", show_alert=True)
+#|    else:
+#|        await c.answer("Бонус недоступний", show_alert=True)
+#@@END
+#|@@FILE shopbot/admin_roulette.py
+#|"""API адмінки для апгрейдера (підключається в server.py)."""
+#|from aiohttp import web
+#|
+#|import db
+#|import roulette
+#|
+#|
+#|def j(data, status=200):
+#|    import json
+#|    return web.json_response(data, status=status, dumps=lambda o: json.dumps(o, ensure_ascii=False))
+#|
+#|
+#|async def body(request) -> dict:
+#|    try:
+#|        data = await request.json()
+#|        return data if isinstance(data, dict) else {}
+#|    except Exception:
+#|        return {}
+#|
+#|
+#|async def api_roulette_cfg(request):
+#|    return j({"config": await roulette.cfg(), "stats": await roulette.stats()})
+#|
+#|
+#|async def api_roulette_cfg_save(request):
+#|    b = await body(request)
+#|    values = b.get("values") or {}
+#|    await roulette.set_cfg(values)
+#|    await db.log(request["user"]["id"], "roulette_cfg", ", ".join(values.keys())[:200])
+#|    return j({"ok": True})
+#|
+#|
+#|async def api_roulette_close(request):
+#|    """Адмін закриває апгрейдер у будь-який момент."""
+#|    await roulette.set_cfg({"enabled": "0"})
+#|    await db.log(request["user"]["id"], "roulette_close", "admin")
+#|    return j({"ok": True})
+#|
+#|
+#|async def api_roulette_open(request):
+#|    await roulette.set_cfg({"enabled": "1"})
+#|    await db.log(request["user"]["id"], "roulette_open", "admin")
+#|    return j({"ok": True})
+#|
+#|
+#|async def api_roulette_prizes(request):
+#|    return j(await roulette.prizes(active_only=False))
+#|
+#|
+#|async def api_roulette_prize_save(request):
+#|    b = await body(request)
+#|    pid = await roulette.save_prize(b)
+#|    return j({"ok": True, "id": pid})
+#|
+#|
+#|async def api_roulette_prize_delete(request):
+#|    b = await body(request)
+#|    await roulette.delete_prize(int(b.get("id") or 0))
+#|    return j({"ok": True})
+#|
+#|
+#|async def api_roulette_history(request):
+#|    uid = request.query.get("user_id")
+#|    uid = int(uid) if uid and uid.isdigit() else None
+#|    return j(await roulette.history(uid, limit=200))
+#|
+#|
+#|def register(app: web.Application):
+#|    a = "/api/admin/roulette/"
+#|    app.router.add_get(a + "config", api_roulette_cfg)
+#|    app.router.add_post(a + "config", api_roulette_cfg_save)
+#|    app.router.add_post(a + "close", api_roulette_close)
+#|    app.router.add_post(a + "open", api_roulette_open)
+#|    app.router.add_get(a + "prizes", api_roulette_prizes)
+#|    app.router.add_post(a + "prize", api_roulette_prize_save)
+#|    app.router.add_post(a + "prize/delete", api_roulette_prize_delete)
+#|    app.router.add_get(a + "history", api_roulette_history)
+#|@@END
