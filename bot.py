@@ -1,27 +1,30 @@
 # -*- coding: utf-8 -*-
 """
-Adopt Me & MM2 Shop — Telegram-бот + Mini App + адмінка (весь проєкт в одному файлі).
+Adopt Me & MM2 Shop — Telegram-бот + Mini App + адмінка + апгрейдер (весь проєкт в одному файлі).
 
-Це самодостатній bot.py: при першому запуску він сам розпаковує всі файли проєкту
-в папку shopbot/ (поруч із ним) і запускає бота. Наступні запуски просто стартують бота.
-Свої правки в shopbot/ та базу data/ він НЕ перезаписує.
+Це самодостатній bot.py: при запуску сам розпаковує файли проєкту в папку shopbot/ (поруч із ним) і запускає бота.
+Нова версія файлу автоматично оновлює код у shopbot/ (старі файли копіюються в shopbot/_backup/), а базу data/ і .env НЕ чіпає.
 
-Потрібні змінні середовища (або файл shopbot/.env):
-  BOT_TOKEN, ADMIN_ID, WEBAPP_URL (HTTPS), PORT (необов'язково)
-Залежності: див. requirements.txt
+Змінні середовища (або shopbot/.env): BOT_TOKEN, ADMIN_ID, WEBAPP_URL (HTTPS), PORT (необов'язково)
+Залежності: aiogram>=3.13,<4  aiohttp>=3.9  aiosqlite>=0.20
 Запуск: python bot.py
 """
 import os
 import runpy
+import shutil
 import sys
 from pathlib import Path
 
+VERSION = "2026-12-12.3"
 ROOT = Path(__file__).resolve().parent
 APP = ROOT / "shopbot"
 P = "#|"
 
 
 def extract():
+    stamp = APP / ".bundle_version"
+    old = stamp.read_text(encoding="utf-8").strip() if stamp.exists() else ""
+    upgrade = APP.exists() and old != VERSION
     lines = Path(__file__).read_text(encoding="utf-8").splitlines()
     cur, buf, n = None, [], 0
     for ln in lines:
@@ -32,20 +35,27 @@ def extract():
             cur, buf = body[7:].strip(), []
         elif cur is not None and body == "@@END":
             p = ROOT / cur
-            if not p.exists():
+            if not p.exists() or upgrade:
                 p.parent.mkdir(parents=True, exist_ok=True)
+                if p.exists():
+                    bak = APP / "_backup" / (old or "old") / p.relative_to(APP)
+                    bak.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(p, bak)
                 p.write_text("\n".join(buf) + "\n", encoding="utf-8")
                 n += 1
             cur = None
         elif cur is not None:
             buf.append(body)
+    APP.mkdir(parents=True, exist_ok=True)
+    stamp.write_text(VERSION, encoding="utf-8")
     return n
 
 
 def main():
-    if not (APP / "bot.py").exists():
-        print("Перший запуск: розпаковую файли проєкту...")
-        print("Створено файлів:", extract())
+    stamp = APP / ".bundle_version"
+    if not (APP / "bot.py").exists() or not stamp.exists() or stamp.read_text(encoding="utf-8").strip() != VERSION:
+        print("Розпаковую/оновлюю файли проєкту...")
+        print("Записано файлів:", extract())
     os.chdir(APP)
     sys.path.insert(0, str(APP))
     runpy.run_path(str(APP / "bot.py"), run_name="__main__")
@@ -107,6 +117,21 @@ if __name__ == "__main__":
 #|- Фото краще завантажувати через адмінку (кнопка ⬆) — вони зберігаються в `data/uploads`.
 #|- `DEV=1` вимикає перевірку Telegram initData — лише для локальних тестів, на сервері тримай `DEV=0`.
 #|- Демо-товари та ціни в `seed.py` — приклад, зміни їх в адмінці.
+#|
+#|## Апгрейдер (колесо)
+#|- Вкладка «Апгрейд» у міні-апці: обираєш предмети з інвентаря + дорожчу ціль → крутиться колесо.
+#|- Шанс = ставка / ціна цілі × (1 − комісія). Комісія, макс. шанс, множники, ліміт на добу, 18+ — в адмінці (🎰 Апгрейдер). Чим більша комісія, тим складніше виграти; показаний шанс = реальний.
+#|- Provably fair: хеш seed показується до гри, seed розкривається після — результат можна перевірити.
+#|- Закрити/відкрити в будь-який момент: адмінка → 🎰 Апгрейдер, кнопка в /admin у боті, або `/upgrader off` / `/upgrader on`.
+#|- Інвентар поповнюється: покупкою з галочкою «в інвентар», виграшем, або адмін видає (`/grant user_id product_id` чи адмінка). Виграні предмети можна вивести в гру — тобі приходить запит з кнопкою «Передано».
+#|- Фото петів завантажуєш у адмінці (Товари → ✏️ → ⬆) — у колесі й інвентарі вони показуються автоматично.
+#|
+#|## Обовʼязкова підписка
+#|Адмінка → ⚙️ Магазин: перемикач «Обовʼязкова підписка» + список каналів/ботів (назва, посилання, chat_id). Канали з chat_id перевіряються через Telegram
+#|(бот має бути адміном каналу), боти/посилання без chat_id — кнопкою «Підтвердити». Поки умови не виконані, бот і міні-апка не пускають користувача.
+#|
+#|## Відгуки
+#|Після статусу «Видано» клієнт отримує кнопки ⭐1–5, потім може написати текст або пропустити. На одне замовлення — один відгук.
 #|@@END
 #|@@FILE shopbot/config.py
 #|"""Налаштування проєкту. Значення беруться зі змінних середовища або з файлу .env"""
@@ -156,7 +181,7 @@ if __name__ == "__main__":
 #|CREATE TABLE IF NOT EXISTS users (
 #|    id INTEGER PRIMARY KEY, username TEXT, first_name TEXT, lang TEXT DEFAULT 'uk',
 #|    joined INTEGER, last_seen INTEGER, banned INTEGER DEFAULT 0,
-#|    orders_count INTEGER DEFAULT 0, spent REAL DEFAULT 0, ref_by INTEGER, roblox_nick TEXT DEFAULT ''
+#|    orders_count INTEGER DEFAULT 0, spent REAL DEFAULT 0, ref_by INTEGER, roblox_nick TEXT DEFAULT '', upg_ok INTEGER DEFAULT 0, upg_banned INTEGER DEFAULT 0, sub_confirmed INTEGER DEFAULT 0
 #|);
 #|CREATE TABLE IF NOT EXISTS products (
 #|    id INTEGER PRIMARY KEY AUTOINCREMENT, game TEXT, category TEXT, name TEXT,
@@ -172,7 +197,7 @@ if __name__ == "__main__":
 #|    id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, items TEXT, subtotal REAL, discount REAL,
 #|    total REAL, promo TEXT DEFAULT '', status TEXT DEFAULT 'new', payment_id INTEGER, payment_title TEXT DEFAULT '',
 #|    roblox_nick TEXT DEFAULT '', comment TEXT DEFAULT '', receipt TEXT DEFAULT '', source TEXT DEFAULT 'bot',
-#|    created INTEGER, updated INTEGER, admin_note TEXT DEFAULT ''
+#|    created INTEGER, updated INTEGER, admin_note TEXT DEFAULT '', to_inv INTEGER DEFAULT 0
 #|);
 #|CREATE TABLE IF NOT EXISTS payments (
 #|    id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, details TEXT, note TEXT DEFAULT '',
@@ -191,6 +216,18 @@ if __name__ == "__main__":
 #|    rating INTEGER, text TEXT, created INTEGER, visible INTEGER DEFAULT 1
 #|);
 #|CREATE TABLE IF NOT EXISTS logs (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, actor INTEGER, action TEXT, details TEXT);
+#|CREATE TABLE IF NOT EXISTS inventory (
+#|    id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, product_id INTEGER, name TEXT, photo TEXT DEFAULT '',
+#|    game TEXT DEFAULT '', value REAL DEFAULT 0, status TEXT DEFAULT 'owned', source TEXT DEFAULT '',
+#|    nick TEXT DEFAULT '', created INTEGER, updated INTEGER
+#|);
+#|CREATE TABLE IF NOT EXISTS upgrades (
+#|    id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, stake TEXT, stake_value REAL, target_id INTEGER,
+#|    target_name TEXT, target_value REAL, chance REAL, roll REAL, win INTEGER, server_seed TEXT, seed_hash TEXT,
+#|    client_seed TEXT, nonce INTEGER, created INTEGER
+#|);
+#|CREATE INDEX IF NOT EXISTS idx_inv_user ON inventory(user_id, status);
+#|CREATE INDEX IF NOT EXISTS idx_upg_user ON upgrades(user_id, created);
 #|CREATE INDEX IF NOT EXISTS idx_products_game ON products(game, active);
 #|CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id);
 #|CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
@@ -211,6 +248,7 @@ if __name__ == "__main__":
 #|    await _db.execute("PRAGMA foreign_keys=ON")
 #|    await _db.executescript(SCHEMA)
 #|    await _db.commit()
+#|    await _migrate()
 #|    await _seed()
 #|
 #|
@@ -234,6 +272,24 @@ if __name__ == "__main__":
 #|    cur = await _db.execute(sql, params)
 #|    await _db.commit()
 #|    return cur.lastrowid
+#|
+#|
+#|async def _migrate():
+#|    """Додає нові колонки до баз, створених старою версією."""
+#|    for table, col, ddl in (("orders", "to_inv", "INTEGER DEFAULT 0"), ("users", "upg_ok", "INTEGER DEFAULT 0"),
+#|                            ("users", "upg_banned", "INTEGER DEFAULT 0"),
+#|                            ("users", "sub_confirmed", "INTEGER DEFAULT 0")):
+#|        cols = {r["name"] for r in await fetchall(f"PRAGMA table_info({table})")}
+#|        if col not in cols:
+#|            await _db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+#|    await _db.commit()
+#|
+#|
+#|async def execute_rc(sql, params=()):
+#|    """Виконує запит і повертає кількість змінених рядків."""
+#|    cur = await _db.execute(sql, params)
+#|    await _db.commit()
+#|    return cur.rowcount
 #|
 #|
 #|async def _seed():
@@ -356,11 +412,18 @@ if __name__ == "__main__":
 #|
 #|
 #|async def all_user_ids(lang=None):
+#|    return [r["id"] for r in await all_users_langs(lang)]
+#|
+#|
+#|async def all_users_langs(lang=None):
+#|    """Один запит: id та мова всіх не заблокованих користувачів."""
 #|    if lang:
-#|        rows = await fetchall("SELECT id FROM users WHERE banned=0 AND lang=?", (lang,))
-#|    else:
-#|        rows = await fetchall("SELECT id FROM users WHERE banned=0")
-#|    return [r["id"] for r in rows]
+#|        return await fetchall("SELECT id, lang FROM users WHERE banned=0 AND lang=?", (lang,))
+#|    return await fetchall("SELECT id, lang FROM users WHERE banned=0")
+#|
+#|
+#|async def set_sub_confirmed(uid, v=1):
+#|    await execute("UPDATE users SET sub_confirmed=? WHERE id=?", (1 if v else 0, uid))
 #|
 #|
 #|# ───────────── товари ─────────────
@@ -427,6 +490,17 @@ if __name__ == "__main__":
 #|    await execute("DELETE FROM favs WHERE product_id=?", (pid,))
 #|
 #|
+#|async def reserve_stock(pid, qty) -> bool:
+#|    """Атомарно списує склад. Безліміт (stock<0) не чіпає. False, якщо не вистачає."""
+#|    n = await execute_rc("UPDATE products SET stock=CASE WHEN stock<0 THEN stock ELSE stock-? END WHERE id=? AND (stock<0 OR stock>=?)",
+#|                         (qty, pid, qty))
+#|    return n == 1
+#|
+#|
+#|async def release_stock(pid, qty):
+#|    await execute("UPDATE products SET stock=stock+? WHERE id=? AND stock>=0", (qty, pid))
+#|
+#|
 #|async def add_view(pid):
 #|    await execute("UPDATE products SET views=views+1 WHERE id=?", (pid,))
 #|
@@ -470,13 +544,13 @@ if __name__ == "__main__":
 #|
 #|
 #|# ───────────── замовлення ─────────────
-#|async def create_order_row(uid, items, subtotal, discount, total, promo, payment, nick, comment, source) -> int:
+#|async def create_order_row(uid, items, subtotal, discount, total, promo, payment, nick, comment, source, to_inv=0) -> int:
 #|    ts = now()
 #|    return await execute(
-#|        "INSERT INTO orders(user_id,items,subtotal,discount,total,promo,status,payment_id,payment_title,roblox_nick,comment,source,created,updated)"
-#|        " VALUES(?,?,?,?,?,?,'new',?,?,?,?,?,?,?)",
+#|        "INSERT INTO orders(user_id,items,subtotal,discount,total,promo,status,payment_id,payment_title,roblox_nick,comment,source,created,updated,to_inv)"
+#|        " VALUES(?,?,?,?,?,?,'new',?,?,?,?,?,?,?,?)",
 #|        (uid, json.dumps(items, ensure_ascii=False), subtotal, discount, total, promo or "",
-#|         payment["id"], payment["title"], nick, comment or "", source, ts, ts))
+#|         payment["id"], payment["title"], nick, comment or "", source, ts, ts, int(to_inv)))
 #|
 #|
 #|async def get_order(oid):
@@ -564,6 +638,21 @@ if __name__ == "__main__":
 #|    await execute("DELETE FROM promos WHERE code=?", (code,))
 #|
 #|
+#|async def consume_promo(code) -> bool:
+#|    """Атомарно використовує промокод (uses_left<0 = безліміт)."""
+#|    n = await execute_rc(
+#|        "UPDATE promos SET uses_left=CASE WHEN uses_left<0 THEN uses_left ELSE uses_left-1 END "
+#|        "WHERE code=? COLLATE NOCASE AND active=1 AND (uses_left<0 OR uses_left>0)", (code,))
+#|    if n == 1:
+#|        await execute("UPDATE promos SET active=0 WHERE code=? COLLATE NOCASE AND uses_left=0", (code,))
+#|    return n == 1
+#|
+#|
+#|async def refund_promo(code):
+#|    await execute("UPDATE promos SET uses_left=uses_left+1, active=CASE WHEN uses_left=0 THEN 1 ELSE active END "
+#|                  "WHERE code=? COLLATE NOCASE AND uses_left>=0", (code,))
+#|
+#|
 #|async def use_promo(code):
 #|    await execute("UPDATE promos SET uses_left=uses_left-1 WHERE code=? AND uses_left>0", (code,))
 #|    await execute("UPDATE promos SET active=0 WHERE code=? AND uses_left=0", (code,))
@@ -605,6 +694,10 @@ if __name__ == "__main__":
 #|        (*args, limit))
 #|
 #|
+#|async def review_exists(order_id) -> bool:
+#|    return bool(await fetchone("SELECT 1 FROM reviews WHERE order_id=?", (order_id,)))
+#|
+#|
 #|async def review_toggle(rid):
 #|    await execute("UPDATE reviews SET visible=1-visible WHERE id=?", (rid,))
 #|
@@ -642,14 +735,103 @@ if __name__ == "__main__":
 #|        days.append({"orders": r["c"], "sum": r["s"]})
 #|    s["days"] = days
 #|    return s
+#|
+#|
+#|# ───────────── інвентар та апгрейдер ─────────────
+#|async def inv_add(uid, p: dict, source="") -> int:
+#|    ts = now()
+#|    return await execute(
+#|        "INSERT INTO inventory(user_id,product_id,name,photo,game,value,status,source,created,updated) VALUES(?,?,?,?,?,?,'owned',?,?,?)",
+#|        (uid, p.get("id"), p.get("name"), p.get("photo", ""), p.get("game", ""), float(p.get("value", p.get("price", 0))), source, ts, ts))
+#|
+#|
+#|async def inv_list(uid, statuses=("owned", "claim")):
+#|    ph = ",".join("?" * len(statuses))
+#|    return await fetchall(f"SELECT * FROM inventory WHERE user_id=? AND status IN ({ph}) ORDER BY value DESC, id DESC", (uid, *statuses))
+#|
+#|
+#|async def inv_get(ids, uid, status="owned"):
+#|    if not ids:
+#|        return []
+#|    ph = ",".join("?" * len(ids))
+#|    return await fetchall(f"SELECT * FROM inventory WHERE id IN ({ph}) AND user_id=? AND status=?", (*ids, uid, status))
+#|
+#|
+#|async def inv_one(iid):
+#|    return await fetchone("SELECT * FROM inventory WHERE id=?", (iid,))
+#|
+#|
+#|async def inv_move(iid, frm, to, uid=None, nick=None):
+#|    sql, args = "UPDATE inventory SET status=?, updated=?", [to, now()]
+#|    if nick is not None:
+#|        sql += ", nick=?"; args.append(nick)
+#|    sql += " WHERE id=? AND status=?"; args += [iid, frm]
+#|    if uid is not None:
+#|        sql += " AND user_id=?"; args.append(uid)
+#|    return await execute_rc(sql, args)
+#|
+#|
+#|async def upg_insert(d: dict) -> int:
+#|    return await execute(
+#|        "INSERT INTO upgrades(user_id,stake,stake_value,target_id,target_name,target_value,chance,roll,win,server_seed,seed_hash,client_seed,nonce,created)"
+#|        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+#|        (d["user_id"], d["stake"], d["stake_value"], d["target_id"], d["target_name"], d["target_value"], d["chance"], d["roll"],
+#|         int(d["win"]), d["server_seed"], d["seed_hash"], d["client_seed"], d["nonce"], now()))
+#|
+#|
+#|async def upg_count(uid, since=0):
+#|    return (await fetchone("SELECT COUNT(*) c FROM upgrades WHERE user_id=? AND created>=?", (uid, since)))["c"]
+#|
+#|
+#|async def upg_history(uid, limit=30):
+#|    return await fetchall("SELECT * FROM upgrades WHERE user_id=? ORDER BY id DESC LIMIT ?", (uid, limit))
+#|
+#|
+#|async def upg_feed(limit=15):
+#|    return await fetchall("SELECT u.*, us.first_name FROM upgrades u LEFT JOIN users us ON us.id=u.user_id ORDER BY u.id DESC LIMIT ?", (limit,))
+#|
+#|
+#|async def upg_top(limit=10):
+#|    return await fetchall(
+#|        "SELECT u.*, us.first_name FROM upgrades u LEFT JOIN users us ON us.id=u.user_id WHERE u.win=1 ORDER BY u.target_value DESC LIMIT ?", (limit,))
+#|
+#|
+#|async def upg_user_stats(uid):
+#|    r = await fetchone("SELECT COUNT(*) n, COALESCE(SUM(win),0) w, COALESCE(SUM(stake_value),0) st, COALESCE(SUM(CASE WHEN win=1 THEN target_value ELSE 0 END),0) won FROM upgrades WHERE user_id=?", (uid,))
+#|    return r
+#|
+#|
+#|async def upg_admin_stats():
+#|    r = await fetchone("SELECT COUNT(*) n, COALESCE(SUM(win),0) w, COALESCE(SUM(stake_value),0) staked, COALESCE(SUM(CASE WHEN win=1 THEN target_value ELSE 0 END),0) paid FROM upgrades")
+#|    r["claims"] = (await fetchone("SELECT COUNT(*) c FROM inventory WHERE status='claim'"))["c"]
+#|    return r
+#|
+#|
+#|async def upg_admin_history(limit=60):
+#|    return await fetchall("SELECT u.*, us.first_name, us.username FROM upgrades u LEFT JOIN users us ON us.id=u.user_id ORDER BY u.id DESC LIMIT ?", (limit,))
+#|
+#|
+#|async def inv_claims():
+#|    return await fetchall("SELECT i.*, us.first_name, us.username FROM inventory i LEFT JOIN users us ON us.id=i.user_id WHERE i.status='claim' ORDER BY i.updated")
+#|
+#|
+#|async def set_upg_ok(uid):
+#|    await execute("UPDATE users SET upg_ok=1 WHERE id=?", (uid,))
+#|
+#|
+#|async def set_upg_banned(uid, v):
+#|    await execute("UPDATE users SET upg_banned=? WHERE id=?", (1 if v else 0, uid))
 #|@@END
 #|@@FILE shopbot/services.py
 #|"""Бізнес-логіка, спільна для бота та веб-API: замовлення, ціни, сповіщення, розсилка."""
 #|import asyncio
 #|import html
+#|import json
 #|import logging
+#|import time
 #|
 #|from aiogram import Bot
+#|from aiogram.exceptions import TelegramRetryAfter
 #|from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 #|
 #|import config
@@ -704,7 +886,7 @@ if __name__ == "__main__":
 #|
 #|# ───────────── створення замовлення ─────────────
 #|async def create_order(bot: Bot, user: dict, nick: str, payment_id: int, promo_code: str = "",
-#|                       comment: str = "", source: str = "bot"):
+#|                       comment: str = "", source: str = "bot", to_inv: int = 0):
 #|    """Створює замовлення з кошика користувача. Повертає (order, error_key)."""
 #|    s = await db.settings()
 #|    if s.get("shop_open") != "1":
@@ -726,12 +908,28 @@ if __name__ == "__main__":
 #|        return None, "min_order_err"
 #|    items = [{"id": r["id"], "name": r["name"], "game": r["game"], "qty": r["qty"], "price": r["price"],
 #|              "variant": r["variant"], "fly": r["fly"], "ride": r["ride"]} for r in rows]
-#|    oid = await db.create_order_row(user["id"], items, totals["subtotal"], totals["discount"], totals["total"],
-#|                                    totals["promo"], pay, nick, comment, source)
+#|    # атомарне резервування складу: два одночасні замовлення не загонять stock у мінус
+#|    reserved = []
 #|    for r in rows:
-#|        await db.change_stock(r["id"], -r["qty"])
-#|    if totals["promo"]:
-#|        await db.use_promo(totals["promo"])
+#|        if await db.reserve_stock(r["id"], r["qty"]):
+#|            reserved.append(r)
+#|        else:
+#|            for x in reserved:
+#|                await db.release_stock(x["id"], x["qty"])
+#|            return None, "stock_err"
+#|    if totals["promo"] and not await db.consume_promo(totals["promo"]):
+#|        for x in reserved:
+#|            await db.release_stock(x["id"], x["qty"])
+#|        return None, "promo_bad"
+#|    try:
+#|        oid = await db.create_order_row(user["id"], items, totals["subtotal"], totals["discount"], totals["total"],
+#|                                        totals["promo"], pay, nick, comment, source, 1 if (to_inv and s.get("upg_on") == "1") else 0)
+#|    except Exception:
+#|        for x in reserved:
+#|            await db.release_stock(x["id"], x["qty"])
+#|        if totals["promo"]:
+#|            await db.refund_promo(totals["promo"])
+#|        raise
 #|    await db.cart_clear(user["id"])
 #|    await db.set_nick(user["id"], nick)
 #|    order = await db.get_order(oid)
@@ -790,7 +988,7 @@ if __name__ == "__main__":
 #|        text += f"\n💬 {esc(order['comment'])}"
 #|    if order["promo"]:
 #|        text += f"\n🏷 {esc(order['promo'])}"
-#|    text += f"\n📲 {order['source']}"
+#|    text += f"\n📲 {order['source']}" + ("\n📥 В інвентар (апгрейдер)" if order.get("to_inv") else "")
 #|    if extra:
 #|        text += f"\n{extra}"
 #|    try:
@@ -826,42 +1024,70 @@ if __name__ == "__main__":
 #|        return order, None
 #|    paid_states = ("paid", "done")
 #|    dead_states = ("rejected", "cancelled")
-#|    # склад
+#|    # повернення з відхиленого/скасованого: спершу атомарно резервуємо склад і промокод
+#|    reserved = []
+#|    promo_taken = False
+#|    if old in dead_states and new not in dead_states:
+#|        for it in order["items"]:
+#|            if await db.reserve_stock(it["id"], it["qty"]):
+#|                reserved.append(it)
+#|            else:
+#|                for x in reserved:
+#|                    await db.release_stock(x["id"], x["qty"])
+#|                return order, "stock_err"
+#|        if order["promo"]:
+#|            promo_taken = await db.consume_promo(order["promo"])
+#|    # CAS: статус змінюється лише якщо його ще ніхто не змінив (захист від подвійного кліку)
+#|    if await db.execute_rc("UPDATE orders SET status=?, updated=? WHERE id=? AND status=?", (new, db.now(), oid, old)) != 1:
+#|        for x in reserved:
+#|            await db.release_stock(x["id"], x["qty"])
+#|        if promo_taken:
+#|            await db.refund_promo(order["promo"])
+#|        return await db.get_order(oid), "conflict"
 #|    if new in dead_states and old not in dead_states:
 #|        for it in order["items"]:
-#|            await db.change_stock(it["id"], it["qty"])
+#|            await db.release_stock(it["id"], it["qty"])
+#|        if order["promo"]:
+#|            await db.refund_promo(order["promo"])
 #|        if old in paid_states:
 #|            for it in order["items"]:
 #|                await db.execute("UPDATE products SET sold=MAX(0,sold-?) WHERE id=?", (it["qty"], it["id"]))
 #|            await db.execute("UPDATE users SET orders_count=MAX(0,orders_count-1), spent=MAX(0,spent-?) WHERE id=?",
 #|                             (order["total"], order["user_id"]))
 #|    if new in paid_states and old not in paid_states:
-#|        if old in dead_states:  # повернули з відхилених — забираємо зі складу знову
-#|            for it in order["items"]:
-#|                await db.change_stock(it["id"], -it["qty"])
 #|        for it in order["items"]:
 #|            await db.execute("UPDATE products SET sold=sold+? WHERE id=?", (it["qty"], it["id"]))
 #|        await db.execute("UPDATE users SET orders_count=orders_count+1, spent=spent+? WHERE id=?",
 #|                         (order["total"], order["user_id"]))
-#|    fields = {"status": new}
 #|    if note:
-#|        fields["admin_note"] = note
-#|    await db.update_order(oid, **fields)
+#|        await db.update_order(oid, admin_note=note)
 #|    await db.log(actor, "order_status", f"#{oid} {old}->{new}")
 #|    order = await db.get_order(oid)
 #|    # повідомлення клієнту
 #|    user = await db.get_user(order["user_id"]) or {}
 #|    lang = user.get("lang", "uk")
-#|    msg = None
-#|    if new == "paid":
+#|    msg, markup = None, None
+#|    if new == "paid" and old not in paid_states and order.get("to_inv"):
+#|        for it in order["items"]:
+#|            p = await db.get_product(it["id"]) or {}
+#|            for _ in range(int(it["qty"])):
+#|                await db.inv_add(order["user_id"], {"id": it["id"], "name": it["name"], "photo": p.get("photo", ""),
+#|                                                    "game": it.get("game", ""), "value": it["price"]}, f"order#{oid}")
+#|        await db.update_order(oid, status="done")
+#|        order = await db.get_order(oid)
+#|        msg = await db.t("bot_inv_deposited", lang, id=oid)
+#|    elif new == "paid":
 #|        msg = await db.t("bot_order_confirmed", lang, id=oid, nick=esc(order["roblox_nick"]))
 #|    elif new == "done":
 #|        msg = await db.t("bot_order_done", lang, id=oid)
+#|        if not await db.review_exists(oid):
+#|            markup = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=f"⭐ {i}", callback_data=f"rate:{oid}:{i}")
+#|                                                           for i in range(1, 6)]])
 #|    elif new == "rejected":
-#|        msg = await db.t("bot_order_rejected", lang, id=oid, note=esc(note))
+#|        msg = await db.t("bot_order_rejected", lang, id=oid, note=(" " + esc(note)) if note else "")
 #|    if msg:
 #|        try:
-#|            await bot.send_message(order["user_id"], msg)
+#|            await bot.send_message(order["user_id"], msg, reply_markup=markup)
 #|        except Exception as e:
 #|            log.warning("notify user failed: %s", e)
 #|    return order, None
@@ -888,25 +1114,227 @@ if __name__ == "__main__":
 #|
 #|
 #|async def broadcast(bot: Bot, text_uk: str, text_ru: str = "", only_lang: str | None = None, photo: str = "") -> dict:
-#|    """Розсилка всім користувачам. Текст підбирається за мовою користувача."""
-#|    ids = await db.all_user_ids(only_lang)
+#|    """Розсилка всім користувачам. Текст підбирається за мовою (id+lang одним запитом)."""
+#|    users = await db.all_users_langs(only_lang)
 #|    ok = fail = 0
-#|    for uid in ids:
-#|        u = await db.get_user(uid)
-#|        text = (text_ru if (u and u["lang"] == "ru" and text_ru) else text_uk)
-#|        try:
-#|            if photo:
-#|                await bot.send_photo(uid, photo, caption=text)
-#|            else:
-#|                await bot.send_message(uid, text)
-#|            ok += 1
-#|        except Exception:
+#|    for u in users:
+#|        text = text_ru if (u["lang"] == "ru" and text_ru) else text_uk
+#|        for _ in range(3):
+#|            try:
+#|                if photo:
+#|                    await bot.send_photo(u["id"], photo, caption=text)
+#|                else:
+#|                    await bot.send_message(u["id"], text)
+#|                ok += 1
+#|                break
+#|            except TelegramRetryAfter as e:
+#|                await asyncio.sleep(float(e.retry_after) + 0.5)
+#|            except Exception:
+#|                fail += 1
+#|                break
+#|        else:
 #|            fail += 1
 #|        await asyncio.sleep(0.05)
-#|    result = {"ok": ok, "fail": fail, "total": len(ids), "ts": db.now()}
-#|    import json
+#|    result = {"ok": ok, "fail": fail, "total": len(users), "ts": db.now()}
 #|    await db.set_settings({"last_broadcast": json.dumps(result)})
 #|    return result
+#|
+#|
+#|# ───────────── обовʼязкова підписка ─────────────
+#|_sub_cache: dict[int, float] = {}
+#|
+#|
+#|async def sub_channels() -> list[dict]:
+#|    s = await db.settings()
+#|    if s.get("sub_check_on") != "1":
+#|        return []
+#|    try:
+#|        data = json.loads(s.get("sub_channels") or "[]")
+#|    except ValueError:
+#|        return []
+#|    return [c for c in data if isinstance(c, dict) and c.get("url")] if isinstance(data, list) else []
+#|
+#|
+#|async def sub_missing(bot: Bot, user: dict) -> list[dict]:
+#|    """Канали/боти, умови яких користувач ще не виконав. Порожній список = доступ дозволено."""
+#|    chans = await sub_channels()
+#|    if not chans or (config.ADMIN_ID and user["id"] == config.ADMIN_ID):
+#|        return []
+#|    if _sub_cache.get(user["id"], 0) > time.time():
+#|        return []
+#|    confirmed = bool(user.get("sub_confirmed"))
+#|    missing = []
+#|    for c in chans:
+#|        chat_id = str(c.get("chat_id") or "").strip()
+#|        if chat_id:
+#|            try:
+#|                m = await bot.get_chat_member(chat_id, user["id"])
+#|                if getattr(m.status, "value", m.status) in ("member", "administrator", "creator"):
+#|                    continue
+#|                missing.append(c)
+#|                continue
+#|            except Exception as e:      # бот не має доступу до чату — покладаємось на підтвердження кнопкою
+#|                log.warning("get_chat_member %s failed: %s", chat_id, e)
+#|        if not confirmed:
+#|            missing.append(c)
+#|    if not missing:
+#|        _sub_cache[user["id"]] = time.time() + 60
+#|    return missing
+#|@@END
+#|@@FILE shopbot/upgrader.py
+#|"""Апгрейдер (колесо): ставиш предмети з інвентаря, обираєш дорожчу ціль.
+#|Шанс = ставка / ціна цілі × (1 − комісія). Показаний шанс дорівнює реальному; результат перевіряється (provably fair)."""
+#|import hashlib
+#|import hmac
+#|import secrets
+#|
+#|from aiogram import Bot
+#|from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+#|
+#|import config
+#|import db
+#|import services
+#|
+#|_pending: dict[int, str] = {}   # uid -> server_seed (хеш показано гравцеві до гри)
+#|
+#|
+#|async def cfg() -> dict:
+#|    s = await db.settings()
+#|    f = lambda k, d: float(s.get(k) or d)
+#|    return {"on": s.get("upg_on") == "1", "edge": f("upg_edge", 20), "min_chance": f("upg_min_chance", 2),
+#|            "max_chance": f("upg_max_chance", 70), "min_mult": f("upg_min_mult", 1.3), "max_mult": f("upg_max_mult", 40),
+#|            "max_items": int(f("upg_max_items", 8)), "daily": int(f("upg_daily_limit", 30)),
+#|            "age": s.get("upg_age_gate") == "1", "notify": f("upg_notify_value", 500), "wd": s.get("upg_wd_enabled") == "1"}
+#|
+#|
+#|def seed_hash(seed: str) -> str:
+#|    return hashlib.sha256(seed.encode()).hexdigest()
+#|
+#|
+#|def fair_roll(seed: str, client_seed: str, nonce: int) -> float:
+#|    h = hmac.new(seed.encode(), f"{client_seed}:{nonce}".encode(), hashlib.sha256).hexdigest()
+#|    return round(int(h[:8], 16) / 0x100000000 * 100, 4)
+#|
+#|
+#|async def prepare_seed(uid: int) -> dict:
+#|    if uid not in _pending:
+#|        _pending[uid] = secrets.token_hex(16)
+#|    return {"hash": seed_hash(_pending[uid]), "nonce": await db.upg_count(uid)}
+#|
+#|
+#|async def quote(uid: int, ids: list[int], target_id: int):
+#|    """Повертає (дані, None) або (None, ключ_помилки). Той самий розрахунок використовується і для гри."""
+#|    c = await cfg()
+#|    if not c["on"]:
+#|        return None, "upg_err_closed"
+#|    ids = list(dict.fromkeys(int(i) for i in ids))
+#|    if not ids or len(ids) > c["max_items"]:
+#|        return None, "upg_err_items"
+#|    rows = await db.inv_get(ids, uid, "owned")
+#|    if len(rows) != len(ids):
+#|        return None, "upg_err_items"
+#|    stake = round(sum(r["value"] for r in rows), 2)
+#|    target = await db.get_product(int(target_id))
+#|    if not target or not target["active"] or target["stock"] == 0:
+#|        return None, "upg_err_stock"
+#|    if stake <= 0 or target["price"] <= 0:
+#|        return None, "upg_err_items"
+#|    mult = target["price"] / stake
+#|    raw = stake / target["price"] * 100 * (1 - c["edge"] / 100)
+#|    if mult < c["min_mult"] or mult > c["max_mult"] or raw < c["min_chance"]:
+#|        return None, "upg_err_mult"
+#|    return {"rows": rows, "ids": ids, "stake": stake, "target": target, "mult": round(mult, 2),
+#|            "chance": round(min(raw, c["max_chance"]), 2)}, None
+#|
+#|
+#|async def play(bot: Bot, user: dict, ids: list[int], target_id: int, client_seed: str):
+#|    uid = user["id"]
+#|    c = await cfg()
+#|    if user.get("upg_banned"):
+#|        return None, "upg_err_banned"
+#|    if c["age"] and not user.get("upg_ok"):
+#|        return None, "upg_err_age"
+#|    if c["daily"] and await db.upg_count(uid, db.now() - 86400) >= c["daily"]:
+#|        return None, "upg_err_limit"
+#|    q, err = await quote(uid, ids, target_id)
+#|    if err:
+#|        return None, err
+#|    seed = _pending.pop(uid, None)
+#|    if not seed:
+#|        return None, "upg_err_seed"
+#|    burned = []
+#|    for r in q["rows"]:
+#|        if await db.inv_move(r["id"], "owned", "burned", uid=uid) != 1:
+#|            for b in burned:
+#|                await db.inv_move(b, "burned", "owned", uid=uid)
+#|            return None, "upg_err_items"
+#|        burned.append(r["id"])
+#|    target, nonce = q["target"], await db.upg_count(uid)
+#|    client_seed = (client_seed or "")[:32]
+#|    roll = fair_roll(seed, client_seed, nonce)
+#|    win = roll < q["chance"]
+#|    reward = None
+#|    if win:
+#|        fresh = await db.get_product(target["id"])
+#|        if not fresh or not await db.reserve_stock(target["id"], 1):   # товар розібрали — повертаємо ставку
+#|            for bid in burned:
+#|                await db.inv_move(bid, "burned", "owned", uid=uid)
+#|            return None, "upg_err_stock"
+#|        rid = await db.inv_add(uid, {**fresh, "value": fresh["price"]}, "upgrade")
+#|        reward = await db.inv_one(rid)
+#|    await db.upg_insert({"user_id": uid, "stake": ",".join(map(str, burned)), "stake_value": q["stake"], "target_id": target["id"],
+#|                         "target_name": target["name"], "target_value": target["price"], "chance": q["chance"], "roll": roll, "win": win,
+#|                         "server_seed": seed, "seed_hash": seed_hash(seed), "client_seed": client_seed, "nonce": nonce})
+#|    await db.log(uid, "upgrade", f"{'WIN' if win else 'lose'} {q['stake']}->{target['name']} {q['chance']}% roll {roll}")
+#|    if win and config.ADMIN_ID and target["price"] >= c["notify"]:
+#|        try:
+#|            await bot.send_message(config.ADMIN_ID, f"🎰 <b>Виграш в апгрейдері</b>\n{services.user_link(user)}\n"
+#|                                   f"{q['stake']:g} → <b>{services.esc(target['name'])}</b> ({target['price']:g}) · шанс {q['chance']}%")
+#|        except Exception:
+#|            pass
+#|    nxt = await prepare_seed(uid)
+#|    return {"win": win, "roll": roll, "chance": q["chance"], "mult": q["mult"], "stake": q["stake"], "target": target["name"],
+#|            "reward": reward, "server_seed": seed, "seed_hash": seed_hash(seed), "client_seed": client_seed, "nonce": nonce,
+#|            "next": nxt}, None
+#|
+#|
+#|def claim_kb(iid: int) -> InlineKeyboardMarkup:
+#|    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✅ Передано", callback_data=f"wd:done:{iid}"),
+#|                                                  InlineKeyboardButton(text="↩️ Повернути", callback_data=f"wd:back:{iid}")]])
+#|
+#|
+#|async def withdraw(bot: Bot, user: dict, iid: int, nick: str):
+#|    c = await cfg()
+#|    if not c["wd"]:
+#|        return "upg_err_wd"
+#|    nick = (nick or user.get("roblox_nick") or "").strip()[:40]
+#|    if not nick:
+#|        return "upg_err_nick"
+#|    if await db.inv_move(iid, "owned", "claim", uid=user["id"], nick=nick) != 1:
+#|        return "upg_err_items"
+#|    await db.set_nick(user["id"], nick)
+#|    it = await db.inv_one(iid)
+#|    if config.ADMIN_ID:
+#|        try:
+#|            await bot.send_message(config.ADMIN_ID, f"📤 <b>Виведення #{iid}</b>\n{services.user_link(user)}\n«{services.esc(it['name'])}» "
+#|                                   f"(~{it['value']:g})\nRoblox: <code>{services.esc(nick)}</code>", reply_markup=claim_kb(iid))
+#|        except Exception:
+#|            pass
+#|    return None
+#|
+#|
+#|async def finish_claim(bot: Bot, iid: int, to: str) -> bool:
+#|    """to: delivered (передано) або owned (повернути в інвентар)."""
+#|    if await db.inv_move(iid, "claim", to) != 1:
+#|        return False
+#|    it = await db.inv_one(iid)
+#|    if to == "delivered":
+#|        u = await db.get_user(it["user_id"]) or {}
+#|        try:
+#|            await bot.send_message(it["user_id"], await db.t("bot_wd_done", u.get("lang", "uk"), name=services.esc(it["name"])))
+#|        except Exception:
+#|            pass
+#|    return True
 #|@@END
 #|@@FILE shopbot/seed.py
 #|"""Початкові дані: налаштування, тексти (uk/ru), демо-товари. Усе це потім редагується в адмінці."""
@@ -953,6 +1381,21 @@ if __name__ == "__main__":
 #|    "channel": "",
 #|    "welcome_photo": "",
 #|    "last_broadcast": "",
+#|    # обовʼязкова підписка
+#|    "sub_check_on": "0",
+#|    "sub_channels": "[]",
+#|    # апгрейдер
+#|    "upg_on": "1",
+#|    "upg_edge": "20",
+#|    "upg_min_chance": "2",
+#|    "upg_max_chance": "70",
+#|    "upg_min_mult": "1.3",
+#|    "upg_max_mult": "40",
+#|    "upg_max_items": "8",
+#|    "upg_daily_limit": "30",
+#|    "upg_age_gate": "1",
+#|    "upg_wd_enabled": "1",
+#|    "upg_notify_value": "500",
 #|}
 #|
 #|# ключі, які можна віддавати всім користувачам міні-апки
@@ -962,7 +1405,7 @@ if __name__ == "__main__":
 #|    "effect", "effect_on", "effect_density", "effect_speed", "effect_size", "effect_opacity",
 #|    "effect_color", "effect_emoji",
 #|    "show_adopt", "show_mm2", "show_banners", "show_hot", "show_reviews", "show_faq",
-#|    "show_stock_left", "show_sold", "min_order", "max_cart_items", "announcement_on", "channel",
+#|    "show_stock_left", "show_sold", "sub_check_on", "sub_channels", "upg_on", "upg_edge", "upg_min_mult", "upg_max_mult", "upg_max_items", "upg_age_gate", "min_order", "max_cart_items", "announcement_on", "channel",
 #|]
 #|
 #|# key: (група, укр, рос)
@@ -1135,8 +1578,8 @@ if __name__ == "__main__":
 #|    "bot_send_receipt": ("bot", "Надішли скріншот чека (фото або файл) одним повідомленням:", "Отправь скриншот чека (фото или файл) одним сообщением:"),
 #|    "bot_receipt_ok": ("bot", "Чек отримано ✅ Перевіряємо оплату, це займе кілька хвилин.", "Чек получен ✅ Проверяем оплату, это займёт несколько минут."),
 #|    "bot_order_confirmed": ("bot", "💛 Оплату по замовленню №{id} підтверджено! Скоро напишемо для передачі в грі. Нік: <b>{nick}</b>.", "💛 Оплата по заказу №{id} подтверждена! Скоро напишем для передачи в игре. Ник: <b>{nick}</b>."),
-#|    "bot_order_rejected": ("bot", "❌ Замовлення №{id} відхилено. {note}\nНапиши в підтримку, якщо це помилка.", "❌ Заказ №{id} отклонён. {note}\nНапиши в поддержку, если это ошибка."),
-#|    "bot_order_done": ("bot", "🎉 Замовлення №{id} видано! Дякуємо за покупку. Залишити відгук можна в міні-апці (Профіль).", "🎉 Заказ №{id} выдан! Спасибо за покупку. Оставить отзыв можно в мини-аппе (Профиль)."),
+#|    "bot_order_rejected": ("bot", "❌ Замовлення №{id} відхилено.{note}\nНапиши в підтримку, якщо це помилка.", "❌ Заказ №{id} отклонён.{note}\nНапиши в поддержку, если это ошибка."),
+#|    "bot_order_done": ("bot", "🎉 Замовлення №{id} видано! Дякуємо за покупку. Оціни, будь ласка, як усе пройшло 👇", "🎉 Заказ №{id} выдан! Спасибо за покупку. Оцени, пожалуйста, как всё прошло 👇"),
 #|    "bot_order_expired": ("bot", "⌛ Замовлення №{id} скасовано: час на оплату вийшов.", "⌛ Заказ №{id} отменён: время на оплату истекло."),
 #|    "bot_banned": ("bot", "Доступ обмежено.", "Доступ ограничен."),
 #|    "bot_cancel": ("bot", "Скасувати", "Отмена"),
@@ -1150,6 +1593,64 @@ if __name__ == "__main__":
 #|    "bot_checkout": ("bot", "✅ Оформити", "✅ Оформить"),
 #|    "bot_use_saved_nick": ("bot", "Використати: {nick}", "Использовать: {nick}"),
 #|    "bot_lang_set": ("bot", "Мову змінено ✅", "Язык изменён ✅"),
+#|    # --- обовʼязкова підписка
+#|    "sub_title": ("sub", "Підпишись, щоб продовжити", "Подпишись, чтобы продолжить"),
+#|    "sub_text": ("sub", "Щоб користуватись магазином, підпишись на наші канали/боти нижче, а потім натисни «Перевірити».", "Чтобы пользоваться магазином, подпишись на наши каналы/боты ниже, а затем нажми «Проверить»."),
+#|    "sub_check_btn": ("sub", "✅ Перевірити / Підтвердити", "✅ Проверить / Подтвердить"),
+#|    "sub_not_yet": ("sub", "Ти ще не підписався на всі канали. Підпишись і натисни кнопку ще раз.", "Ты ещё не подписался на все каналы. Подпишись и нажми кнопку ещё раз."),
+#|    "sub_ok": ("sub", "Дякуємо! Доступ відкрито ✅", "Спасибо! Доступ открыт ✅"),
+#|    # --- відгуки після видачі
+#|    "rate_ask": ("rate", "Оціни замовлення №{id}:", "Оцени заказ №{id}:"),
+#|    "rate_text_ask": ("rate", "Дякуємо за оцінку {stars}! Напиши короткий відгук текстом або натисни «Пропустити».", "Спасибо за оценку {stars}! Напиши короткий отзыв текстом или нажми «Пропустить»."),
+#|    "rate_skip": ("rate", "Пропустити / Без тексту", "Пропустить / Без текста"),
+#|    "rate_thanks": ("rate", "Дякуємо за відгук! 💛", "Спасибо за отзыв! 💛"),
+#|    "rate_already": ("rate", "Відгук на це замовлення вже залишено.", "Отзыв на этот заказ уже оставлен."),
+#|    # --- апгрейдер
+#|    "tab_upg": ("upg", "Апгрейд", "Апгрейд"),
+#|    "upg_title": ("upg", "Апгрейдер", "Апгрейдер"),
+#|    "upg_closed": ("upg", "Апгрейдер тимчасово закрито. Повернемось найближчим часом!", "Апгрейдер временно закрыт. Скоро вернёмся!"),
+#|    "upg_sub_play": ("upg", "Гра", "Игра"),
+#|    "upg_sub_inv": ("upg", "Інвентар", "Инвентарь"),
+#|    "upg_sub_hist": ("upg", "Історія", "История"),
+#|    "upg_sub_top": ("upg", "Топ", "Топ"),
+#|    "upg_pick_items": ("upg", "ОБЕРИ ПРЕДМЕТИ", "ВЫБЕРИ ПРЕДМЕТЫ"),
+#|    "upg_pick_target": ("upg", "ОБЕРИ ЦІЛЬ", "ВЫБЕРИ ЦЕЛЬ"),
+#|    "upg_your_items": ("upg", "Твої предмети", "Твои предметы"),
+#|    "upg_target": ("upg", "Предмет для апгрейду", "Предмет для апгрейда"),
+#|    "upg_chance": ("upg", "Шанс", "Шанс"),
+#|    "upg_mult": ("upg", "Множник", "Множитель"),
+#|    "upg_stake": ("upg", "Ставка", "Ставка"),
+#|    "upg_go": ("upg", "АПГРЕЙД", "АПГРЕЙД"),
+#|    "upg_confirm": ("upg", "Підтвердити", "Подтвердить"),
+#|    "upg_win": ("upg", "Перемога! Предмет уже в інвентарі 🎉", "Победа! Предмет уже в инвентаре 🎉"),
+#|    "upg_lose": ("upg", "Не пощастило. Предмети згоріли.", "Не повезло. Предметы сгорели."),
+#|    "upg_roll": ("upg", "Випало: {r} (потрібно менше {c})", "Выпало: {r} (нужно меньше {c})"),
+#|    "upg_inv_empty": ("upg", "Інвентар порожній. Обирай «В інвентар» при купівлі або чекай подарунок від адміна.", "Инвентарь пуст. Выбирай «В инвентарь» при покупке или жди подарок от админа."),
+#|    "upg_to_inv": ("upg", "Покласти в інвентар сайту (для апгрейдера)", "Положить в инвентарь сайта (для апгрейдера)"),
+#|    "upg_withdraw": ("upg", "Вивести в гру", "Вывести в игру"),
+#|    "upg_withdraw_ok": ("upg", "Запит створено. Адмін передасть предмет у грі.", "Запрос создан. Админ передаст предмет в игре."),
+#|    "upg_st_owned": ("upg", "В інвентарі", "В инвентаре"),
+#|    "upg_st_claim": ("upg", "Очікує видачі", "Ожидает выдачи"),
+#|    "upg_age_text": ("upg", "Апгрейдер — гра на удачу: предмети можна втратити. Доступно лише з 18 років. Шанс завжди показано заздалегідь і дорівнює реальному.", "Апгрейдер — игра на удачу: предметы можно потерять. Доступно только с 18 лет. Шанс всегда показан заранее и равен реальному."),
+#|    "upg_age_ok": ("upg", "Мені є 18 років", "Мне есть 18 лет"),
+#|    "upg_fair": ("upg", "Чесна гра", "Честная игра"),
+#|    "upg_fair_info": ("upg", "Результат рахується за seed, хеш якого показано до гри: HMAC-SHA256(seed, твій_seed:nonce). Після гри seed розкривається — можна перевірити.", "Результат считается по seed, хеш которого показан до игры: HMAC-SHA256(seed, твой_seed:nonce). После игры seed раскрывается — можно проверить."),
+#|    "upg_edge_note": ("upg", "Комісія гри: {p}%. Множник від x{a} до x{b}, до {n} предметів.", "Комиссия игры: {p}%. Множитель от x{a} до x{b}, до {n} предметов."),
+#|    "upg_no_hist": ("upg", "Ігор ще не було", "Игр ещё не было"),
+#|    "upg_feed": ("upg", "Останні апгрейди", "Последние апгрейды"),
+#|    "upg_top": ("upg", "Найбільші виграші", "Крупнейшие выигрыши"),
+#|    "upg_err_closed": ("upg", "Апгрейдер закрито", "Апгрейдер закрыт"),
+#|    "upg_err_age": ("upg", "Підтверди, що тобі є 18 років", "Подтверди, что тебе есть 18 лет"),
+#|    "upg_err_limit": ("upg", "Досягнуто добовий ліміт апгрейдів", "Достигнут суточный лимит апгрейдов"),
+#|    "upg_err_items": ("upg", "Обери доступні предмети", "Выбери доступные предметы"),
+#|    "upg_err_stock": ("upg", "Цього предмета зараз немає", "Этого предмета сейчас нет"),
+#|    "upg_err_mult": ("upg", "Недопустимий множник для цієї пари", "Недопустимый множитель для этой пары"),
+#|    "upg_err_seed": ("upg", "Оновись і спробуй ще раз", "Обновись и попробуй ещё раз"),
+#|    "upg_err_banned": ("upg", "Доступ до апгрейдера обмежено", "Доступ к апгрейдеру ограничен"),
+#|    "upg_err_nick": ("upg", "Вкажи нік у Roblox", "Укажи ник в Roblox"),
+#|    "upg_err_wd": ("upg", "Виведення недоступне", "Вывод недоступен"),
+#|    "bot_inv_deposited": ("bot", "💛 Оплату по замовленню №{id} підтверджено. Предмети додано до твого інвентаря в розділі «Апгрейд».", "💛 Оплата по заказу №{id} подтверждена. Предметы добавлены в твой инвентарь в разделе «Апгрейд»."),
+#|    "bot_wd_done": ("bot", "🎉 Предмет «{name}» передано в грі. Дякуємо!", "🎉 Предмет «{name}» передан в игре. Спасибо!"),
 #|}
 #|
 #|DEMO_PRODUCTS = [
@@ -1204,6 +1705,7 @@ if __name__ == "__main__":
 #|import db
 #|import seed
 #|import services
+#|import upgrader
 #|
 #|log = logging.getLogger("server")
 #|ORDER_STATUSES = ("new", "checking", "paid", "done", "rejected", "cancelled")
@@ -1235,16 +1737,18 @@ if __name__ == "__main__":
 #|    try:
 #|        pairs = dict(parse_qsl(init_data, keep_blank_values=True))
 #|        got = pairs.pop("hash", None)
-#|        if not got:
+#|        raw_user = pairs.get("user")
+#|        if not got or not raw_user:
 #|            return None
 #|        check = "\n".join(f"{k}={v}" for k, v in sorted(pairs.items()))
 #|        secret = hmac.new(b"WebAppData", config.BOT_TOKEN.encode(), hashlib.sha256).digest()
 #|        calc = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
 #|        if not hmac.compare_digest(calc, got):
 #|            return None
-#|        if time.time() - int(pairs.get("auth_date", 0)) > 7 * 86400:
+#|        if time.time() - int(pairs.get("auth_date", 0)) > 86400:
 #|            return None
-#|        return json.loads(pairs["user"])
+#|        user = json.loads(raw_user)
+#|        return user if isinstance(user, dict) and isinstance(user.get("id"), int) else None
 #|    except Exception:
 #|        return None
 #|
@@ -1264,6 +1768,8 @@ if __name__ == "__main__":
 #|            return j({"error": "banned"}, 403)
 #|        request["user"] = user
 #|        request["is_admin"] = is_admin
+#|        if not is_admin and await services.sub_missing(request.app["bot"], user):
+#|            return j({"error": "sub"}, 403)
 #|        if path.startswith("/api/admin/") and not is_admin:
 #|            return j({"error": "forbidden"}, 403)
 #|    try:
@@ -1367,7 +1873,7 @@ if __name__ == "__main__":
 #|    u, b = request["user"], await body(request)
 #|    order, err = await services.create_order(
 #|        request.app["bot"], u, b.get("nick", ""), to_int(b.get("payment_id")), (b.get("promo") or "").strip(),
-#|        (b.get("comment") or "")[:300], source="miniapp")
+#|        (b.get("comment") or "")[:300], source="miniapp", to_inv=to_int(b.get("to_inv")))
 #|    if err:
 #|        s = await db.settings()
 #|        msg = await db.t(err, u["lang"], n=services.money(s.get("min_order", 0), s.get("currency", "₴")))
@@ -1402,7 +1908,8 @@ if __name__ == "__main__":
 #|
 #|async def api_review(request):
 #|    u, b = request["user"], await body(request)
-#|    done = await db.fetchone("SELECT id FROM orders WHERE user_id=? AND status='done' ORDER BY id DESC LIMIT 1", (u["id"],))
+#|    done = await db.fetchone("SELECT o.id FROM orders o WHERE o.user_id=? AND o.status='done' "
+#|                             "AND NOT EXISTS (SELECT 1 FROM reviews r WHERE r.order_id=o.id) ORDER BY o.id DESC LIMIT 1", (u["id"],))
 #|    if not done:
 #|        return j({"ok": False, "error": "no_done_order"}, 400)
 #|    text = (b.get("text") or "").strip()
@@ -1461,13 +1968,21 @@ if __name__ == "__main__":
 #|
 #|
 #|async def adm_product_quick(request):
-#|    """Швидка зміна одного поля: stock / price / active / hot."""
+#|    """Швидка зміна одного поля: stock / price / active / hot (явні SQL без динамічних імен колонок)."""
 #|    b = await body(request)
+#|    queries = {
+#|        "stock": "UPDATE products SET stock=? WHERE id=?",
+#|        "price": "UPDATE products SET price=? WHERE id=?",
+#|        "old_price": "UPDATE products SET old_price=? WHERE id=?",
+#|        "active": "UPDATE products SET active=? WHERE id=?",
+#|        "hot": "UPDATE products SET hot=? WHERE id=?",
+#|        "sort": "UPDATE products SET sort=? WHERE id=?",
+#|    }
 #|    field = b.get("field")
-#|    if field not in ("stock", "price", "old_price", "active", "hot", "sort"):
+#|    if field not in queries:
 #|        return j({"ok": False}, 400)
 #|    val = float(b.get("value") or 0) if field in ("price", "old_price") else to_int(b.get("value"))
-#|    await db.execute(f"UPDATE products SET {field}=? WHERE id=?", (val, to_int(b.get("id"))))
+#|    await db.execute(queries[field], (val, to_int(b.get("id"))))
 #|    return j({"ok": True})
 #|
 #|
@@ -1534,7 +2049,7 @@ if __name__ == "__main__":
 #|        return j({"ok": False}, 400)
 #|    order, err = await services.set_status(request.app["bot"], to_int(b.get("id")), b["status"], request["user"]["id"],
 #|                                           (b.get("note") or "")[:200])
-#|    return j({"ok": bool(order), "order": order})
+#|    return j({"ok": bool(order) and not err, "error": err, "order": order})
 #|
 #|
 #|async def adm_texts(request):
@@ -1561,7 +2076,19 @@ if __name__ == "__main__":
 #|
 #|async def adm_settings_save(request):
 #|    b = await body(request)
-#|    values = b.get("values") or {}
+#|    values = dict(b.get("values") or {})
+#|    if "sub_channels" in values:
+#|        try:
+#|            raw = values["sub_channels"]
+#|            data = json.loads(raw) if isinstance(raw, str) else raw
+#|            clean = []
+#|            for c in (data if isinstance(data, list) else [])[:10]:
+#|                url = str(c.get("url") or "").strip()
+#|                if c and url.startswith(("https://", "http://", "tg://")):
+#|                    clean.append({"title": str(c.get("title") or "")[:60], "url": url[:300], "chat_id": str(c.get("chat_id") or "").strip()[:80]})
+#|            values["sub_channels"] = json.dumps(clean, ensure_ascii=False)
+#|        except (ValueError, AttributeError):
+#|            return j({"ok": False, "error": "sub_channels"}, 400)
 #|    await db.set_settings(values)
 #|    await db.log(request["user"]["id"], "settings", ", ".join(values.keys())[:200])
 #|    return j({"ok": True})
@@ -1686,6 +2213,117 @@ if __name__ == "__main__":
 #|    return j({"ok": True, "count": n})
 #|
 #|
+#|
+#|# ───────────── апгрейдер (публічне) ─────────────
+#|def inv_public(r: dict) -> dict:
+#|    return {k: r[k] for k in ("id", "name", "photo", "game", "value", "status")}
+#|
+#|
+#|def mask(name) -> str:
+#|    name = (name or "***").strip() or "***"
+#|    return name[0] + "***"
+#|
+#|
+#|def upg_row_public(r: dict) -> dict:
+#|    return {"name": mask(r.get("first_name")), "win": r["win"], "stake": r["stake_value"], "target": r["target_name"],
+#|            "value": r["target_value"], "chance": r["chance"], "created": r["created"]}
+#|
+#|
+#|async def api_upg_state(request):
+#|    u = request["user"]
+#|    c = await upgrader.cfg()
+#|    inv = await db.inv_list(u["id"])
+#|    return j({"enabled": c["on"], "age_gate": c["age"], "age_ok": bool(u.get("upg_ok")), "banned": bool(u.get("upg_banned")),
+#|              "inventory": [inv_public(r) for r in inv], "seed": await upgrader.prepare_seed(u["id"]),
+#|              "stats": await db.upg_user_stats(u["id"]), "withdraw": c["wd"],
+#|              "cfg": {"edge": c["edge"], "min_mult": c["min_mult"], "max_mult": c["max_mult"], "min_chance": c["min_chance"],
+#|                      "max_chance": c["max_chance"], "max_items": c["max_items"]}})
+#|
+#|
+#|async def api_upg_quote(request):
+#|    ids = [to_int(i) for i in request.query.get("ids", "").split(",") if i]
+#|    q, err = await upgrader.quote(request["user"]["id"], ids, to_int(request.query.get("target")))
+#|    if err:
+#|        return j({"ok": False, "error": err, "message": await db.t(err, request["user"]["lang"])})
+#|    return j({"ok": True, "stake": q["stake"], "mult": q["mult"], "chance": q["chance"]})
+#|
+#|
+#|async def api_upg_go(request):
+#|    u, b = request["user"], await body(request)
+#|    res, err = await upgrader.play(request.app["bot"], u, [to_int(i) for i in b.get("ids", [])], to_int(b.get("target")),
+#|                                   str(b.get("client_seed") or secrets.token_hex(4)))
+#|    if err:
+#|        return j({"ok": False, "error": err, "message": await db.t(err, u["lang"])}, 400)
+#|    if res["reward"]:
+#|        res["reward"] = inv_public(res["reward"])
+#|    return j({"ok": True, **res})
+#|
+#|
+#|async def api_upg_age(request):
+#|    await db.set_upg_ok(request["user"]["id"])
+#|    return j({"ok": True})
+#|
+#|
+#|async def api_upg_withdraw(request):
+#|    b = await body(request)
+#|    err = await upgrader.withdraw(request.app["bot"], request["user"], to_int(b.get("id")), b.get("nick", ""))
+#|    if err:
+#|        return j({"ok": False, "message": await db.t(err, request["user"]["lang"])}, 400)
+#|    return j({"ok": True})
+#|
+#|
+#|async def api_upg_history(request):
+#|    rows = await db.upg_history(request["user"]["id"])
+#|    return j([{"win": r["win"], "stake": r["stake_value"], "target": r["target_name"], "value": r["target_value"], "chance": r["chance"],
+#|               "roll": r["roll"], "seed": r["server_seed"], "hash": r["seed_hash"], "client_seed": r["client_seed"],
+#|               "nonce": r["nonce"], "created": r["created"]} for r in rows])
+#|
+#|
+#|async def api_upg_feed(request):
+#|    return j({"feed": [upg_row_public(r) for r in await db.upg_feed(15)], "top": [upg_row_public(r) for r in await db.upg_top(10)]})
+#|
+#|
+#|# ───────────── апгрейдер (адмін) ─────────────
+#|async def adm_upg(request):
+#|    claims = await db.inv_claims()
+#|    return j({"stats": await db.upg_admin_stats(), "history": await db.upg_admin_history(60), "claims": claims,
+#|              "on": (await db.setting("upg_on")) == "1"})
+#|
+#|
+#|async def adm_upg_toggle(request):
+#|    b = await body(request)
+#|    await db.set_settings({"upg_on": "1" if b.get("on") else "0"})
+#|    await db.log(request["user"]["id"], "upg_toggle", str(b.get("on")))
+#|    return j({"ok": True})
+#|
+#|
+#|async def adm_upg_claim(request):
+#|    b = await body(request)
+#|    ok = await upgrader.finish_claim(request.app["bot"], to_int(b.get("id")), "delivered" if b.get("status") == "delivered" else "owned")
+#|    return j({"ok": ok})
+#|
+#|
+#|async def adm_upg_grant(request):
+#|    b = await body(request)
+#|    p, u = await db.get_product(to_int(b.get("product_id"))), await db.get_user(to_int(b.get("user_id")))
+#|    if not p or not u:
+#|        return j({"ok": False, "message": "Не знайдено юзера або товар"}, 400)
+#|    value = float(b.get("value") or p["price"])
+#|    await db.inv_add(u["id"], {**p, "value": value}, "admin")
+#|    await db.log(request["user"]["id"], "inv_grant", f"{u['id']} {p['name']}")
+#|    try:
+#|        await request.app["bot"].send_message(u["id"], f"🎁 Тобі додано предмет «{services.esc(p['name'])}» в інвентар (розділ «Апгрейд»).")
+#|    except Exception:
+#|        pass
+#|    return j({"ok": True})
+#|
+#|
+#|async def adm_upg_ban(request):
+#|    b = await body(request)
+#|    await db.set_upg_banned(to_int(b.get("id")), bool(b.get("banned")))
+#|    return j({"ok": True})
+#|
+#|
 #|# ───────────── статика ─────────────
 #|async def index(request):
 #|    return web.FileResponse(config.WEBAPP_DIR / "index.html")
@@ -1727,8 +2365,20 @@ if __name__ == "__main__":
 #|    r.add_post("/api/nick", api_nick)
 #|    r.add_post("/api/review", api_review)
 #|    r.add_get("/api/reviews", api_reviews)
+#|    r.add_get("/api/upg/state", api_upg_state)
+#|    r.add_get("/api/upg/quote", api_upg_quote)
+#|    r.add_post("/api/upg/go", api_upg_go)
+#|    r.add_post("/api/upg/age", api_upg_age)
+#|    r.add_post("/api/upg/withdraw", api_upg_withdraw)
+#|    r.add_get("/api/upg/history", api_upg_history)
+#|    r.add_get("/api/upg/feed", api_upg_feed)
 #|    # адмін
 #|    a = "/api/admin/"
+#|    r.add_get(a + "upg", adm_upg)
+#|    r.add_post(a + "upg/toggle", adm_upg_toggle)
+#|    r.add_post(a + "upg/claim", adm_upg_claim)
+#|    r.add_post(a + "upg/grant", adm_upg_grant)
+#|    r.add_post(a + "upg/ban", adm_upg_ban)
 #|    r.add_get(a + "stats", adm_stats)
 #|    r.add_get(a + "products", adm_products)
 #|    r.add_post(a + "product", adm_product_save)
@@ -1796,6 +2446,7 @@ if __name__ == "__main__":
 #|import db
 #|import server
 #|import services
+#|import upgrader
 #|from services import esc, money
 #|
 #|log = logging.getLogger("bot")
@@ -1813,6 +2464,10 @@ if __name__ == "__main__":
 #|    promo = State()
 #|    pay = State()
 #|    receipt = State()
+#|
+#|
+#|class Review(StatesGroup):
+#|    text = State()
 #|
 #|
 #|class AdminFlow(StatesGroup):
@@ -1836,6 +2491,15 @@ if __name__ == "__main__":
 #|                return
 #|            data["user"] = user
 #|            data["is_new"] = is_new
+#|            if tg.id != config.ADMIN_ID:
+#|                cb = event.data or "" if isinstance(event, CallbackQuery) else ""
+#|                skip = (isinstance(event, CallbackQuery) and (cb in ("check_sub", "langmenu") or cb.startswith("setlang:"))) \
+#|                    or (isinstance(event, Message) and is_new)
+#|                if not skip:
+#|                    missing = await services.sub_missing(data["bot"], user)
+#|                    if missing:
+#|                        await sub_screen(event, user)
+#|                        return
 #|        return await handler(event, data)
 #|
 #|
@@ -1905,6 +2569,14 @@ if __name__ == "__main__":
 #|    await show(ev, text, markup)
 #|
 #|
+#|async def sub_screen(ev, user):
+#|    """Екран обовʼязкової підписки: кнопки зі списком каналів/ботів + кнопка перевірки."""
+#|    lang = user["lang"]
+#|    rows = [[btn("🔗 " + (c.get("title") or c["url"]), url=c["url"])] for c in await services.sub_channels()]
+#|    rows.append([btn(await db.t("sub_check_btn", lang), "check_sub")])
+#|    await show(ev, f"<b>{esc(await db.t('sub_title', lang))}</b>\n\n{esc(await db.t('sub_text', lang))}", kb(rows))
+#|
+#|
 #|def contact_url(username: str) -> str:
 #|    return "https://t.me/" + username.lstrip("@")
 #|
@@ -1938,6 +2610,21 @@ if __name__ == "__main__":
 #|    lang = c.data.split(":")[1]
 #|    await db.set_lang(user["id"], lang)
 #|    user["lang"] = lang
+#|    if await services.sub_missing(c.bot, user):
+#|        await sub_screen(c, user)
+#|        return
+#|    await send_menu(c, user, greeting=True)
+#|
+#|
+#|@router.callback_query(F.data == "check_sub")
+#|async def cb_check_sub(c: CallbackQuery, user: dict):
+#|    await db.set_sub_confirmed(user["id"])
+#|    user["sub_confirmed"] = 1
+#|    services._sub_cache.pop(user["id"], None)
+#|    if await services.sub_missing(c.bot, user):
+#|        await c.answer(await db.t("sub_not_yet", user["lang"]), show_alert=True)
+#|        return
+#|    await c.answer(await db.t("sub_ok", user["lang"]))
 #|    await send_menu(c, user, greeting=True)
 #|
 #|
@@ -2212,7 +2899,9 @@ if __name__ == "__main__":
 #|    order, err = await services.create_order(c.bot, user, data.get("nick", ""), int(c.data.split(":")[1]),
 #|                                              data.get("promo", ""), source="bot")
 #|    if err:
-#|        await c.answer(await db.t(err, user["lang"], n=""), show_alert=True)
+#|        cfg_s = await db.settings()
+#|        n = money(cfg_s.get("min_order") or 0, cfg_s.get("currency", "₴"))
+#|        await c.answer(await db.t(err, user["lang"], n=n), show_alert=True)
 #|        return
 #|    await c.answer()
 #|    try:
@@ -2302,6 +2991,54 @@ if __name__ == "__main__":
 #|    await send_menu(c, user)
 #|
 #|
+#|@router.callback_query(F.data.startswith("rate:"))
+#|async def cb_rate(c: CallbackQuery, user: dict, state: FSMContext):
+#|    _, oid, stars = c.data.split(":")
+#|    oid, stars, lang = int(oid), max(1, min(5, int(stars))), user["lang"]
+#|    order = await db.get_order(oid)
+#|    if not order or order["user_id"] != user["id"] or order["status"] != "done":
+#|        await c.answer(await db.t("bot_not_found", lang), show_alert=True)
+#|        return
+#|    try:
+#|        await c.message.edit_reply_markup(reply_markup=None)
+#|    except TelegramBadRequest:
+#|        pass
+#|    if await db.review_exists(oid):
+#|        await c.answer(await db.t("rate_already", lang), show_alert=True)
+#|        return
+#|    await state.set_state(Review.text)
+#|    await state.update_data(order_id=oid, stars=stars)
+#|    await c.message.answer(await db.t("rate_text_ask", lang, stars="⭐" * stars),
+#|                           reply_markup=kb([[btn(await db.t("rate_skip", lang), "rate_skip")]]))
+#|    await c.answer()
+#|
+#|
+#|async def save_review(user: dict, state: FSMContext, text: str) -> str:
+#|    data = await state.get_data()
+#|    await state.clear()
+#|    order = await db.get_order(data.get("order_id") or 0)
+#|    if not order or order["user_id"] != user["id"] or order["status"] != "done":
+#|        return "bot_not_found"
+#|    if await db.review_exists(order["id"]):
+#|        return "rate_already"
+#|    pid = order["items"][0]["id"] if order["items"] else 0
+#|    await db.add_review(user["id"], pid, order["id"], data.get("stars", 5), text)
+#|    return "rate_thanks"
+#|
+#|
+#|@router.callback_query(F.data == "rate_skip", Review.text)
+#|async def cb_rate_skip(c: CallbackQuery, user: dict, state: FSMContext):
+#|    key = await save_review(user, state, "")
+#|    await c.answer()
+#|    await c.message.answer(await db.t(key, user["lang"]), reply_markup=await main_menu(user["lang"]))
+#|
+#|
+#|@router.message(Review.text, F.text)
+#|async def msg_review(m: Message, user: dict, state: FSMContext):
+#|    key = await save_review(user, state, m.text.strip())
+#|    await m.answer(await db.t(key, user["lang"]), reply_markup=await main_menu(user["lang"]))
+#|
+#|
 #|@router.callback_query(F.data == "support")
 #|async def cb_support(c: CallbackQuery, user: dict):
 #|    lang = user["lang"]
@@ -2312,12 +3049,13 @@ if __name__ == "__main__":
 #|
 #|
 #|# ═════════════ АДМІН ═════════════
-#|def admin_menu_kb(shop_open: bool):
+#|def admin_menu_kb(shop_open: bool, upg_on: bool = True):
 #|    rows = []
 #|    if config.WEBAPP_URL:
 #|        rows.append([btn("🛠 Відкрити адмін-панель", web=config.WEBAPP_URL + "/admin.html")])
 #|    rows.append([btn("📊 Статистика", "adm:stats"), btn("🧾 Очікують", "adm:pending")])
 #|    rows.append([btn("🔴 Закрити магазин" if shop_open else "🟢 Відкрити магазин", "adm:toggle")])
+#|    rows.append([btn("🎰 Апгрейдер: вимкнути" if upg_on else "🎰 Апгрейдер: увімкнути", "adm:upg")])
 #|    rows.append([btn("📣 Розсилка", "adm:bc"), btn("❓ Команди", "adm:help")])
 #|    return kb(rows)
 #|
@@ -2326,7 +3064,7 @@ if __name__ == "__main__":
 #|    "<b>Команди адміна</b>\n"
 #|    "/admin — меню\n/order <i>id</i> — картка замовлення\n/find <i>текст</i> — пошук товару\n"
 #|    "/stock <i>id кількість</i> — змінити залишок (-1 = безліміт)\n/price <i>id ціна</i> — змінити ціну\n"
-#|    "/user <i>id</i> — інфо про користувача\n/ban <i>id</i> · /unban <i>id</i>\n/say <i>id текст</i> — написати користувачу"
+#|    "/upgrader on|off — апгрейдер\n/grant <i>user_id product_id</i> — видати предмет в інвентар\n/user <i>id</i> — інфо про користувача\n/ban <i>id</i> · /unban <i>id</i>\n/say <i>id текст</i> — написати користувачу"
 #|)
 #|
 #|
@@ -2334,7 +3072,7 @@ if __name__ == "__main__":
 #|async def cmd_admin(m: Message, state: FSMContext):
 #|    await state.clear()
 #|    is_open = (await db.setting("shop_open")) == "1"
-#|    await m.answer("🛠 <b>Адмін-панель</b>", reply_markup=admin_menu_kb(is_open))
+#|    await m.answer("🛠 <b>Адмін-панель</b>", reply_markup=admin_menu_kb(is_open, (await db.setting("upg_on")) == "1"))
 #|
 #|
 #|@admin.callback_query(F.data == "adm:help")
@@ -2386,7 +3124,7 @@ if __name__ == "__main__":
 #|    new = "0" if (await db.setting("shop_open")) == "1" else "1"
 #|    await db.set_settings({"shop_open": new})
 #|    await db.log(c.from_user.id, "shop_toggle", new)
-#|    await c.message.edit_reply_markup(reply_markup=admin_menu_kb(new == "1"))
+#|    await c.message.edit_reply_markup(reply_markup=admin_menu_kb(new == "1", (await db.setting("upg_on")) == "1"))
 #|    await c.answer("Магазин відкрито" if new == "1" else "Магазин закрито")
 #|
 #|
@@ -2412,7 +3150,11 @@ if __name__ == "__main__":
 #|    new = {"ok": "paid", "done": "done"}.get(act)
 #|    order, err = await services.set_status(c.bot, oid, new, c.from_user.id)
 #|    if err:
-#|        await c.answer("Не знайдено", show_alert=True)
+#|        msgs = {"not_found": "Не знайдено", "conflict": "Статус уже змінено", "stock_err": "Недостатньо товару на складі",
+#|                "promo_bad": "Промокод вичерпано"}
+#|        await c.answer(msgs.get(err, err), show_alert=True)
+#|        if order:
+#|            await refresh_admin_card(c, order)
 #|        return
 #|    await refresh_admin_card(c, order)
 #|    await c.answer("Готово")
@@ -2424,7 +3166,7 @@ if __name__ == "__main__":
 #|    await state.clear()
 #|    note = "" if (m.text or "").startswith("/skip") else (m.text or "")
 #|    order, err = await services.set_status(m.bot, data["oid"], "rejected", m.from_user.id, note)
-#|    await m.answer("Відхилено ❌" if order else "Не знайдено")
+#|    await m.answer("Відхилено ❌" if order and not err else f"Не вдалося: {err}")
 #|
 #|
 #|@admin.callback_query(F.data == "adm:bc")
@@ -2456,14 +3198,55 @@ if __name__ == "__main__":
 #|    if c.data == "bc:no":
 #|        await c.message.answer("Скасовано.")
 #|    else:
-#|        asyncio.create_task(_run_broadcast(c.bot, data["text"]))
+#|        asyncio.create_task(_run_broadcast(c.bot, data["text"], ""))
 #|        await c.message.answer("Розсилку запущено у фоні.")
 #|    await c.answer()
 #|
 #|
-#|async def _run_broadcast(bot: Bot, text: str):
-#|    res = await services.broadcast(bot, text, text)
+#|async def _run_broadcast(bot: Bot, text_uk: str, text_ru: str = ""):
+#|    """text_ru порожній -> усім йде text_uk; якщо задано обидва, мова підбирається за користувачем."""
+#|    res = await services.broadcast(bot, text_uk, text_ru)
 #|    await bot.send_message(config.ADMIN_ID, f"📣 Розсилку завершено: {res['ok']}/{res['total']} (помилок: {res['fail']})")
+#|
+#|
+#|
+#|@admin.callback_query(F.data == "adm:upg")
+#|async def adm_upg_toggle(c: CallbackQuery):
+#|    new = "0" if (await db.setting("upg_on")) == "1" else "1"
+#|    await db.set_settings({"upg_on": new})
+#|    await db.log(c.from_user.id, "upg_toggle", new)
+#|    await c.message.edit_reply_markup(reply_markup=admin_menu_kb((await db.setting("shop_open")) == "1", new == "1"))
+#|    await c.answer("Апгрейдер увімкнено" if new == "1" else "Апгрейдер закрито")
+#|
+#|
+#|@admin.message(Command("upgrader"))
+#|async def cmd_upgrader(m: Message, command: CommandObject):
+#|    arg = (command.args or "").strip().lower()
+#|    if arg not in ("on", "off"):
+#|        return await m.answer("/upgrader on | off")
+#|    await db.set_settings({"upg_on": "1" if arg == "on" else "0"})
+#|    await m.answer("Апгрейдер увімкнено ✅" if arg == "on" else "Апгрейдер закрито 🔒")
+#|
+#|
+#|@admin.callback_query(F.data.startswith("wd:"))
+#|async def adm_claim(c: CallbackQuery):
+#|    _, act, iid = c.data.split(":")
+#|    ok = await upgrader.finish_claim(c.bot, int(iid), "delivered" if act == "done" else "owned")
+#|    if ok:
+#|        await c.message.edit_text(c.message.html_text + ("\n\n✅ Передано" if act == "done" else "\n\n↩️ Повернуто в інвентар"))
+#|    await c.answer("Готово" if ok else "Вже оброблено")
+#|
+#|
+#|@admin.message(Command("grant"))
+#|async def cmd_grant(m: Message, command: CommandObject):
+#|    try:
+#|        uid, pid = (int(x) for x in (command.args or "").split())
+#|        p, u = await db.get_product(pid), await db.get_user(uid)
+#|        assert p and u
+#|        await db.inv_add(uid, {**p, "value": p["price"]}, "admin")
+#|        await m.answer("Предмет додано в інвентар ✅")
+#|    except (ValueError, AssertionError):
+#|        await m.answer("/grant <i>user_id product_id</i>")
 #|
 #|
 #|@admin.message(Command("order"))
@@ -2607,6 +3390,7 @@ if __name__ == "__main__":
 #|  <button data-tab="home"><span>🏠</span><em id="t_home"></em></button>
 #|  <button data-tab="adopt"><span>🐾</span><em id="t_adopt"></em></button>
 #|  <button data-tab="mm2"><span>🔪</span><em id="t_mm2"></em></button>
+#|  <button data-tab="upg"><span>🎰</span><em id="t_upg"></em></button>
 #|  <button data-tab="cart"><span>🛒<b id="cartBadge" class="badge hidden">0</b></span><em id="t_cart"></em></button>
 #|  <button data-tab="profile"><span>👤</span><em id="t_profile"></em></button>
 #|</nav>
@@ -2909,6 +3693,46 @@ if __name__ == "__main__":
 #|
 #|@media (min-width: 640px) { .grid { grid-template-columns: repeat(3, 1fr); } }
 #|@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+#|
+#|/* ───── апгрейдер ───── */
+#|.upg-card { padding: 16px; margin-bottom: 12px; border-radius: 26px; background: radial-gradient(circle at 50% 0%, #3A2608, #140D04 70%); color: #FFE88A; box-shadow: var(--shadow); border: 1px solid #FF9F0A55; }
+#|.upg-card.center { text-align: center; padding: 34px 20px; }
+#|.upg-card h2 { color: var(--accent); }
+#|.upg-card .big { font-size: 56px; }
+#|.upg-top { display: flex; gap: 8px; justify-content: space-between; margin-bottom: 8px; }
+#|.upg-chip { padding: 7px 12px; border-radius: 14px; background: #ffffff12; border: 1px solid #FF9F0A44; font-weight: 800; font-size: 13px; }
+#|.wheel-wrap { position: relative; max-width: 300px; margin: 0 auto; }
+#|.wheel { width: 100%; display: block; }
+#|.w-bg, .w-win { fill: none; stroke-width: 22; }
+#|.w-bg { stroke: #3A2A12; }
+#|.w-win { stroke: url(#wg); stroke: #FFB000; stroke-linecap: butt; transition: stroke-dasharray .4s; filter: drop-shadow(0 0 6px #FF9F0A99); }
+#|.w-in { fill: #1A1106; stroke: #6A4A10; stroke-width: 2; }
+#|.w-ptr { fill: #FFD60A; filter: drop-shadow(0 2px 4px #000a); }
+#|.wheel-c { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; pointer-events: none; }
+#|.wheel-c b { font-family: var(--display); font-size: 34px; color: var(--accent); }
+#|.wheel-c span { font-size: 12px; color: #FFE88A99; font-weight: 800; }
+#|.upg-info { display: flex; justify-content: space-around; margin: 10px 0; font-weight: 800; }
+#|.upg-info small { display: block; font-size: 11px; color: #FFE88A99; }
+#|.upg-two { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+#|.upg-box { padding: 12px 10px; border-radius: 20px; background: #ffffff10; border: 1.5px dashed #FF9F0A66; color: #FFE88A; text-align: center; min-height: 150px; }
+#|.upg-box h4 { margin: 0 0 8px; font-size: 12px; letter-spacing: .02em; }
+#|.upg-ph { height: 74px; display: flex; align-items: center; justify-content: center; gap: 4px; font-size: 40px; opacity: .9; flex-wrap: wrap; overflow: hidden; }
+#|.upg-ph img { width: 46px; height: 46px; border-radius: 12px; object-fit: cover; }
+#|.upg-box span { font-size: 12px; font-weight: 800; }
+#|.upg-card .btn { margin-top: 12px; }
+#|.fair { margin-top: 10px; font-size: 12px; color: #FFE88A99; }
+#|.fair summary { cursor: pointer; font-weight: 800; color: #FFE88A; }
+#|.pick { position: relative; cursor: pointer; }
+#|.pick.sel { outline: 3px solid var(--ink); outline-offset: -3px; }
+#|.pick.sel::after { content: '✓'; position: absolute; right: 8px; bottom: 8px; width: 26px; height: 26px; border-radius: 50%; background: var(--ink); color: var(--accent); display: grid; place-items: center; font-weight: 800; }
+#|.pick.dis { opacity: .35; pointer-events: none; }
+#|.chance-tag { position: absolute; left: 8px; bottom: 8px; padding: 3px 8px; border-radius: 8px; background: #1E9E57; color: #fff; font-size: 11px; font-weight: 800; }
+#|.res { text-align: center; }
+#|.res .big { font-size: 64px; animation: bob 2s ease-in-out infinite; }
+#|.mono { font-family: ui-monospace, Menlo, monospace; font-size: 11px; word-break: break-all; color: var(--muted); }
+#|.switch-row { display: flex; gap: 10px; align-items: center; font-weight: 700; margin: 8px 0; }
+#|.switch-row input { width: 22px; height: 22px; accent-color: var(--ink); }
+#|.hrow { padding: 10px 0; border-bottom: 1px solid var(--line); }
 #|@@END
 #|@@FILE shopbot/webapp/app.js
 #|/* Міні-апка магазину Adopt Me / MM2 */
@@ -2979,7 +3803,7 @@ if __name__ == "__main__":
 #|  function applyLabels() {
 #|    document.documentElement.lang = S.lang;
 #|    $('#t_home').textContent = t('tab_home'); $('#t_adopt').textContent = t('tab_adopt');
-#|    $('#t_mm2').textContent = t('tab_mm2'); $('#t_cart').textContent = t('tab_cart');
+#|    $('#t_mm2').textContent = t('tab_mm2'); $('#t_upg').textContent = t('tab_upg'); $('#t_cart').textContent = t('tab_cart');
 #|    $('#t_profile').textContent = t('tab_profile');
 #|    $('#langBtn').textContent = S.lang.toUpperCase();
 #|    $('#tabbar [data-tab=adopt]').classList.toggle('hidden', S.settings.show_adopt !== '1');
@@ -3053,7 +3877,7 @@ if __name__ == "__main__":
 #|  function go(tab) {
 #|    S.tab = tab;
 #|    $$('#tabbar button').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
-#|    ({ home: renderHome, adopt: () => renderCatalog('adopt'), mm2: () => renderCatalog('mm2'), cart: renderCart, profile: renderProfile }[tab])();
+#|    ({ upg: renderUpg, home: renderHome, adopt: () => renderCatalog('adopt'), mm2: () => renderCatalog('mm2'), cart: renderCart, profile: renderProfile }[tab])();
 #|  }
 #|
 #|  async function renderHome() {
@@ -3104,7 +3928,8 @@ if __name__ == "__main__":
 #|  }
 #|
 #|  function supportCard() {
-#|    const u = (S.settings.support_username || '').replace('@', '');
+#|    const u = (S.settings.support_username || '').replace('@', '').trim();
+#|    if (!u) return '';
 #|    return `<div class="panel" style="margin-top:16px"><h3>💬 ${esc(t('support'))}</h3><p class="muted" style="margin:0 0 10px">${esc(t('support_text'))}</p>
 #|      <button class="btn btn-dark btn-block" data-act="support" data-u="${esc(u)}">${esc(t('write_support'))} @${esc(u)}</button></div>`;
 #|  }
@@ -3161,12 +3986,14 @@ if __name__ == "__main__":
 #|        <div class="field"><label>${esc(t('nick_ph'))}</label><input class="input" id="nick" value="${esc(S.nick)}" maxlength="40" autocomplete="off"></div>
 #|        <div class="field"><label>${esc(t('comment_ph'))}</label><textarea class="textarea" id="comment" maxlength="300">${esc(S.comment)}</textarea></div>
 #|        <div class="field"><label>${esc(t('choose_payment'))}</label>${pays}</div>
+#|        ${S.settings.upg_on === '1' ? `<label class="switch-row"><input type="checkbox" id="toinv" ${S.toInv ? 'checked' : ''}> ${esc(t('upg_to_inv'))}</label>` : ''}
 #|        <p class="muted">${esc(t('pay_note'))}</p>
 #|        <button class="btn btn-buy btn-block" data-act="checkout" ${S.payments.length ? '' : 'disabled'}>${esc(t('place_order'))} · ${money(c.total)}</button>
 #|      </div>`);
 #|    $('#nick').addEventListener('input', e => S.nick = e.target.value);
 #|    $('#comment').addEventListener('input', e => S.comment = e.target.value);
 #|    $('#promo').addEventListener('input', e => S.promo = e.target.value);
+#|    const ti = $('#toinv'); if (ti) ti.addEventListener('change', e => S.toInv = e.target.checked);
 #|  }
 #|
 #|  async function checkout() {
@@ -3174,7 +4001,7 @@ if __name__ == "__main__":
 #|    if (!S.nick.trim()) { toast(t('nick_required')); $('#nick').focus(); return; }
 #|    if (S.settings.shop_open !== '1') { toast(t('shop_closed')); return; }
 #|    const btn = $('[data-act=checkout]'); btn.disabled = true;
-#|    const r = await api('/order', { nick: S.nick.trim(), payment_id: S.payId, promo: S.cart.promo || '', comment: S.comment });
+#|    const r = await api('/order', { nick: S.nick.trim(), payment_id: S.payId, promo: S.cart.promo || '', comment: S.comment, to_inv: S.toInv ? 1 : 0 });
 #|    btn.disabled = false;
 #|    if (!r.ok) { toast(r.message || t('error')); return; }
 #|    hap('medium');
@@ -3204,6 +4031,159 @@ if __name__ == "__main__":
 #|    if (r.some(o => o.status === 'done')) {
 #|      $('#reviewBox').innerHTML = `<button class="btn btn-block" data-act="reviewform">⭐ ${esc(t('write_review'))}</button>`;
 #|    }
+#|  }
+#|
+#|
+#|  // ───────────── апгрейдер ─────────────
+#|  const U = { sub: 'play', d: null, sel: new Set(), target: null, q: null, busy: false, targets: [] };
+#|  const sleep = ms => new Promise(r => setTimeout(r, ms));
+#|  const CIRC = 2 * Math.PI * 120;
+#|  const invThumb = i => photoUrl(i) ? `<img src="${esc(photoUrl(i))}" alt="">` : (i.game === 'mm2' ? '🔪' : '🐾');
+#|  const stakeSum = () => (U.d ? U.d.inventory : []).filter(i => U.sel.has(i.id)).reduce((a, i) => a + i.value, 0);
+#|
+#|  function wheelSVG(chance, deg) {
+#|    const arc = Math.max(0, Math.min(100, chance || 0)) / 100 * CIRC;
+#|    return `<svg viewBox="0 0 300 300" class="wheel"><circle cx="150" cy="150" r="120" class="w-bg"/>
+#|      <circle cx="150" cy="150" r="120" class="w-win" transform="rotate(-90 150 150)" stroke-dasharray="${arc} ${CIRC}"/>
+#|      <circle cx="150" cy="150" r="92" class="w-in"/>
+#|      <g id="ptr" style="transform-origin:150px 150px;transform:rotate(${deg || 0}deg)"><path d="M150 36 L138 6 L162 6 Z" class="w-ptr"/></g></svg>`;
+#|  }
+#|
+#|  async function renderUpg() {
+#|    setView(skeletons(2));
+#|    const d = await api('/upg/state'); U.d = d;
+#|    if (d.error) { setView(empty('⚠️', t('error'))); return; }
+#|    if (!d.enabled) { setView(`<div class="upg-card center"><div class="big">🔒</div><h2>${esc(t('upg_title'))}</h2><p>${esc(t('upg_closed'))}</p></div>`); return; }
+#|    if (d.banned) { setView(empty('⛔', t('upg_err_banned'))); return; }
+#|    if (d.age_gate && !d.age_ok) {
+#|      setView(`<div class="upg-card center"><div class="big">🔞</div><h2>${esc(t('upg_title'))}</h2><p>${esc(t('upg_age_text'))}</p>
+#|        <button class="btn btn-buy btn-block" data-act="upgage">${esc(t('upg_age_ok'))}</button></div>`); return;
+#|    }
+#|    const own = new Set(d.inventory.filter(i => i.status === 'owned').map(i => i.id));
+#|    U.sel = new Set([...U.sel].filter(x => own.has(x)));
+#|    drawUpg();
+#|  }
+#|
+#|  function drawUpg() {
+#|    const d = U.d, c = d.cfg;
+#|    const seg = ['play', 'inv', 'hist', 'top'].map(k => `<button data-act="upgsub" data-k="${k}" class="${U.sub === k ? 'on' : ''}">${esc(t('upg_sub_' + k))}</button>`).join('');
+#|    let body = '';
+#|    if (U.sub === 'play') {
+#|      const sel = d.inventory.filter(i => U.sel.has(i.id)), tg2 = U.target;
+#|      body = `<div class="upg-card"><div class="upg-top"><span class="upg-chip">🎒 ${d.inventory.filter(i => i.status === 'owned').length}</span>
+#|        <span class="upg-chip">🛡 ${esc(t('upg_fair'))}</span><span class="upg-chip">🏆 ${d.stats.w}/${d.stats.n}</span></div>
+#|        <div class="wheel-wrap">${wheelSVG(U.q ? U.q.chance : 0)}<div class="wheel-c"><b>${U.q ? U.q.chance + '%' : '—'}</b><span>${esc(t('upg_chance'))}</span></div></div>
+#|        <div class="upg-info"><div>${U.q ? 'x' + U.q.mult : '—'}<small>${esc(t('upg_mult'))}</small></div><div>${sel.length ? money(stakeSum()) : '—'}<small>${esc(t('upg_stake'))}</small></div></div>
+#|        <div class="upg-two">
+#|          <button class="upg-box" data-act="pickitems"><h4>${esc(t('upg_pick_items'))}</h4><div class="upg-ph">${sel.length ? sel.slice(0, 4).map(invThumb).join('') : '🎁'}</div><span>${sel.length ? sel.length + ' · ' + money(stakeSum()) : esc(t('upg_your_items'))}</span></button>
+#|          <button class="upg-box" data-act="picktarget"><h4>${esc(t('upg_pick_target'))}</h4><div class="upg-ph">${tg2 ? invThumb(tg2) : '⭐'}</div><span>${tg2 ? esc(tg2.name) + ' · ' + money(tg2.price) : esc(t('upg_target'))}</span></button></div>
+#|        <button class="btn btn-buy btn-block" data-act="upggo" ${U.q && !U.busy ? '' : 'disabled'}>${esc(t('upg_go'))}</button>
+#|        <details class="fair"><summary>🛡 ${esc(t('upg_fair'))}</summary><p>${esc(t('upg_fair_info'))}</p><div class="mono">hash: ${esc(d.seed.hash)}<br>nonce: ${d.seed.nonce}</div>
+#|        <p>${esc(t('upg_edge_note', { p: c.edge, a: c.min_mult, b: c.max_mult, n: c.max_items }))}</p></details></div>`;
+#|    } else body = `<div id="upgBody">${skeletons(1)}</div>`;
+#|    setView(`<div class="seg" style="margin-bottom:12px">${seg}</div>${body}`);
+#|    if (U.sub !== 'play') loadUpgSub();
+#|  }
+#|
+#|  async function loadUpgSub() {
+#|    const box = $('#upgBody'); if (!box) return;
+#|    if (U.sub === 'inv') {
+#|      const inv = U.d.inventory;
+#|      box.innerHTML = inv.length ? inv.map(i => `<div class="row"><div class="th">${invThumb(i)}</div><div class="mid"><b>${esc(i.name)}</b><span class="muted">${money(i.value)} · ${esc(t('upg_st_' + i.status))}</span></div>
+#|        ${i.status === 'owned' && U.d.withdraw ? `<button class="btn btn-sm btn-ghost" data-act="upgwd" data-id="${i.id}">${esc(t('upg_withdraw'))}</button>` : ''}</div>`).join('') : empty('🎒', t('upg_inv_empty'));
+#|    } else if (U.sub === 'hist') {
+#|      const h = await api('/upg/history');
+#|      box.innerHTML = Array.isArray(h) && h.length ? h.map(r => `<div class="hrow"><b>${r.win ? '✅' : '❌'} ${money(r.stake)} → ${esc(r.target)} (${money(r.value)})</b>
+#|        <div class="muted">${esc(t('upg_chance'))} ${r.chance}% · ${esc(t('upg_roll', { r: r.roll, c: r.chance }))}</div>
+#|        <details class="faq"><summary class="muted">${esc(t('upg_fair'))}</summary><div class="mono">seed: ${esc(r.seed)}<br>hash: ${esc(r.hash)}<br>client: ${esc(r.client_seed)} · nonce: ${r.nonce}</div></details></div>`).join('') : empty('📜', t('upg_no_hist'));
+#|    } else {
+#|      const f = await api('/upg/feed');
+#|      const row = r => `<div class="hrow">${r.win ? '🏆' : '💨'} <b>${esc(r.name)}</b> ${money(r.stake)} → ${esc(r.target)} <span class="muted">(${r.chance}%)</span></div>`;
+#|      box.innerHTML = `<div class="panel"><h3>${esc(t('upg_top'))}</h3>${(f.top || []).map(row).join('') || esc(t('upg_no_hist'))}</div>
+#|        <div class="panel"><h3>${esc(t('upg_feed'))}</h3>${(f.feed || []).map(row).join('') || esc(t('upg_no_hist'))}</div>`;
+#|    }
+#|  }
+#|
+#|  async function refreshQuote() {
+#|    U.q = null;
+#|    if (U.sel.size && U.target) {
+#|      const r = await api(`/upg/quote?ids=${[...U.sel].join(',')}&target=${U.target.id}`);
+#|      if (r.ok) U.q = r; else toast(r.message || t('error'));
+#|    }
+#|    drawUpg();
+#|  }
+#|
+#|  function pickItems() {
+#|    const own = U.d.inventory.filter(i => i.status === 'owned');
+#|    if (!own.length) { toast(t('upg_inv_empty')); return; }
+#|    openSheet(`<h2>${esc(t('upg_your_items'))}</h2><div class="grid">${own.map(i => `<div class="card pick ${U.sel.has(i.id) ? 'sel' : ''}" data-act="toggleinv" data-id="${i.id}">
+#|      <div class="ph">${photoUrl(i) ? `<img src="${esc(photoUrl(i))}" alt="">` : `<div class="noimg">${i.game === 'mm2' ? '🔪' : '🐾'}</div>`}</div>
+#|      <div class="info"><h3>${esc(i.name)}</h3><div class="price">${money(i.value)}</div></div></div>`).join('')}</div>
+#|      <button class="btn btn-buy btn-block" style="margin-top:14px" data-act="pickdone">${esc(t('upg_confirm'))}</button>`);
+#|  }
+#|
+#|  async function pickTarget() {
+#|    const stake = stakeSum();
+#|    if (!stake) { toast(t('upg_pick_items')); return; }
+#|    openSheet(`<h2>${esc(t('upg_target'))}</h2><div id="tgBox">${skeletons(2)}</div>`);
+#|    const r = await api('/products?in_stock=1&limit=200&sort=price_asc');
+#|    const c = U.d.cfg;
+#|    U.targets = r.items || [];
+#|    $('#tgBox').innerHTML = `<div class="grid">${U.targets.map(p => {
+#|      const mult = p.price / stake, ch = stake / p.price * 100 * (1 - c.edge / 100);
+#|      const ok = mult >= c.min_mult && mult <= c.max_mult && ch >= c.min_chance;
+#|      return `<div class="card pick ${ok ? '' : 'dis'} ${U.target && U.target.id === p.id ? 'sel' : ''}" data-act="settarget" data-id="${p.id}">
+#|        <div class="ph">${phHTML(p)}${ok ? `<span class="chance-tag">${Math.min(ch, c.max_chance).toFixed(1)}%</span>` : ''}</div>
+#|        <div class="info"><h3>${esc(p.name)}</h3><div class="price">${money(p.price)}</div></div></div>`;
+#|    }).join('')}</div>`;
+#|  }
+#|
+#|  async function upgGo() {
+#|    if (U.busy || !U.q) return;
+#|    U.busy = true; drawUpg();
+#|    const r = await api('/upg/go', { ids: [...U.sel], target: U.target.id, client_seed: Math.random().toString(36).slice(2, 10) });
+#|    if (!r.ok) { U.busy = false; toast(r.message || t('error')); renderUpg(); return; }
+#|    const g = $('#ptr');
+#|    if (g) {
+#|      g.style.transition = 'none'; g.style.transform = 'rotate(0deg)'; void g.getBoundingClientRect();
+#|      g.style.transition = 'transform 4.8s cubic-bezier(.12,.72,.12,1)';
+#|      g.style.transform = `rotate(${360 * 6 + r.roll * 3.6}deg)`;
+#|      for (let i = 0; i < 6; i++) { hap('light'); await sleep(750); }
+#|    } else await sleep(1500);
+#|    hap(r.win ? 'heavy' : 'rigid');
+#|    openSheet(`<div class="res"><div class="big">${r.win ? '🎉' : '💨'}</div><h2>${esc(r.win ? t('upg_win') : t('upg_lose'))}</h2>
+#|      <p>${esc(r.target)} · ${esc(t('upg_chance'))} ${r.chance}% · x${r.mult}</p><p class="muted">${esc(t('upg_roll', { r: r.roll, c: r.chance }))}</p>
+#|      <details class="faq"><summary>🛡 ${esc(t('upg_fair'))}</summary><div class="mono">seed: ${esc(r.server_seed)}<br>hash: ${esc(r.seed_hash)}<br>client: ${esc(r.client_seed)} · nonce: ${r.nonce}</div></details>
+#|      <button class="btn btn-buy btn-block" style="margin-top:14px" data-act="upgclose">OK</button></div>`);
+#|    U.sel.clear(); U.target = null; U.q = null; U.busy = false;
+#|  }
+#|
+#|  function upgWithdraw(id) {
+#|    openSheet(`<h2>${esc(t('upg_withdraw'))}</h2><div class="field"><label>${esc(t('nick_ph'))}</label><input class="input" id="wdnick" value="${esc(S.me.roblox_nick || '')}" maxlength="40"></div>
+#|      <button class="btn btn-buy btn-block" data-act="wdgo" data-id="${id}">${esc(t('upg_withdraw'))}</button>`);
+#|  }
+#|
+#|  async function upgClick(el, id) {
+#|    switch (el.dataset.act) {
+#|      case 'upgsub': U.sub = el.dataset.k; drawUpg(); return true;
+#|      case 'upgage': await api('/upg/age', {}); renderUpg(); return true;
+#|      case 'pickitems': pickItems(); return true;
+#|      case 'picktarget': pickTarget(); return true;
+#|      case 'toggleinv': {
+#|        if (U.sel.has(id)) U.sel.delete(id); else if (U.sel.size < U.d.cfg.max_items) U.sel.add(id); else toast(t('upg_err_items'));
+#|        el.classList.toggle('sel', U.sel.has(id)); return true;
+#|      }
+#|      case 'pickdone': closeSheet(); U.target = null; refreshQuote(); return true;
+#|      case 'settarget': U.target = U.targets.find(p => p.id === id); closeSheet(); refreshQuote(); return true;
+#|      case 'upggo': upgGo(); return true;
+#|      case 'upgclose': closeSheet(); renderUpg(); return true;
+#|      case 'upgwd': upgWithdraw(id); return true;
+#|      case 'wdgo': {
+#|        const r = await api('/upg/withdraw', { id, nick: ($('#wdnick') || {}).value });
+#|        closeSheet(); toast(r.ok ? t('upg_withdraw_ok') : (r.message || t('error'))); renderUpg(); return true;
+#|      }
+#|    }
+#|    return false;
 #|  }
 #|
 #|  // ───────────── шторка (деталі товару) ─────────────
@@ -3262,6 +4242,7 @@ if __name__ == "__main__":
 #|    if (e.target.classList.contains('sheet-bg')) { closeSheet(); return; }
 #|    const el = e.target.closest('[data-act]'); if (!el) return;
 #|    const id = +el.dataset.id;
+#|    if (await upgClick(el, id)) return;
 #|    switch (el.dataset.act) {
 #|      case 'open': openProduct(id); break;
 #|      case 'add': {
@@ -3316,7 +4297,7 @@ if __name__ == "__main__":
 #|  async function boot() {
 #|    const r = await api('/bootstrap');
 #|    if (r.error) {
-#|      $('#splash').innerHTML = `<div style="padding:30px;text-align:center;font-weight:800">⚠️<br>Open this page from Telegram</div>`;
+#|      $('#splash').innerHTML = `<div style="padding:30px;text-align:center;font-weight:800">${r.error === 'sub' ? '📢<br>Підпишись на канали в боті та натисни «Перевірити»<br>Подпишись на каналы в боте и нажми «Проверить»' : '⚠️<br>Open this page from Telegram'}</div>`;
 #|      return;
 #|    }
 #|    S.me = r.user; S.settings = r.settings; S.texts = r.texts; S.lang = r.user.lang || 'uk';
@@ -3507,7 +4488,7 @@ if __name__ == "__main__":
 #|  const ask = msg => (tg && tg.showConfirm) ? new Promise(res => tg.showConfirm(msg, res)) : Promise.resolve(confirm(msg));
 #|
 #|  const TABS = [['dash', '📊 Огляд'], ['products', '📦 Товари'], ['orders', '🧾 Замовлення'], ['design', '🎨 Дизайн'], ['effects', '❄️ Ефекти'],
-#|    ['shop', '⚙️ Магазин'], ['texts', '✏️ Тексти'], ['payments', '💳 Оплата'], ['promos', '🏷 Промокоди'], ['banners', '🖼 Банери'],
+#|    ['upg', '🎰 Апгрейдер'], ['shop', '⚙️ Магазин'], ['texts', '✏️ Тексти'], ['payments', '💳 Оплата'], ['promos', '🏷 Промокоди'], ['banners', '🖼 Банери'],
 #|    ['users', '👥 Юзери'], ['broadcast', '📣 Розсилка'], ['more', '📜 Відгуки/Логи']];
 #|  let tab = 'dash';
 #|  const main = $('#main');
@@ -3519,7 +4500,7 @@ if __name__ == "__main__":
 #|    tab = k;
 #|    $$('#tabs .pill').forEach(b => b.classList.toggle('on', b.dataset.tab === k));
 #|    main.innerHTML = '<div class="skel"></div>';
-#|    ({ dash, products, orders, design: () => settingsTab('design'), effects: () => settingsTab('effects'), shop: () => settingsTab('shop'), texts, payments, promos, banners, users, broadcast, more }[k])();
+#|    ({ dash, products, orders, design: () => settingsTab('design'), effects: () => settingsTab('effects'), shop: () => settingsTab('shop'), upg: upgTab, texts, payments, promos, banners, users, broadcast, more }[k])();
 #|  }
 #|
 #|  // ───────────── універсальна форма налаштувань ─────────────
@@ -3544,8 +4525,16 @@ if __name__ == "__main__":
 #|      ['effect_opacity', 'Прозорість (0.1–1)', 'number', { min: 0.1, max: 1, step: 0.05 }],
 #|      ['effect_color', 'Колір (для снігу/бульбашок)', 'color'], ['effect_emoji', 'Свої емодзі (напр. 🐾🔪💛)', 'text'],
 #|    ],
+#|    upg: [
+#|      ['upg_on', 'Апгрейдер відкритий', 'toggle'], ['upg_edge', 'Комісія гри, % (більше → складніше виграти)', 'number', { min: 0, max: 90 }],
+#|      ['upg_max_chance', 'Максимальний шанс, %', 'number', { min: 1, max: 95 }], ['upg_min_chance', 'Мінімальний шанс, %', 'number', { min: 0.1, max: 50, step: 0.1 }],
+#|      ['upg_min_mult', 'Мін. множник (ціль/ставка)', 'number', { min: 1, step: 0.1 }], ['upg_max_mult', 'Макс. множник', 'number', { min: 2 }],
+#|      ['upg_max_items', 'Макс. предметів у ставці', 'number', { min: 1, max: 20 }], ['upg_daily_limit', 'Ліміт апгрейдів на добу (0 = без ліміту)', 'number', { min: 0 }],
+#|      ['upg_age_gate', 'Підтвердження 18+ перед грою', 'toggle'], ['upg_wd_enabled', 'Дозволити вивід предметів у гру', 'toggle'],
+#|      ['upg_notify_value', 'Сповіщати мене про виграші від (сума)', 'number', { min: 0 }],
+#|    ],
 #|    shop: [
-#|      ['shop_open', 'Магазин відкритий', 'toggle'], ['shop_name', 'Назва магазину', 'text'],
+#|      ['shop_open', 'Магазин відкритий', 'toggle'], ['sub_check_on', 'Обовʼязкова підписка на канали/ботів', 'toggle'], ['shop_name', 'Назва магазину', 'text'],
 #|      ['support_username', 'Юз підтримки (видно всім)', 'text'], ['currency', 'Валюта (символ)', 'text'],
 #|      ['default_lang', 'Мова за замовчуванням', 'select', [['uk', 'Українська'], ['ru', 'Русский']]],
 #|      ['min_order', 'Мінімальна сума замовлення', 'number', { min: 0 }], ['max_cart_items', 'Макс. штук одного товару в кошику', 'number', { min: 1 }],
@@ -3595,24 +4584,49 @@ if __name__ == "__main__":
 #|    if (group === 'effects') {
 #|      const preview = () => window.Effects.apply({ ...s, ...collect() });
 #|      $('#form').addEventListener('input', preview); preview();
-#|      main.addEventListener('click', e => {
+#|      main.onclick = e => {
 #|        const b = e.target.closest('[data-preset]'); if (!b) return;
 #|        Object.entries(PRESETS[+b.dataset.preset][1]).forEach(([k, v]) => {
 #|          const el = $(`#form [data-k=${k}]`); if (!el) return;
 #|          if (el.type === 'checkbox') el.checked = v === '1'; else el.value = v;
 #|        });
 #|        preview();
-#|      });
+#|      };
 #|    } else window.Effects.stop();
-#|    main.addEventListener('change', async e => {
+#|    main.onchange = async e => {
 #|      const f = e.target.closest('[data-upl]'); if (!f || !f.files[0]) return;
 #|      const r = await upload(f.files[0]);
 #|      if (r.ok) { $(`#form [data-k=${f.dataset.upl}]`).value = r.url; toast('Завантажено — натисни «Зберегти»'); } else toast('Помилка завантаження');
-#|    });
+#|    };
+#|    if (group === 'shop') subEditor(s);
 #|    $('#saveSet').addEventListener('click', async () => {
 #|      const r = await api('settings', { values: collect() });
 #|      toast(r.ok ? 'Збережено ✅' : 'Помилка');
 #|    });
+#|  }
+#|
+#|  // редактор списку каналів/ботів для обовʼязкової підписки
+#|  function subEditor(s) {
+#|    let chans = [];
+#|    try { chans = JSON.parse(s.sub_channels || '[]'); } catch (e) { chans = []; }
+#|    main.insertAdjacentHTML('beforeend', `<div class="panel" id="subBox"><h3>🔔 Обовʼязкова підписка</h3>
+#|      <p class="muted">Канали з chat_id (@channel або -100…) перевіряються через Telegram (бот має бути адміном каналу). Боти й посилання без chat_id — підтвердження кнопкою «Перевірити». Вмикається перемикачем вище.</p>
+#|      <div id="scList"></div><div class="inline"><button class="btn btn-sm btn-ghost" id="scAdd">＋ Додати</button></div>
+#|      <button class="btn btn-buy btn-block" id="scSave" style="margin-top:10px">💾 Зберегти підписку</button></div>`);
+#|    const draw = () => {
+#|      $('#scList').innerHTML = chans.map((c, i) => `<div class="panel"><div class="field"><label>Назва кнопки</label><input class="input" data-sc="title" data-i="${i}" value="${esc(c.title)}"></div>
+#|        <div class="field"><label>Посилання (https://t.me/…)</label><input class="input" data-sc="url" data-i="${i}" value="${esc(c.url)}"></div>
+#|        <div class="field"><label>chat_id (@channel або -100…, порожньо для ботів)</label><input class="input" data-sc="chat_id" data-i="${i}" value="${esc(c.chat_id)}"></div>
+#|        <button class="ibtn red" data-scdel="${i}">🗑 Видалити</button></div>`).join('') || '<span class="muted">Список порожній</span>';
+#|    };
+#|    draw();
+#|    $('#subBox').addEventListener('input', e => { const el = e.target.closest('[data-sc]'); if (el) chans[+el.dataset.i][el.dataset.sc] = el.value; });
+#|    $('#subBox').addEventListener('click', e => { const d = e.target.closest('[data-scdel]'); if (d) { chans.splice(+d.dataset.scdel, 1); draw(); } });
+#|    $('#scAdd').onclick = () => { chans.push({ title: '', url: '', chat_id: '' }); draw(); };
+#|    $('#scSave').onclick = async () => {
+#|      const r = await api('settings', { values: { sub_channels: JSON.stringify(chans) } });
+#|      toast(r.ok ? 'Збережено ✅' : 'Помилка: перевір посилання'); if (r.ok) settingsTab('shop');
+#|    };
 #|  }
 #|
 #|  // ───────────── огляд ─────────────
@@ -3857,6 +4871,43 @@ if __name__ == "__main__":
 #|    rowText: b => `<b>${esc(b.emoji)} ${esc(b.title_uk)}</b><span class="muted">${esc(b.text_uk)}</span>`,
 #|    save: d => api('banner', d), del: b => api('banner/delete', { id: b.id }),
 #|  });
+#|
+#|
+#|  // ───────────── апгрейдер ─────────────
+#|  async function upgTab() {
+#|    window.Effects.stop();
+#|    const [d, s, pr] = await Promise.all([api('upg'), api('settings'), api('products?limit=300')]);
+#|    const st = d.stats, rate = st.n ? Math.round(st.w / st.n * 1000) / 10 : 0;
+#|    const prods = pr.items || [];
+#|    main.innerHTML = `<div class="panel"><h3>🎰 Апгрейдер: ${d.on ? '🟢 відкрито' : '🔴 закрито'}</h3>
+#|      <button class="btn btn-block ${d.on ? 'btn-dark' : ''}" id="upgT">${d.on ? '🔒 Закрити зараз' : '🔓 Відкрити'}</button>
+#|      <p class="muted">Закриття діє миттєво: нові ігри блокуються, інвентар і виведення зберігаються. Те саме в боті: /upgrader off</p></div>
+#|      <div class="kpis"><div class="kpi"><b>${st.n}</b><span>Ігор</span></div><div class="kpi"><b>${rate}%</b><span>Перемог гравців</span></div>
+#|      <div class="kpi"><b>${st.staked}</b><span>Поставлено</span></div><div class="kpi"><b>${st.paid}</b><span>Виграно гравцями</span></div>
+#|      <div class="kpi"><b>${Math.round((st.staked - st.paid) * 100) / 100}</b><span>Профіт гри</span></div><div class="kpi"><b>${st.claims}</b><span>Запитів на вивід</span></div></div>
+#|      <div class="panel" style="margin-top:12px" id="form"><h3>Налаштування</h3>${DEFS.upg.map(x => fieldHTML(x, s[x[0]])).join('')}
+#|      <p class="muted">Шанс гравця = ставка / ціна цілі × (1 − комісія). Гравець бачить точний шанс до гри, а результат можна перевірити (provably fair).</p>
+#|      <button class="btn btn-buy btn-block" id="saveSet">💾 Зберегти</button></div>
+#|      <div class="panel"><h3>📤 Запити на вивід</h3>${d.claims.map(c => `<div class="hrow"><b>${esc(c.name)}</b> (${c.value})<div class="muted">${esc(c.first_name || c.user_id)} ${c.username ? '@' + esc(c.username) : ''} · Roblox: <b>${esc(c.nick)}</b></div>
+#|        <div class="inline"><button class="ibtn on" data-claim="delivered" data-id="${c.id}">✅ Передано</button><button class="ibtn" data-claim="owned" data-id="${c.id}">↩️ Повернути</button></div></div>`).join('') || '<span class="muted">Немає</span>'}</div>
+#|      <div class="panel"><h3>🎁 Видати предмет в інвентар</h3><div class="field"><label>ID користувача</label><input class="input" type="number" id="gUser"></div>
+#|      <div class="field"><label>Предмет</label><select class="select" id="gProd">${prods.map(p => `<option value="${p.id}">${esc(p.name)} (${p.price})</option>`).join('')}</select></div>
+#|      <div class="field"><label>Вартість для апгрейду (порожньо = ціна товару)</label><input class="input" type="number" id="gVal"></div>
+#|      <button class="btn btn-block" id="gGo">Видати</button></div>
+#|      <div class="panel"><h3>Останні ігри</h3>${d.history.map(h => `<div class="log">${fmtDate(h.created)} · ${h.win ? '✅' : '❌'} ${esc(h.first_name || h.user_id)} ${h.username ? '@' + esc(h.username) : ''}: ${h.stake_value} → ${esc(h.target_name)} (${h.target_value}) · ${h.chance}% · roll ${h.roll}
+#|      <button class="ibtn" data-uban="${h.user_id}">⛔</button></div>`).join('') || '<span class="muted">Ігор ще не було</span>'}</div>`;
+#|    $('#upgT').onclick = async () => { await api('upg/toggle', { on: !d.on }); upgTab(); };
+#|    $('#saveSet').onclick = async () => {
+#|      const v = {}; $$('#form [data-k]').forEach(el => { v[el.dataset.k] = el.type === 'checkbox' ? (el.checked ? '1' : '0') : el.value; });
+#|      const r = await api('settings', { values: v }); toast(r.ok ? 'Збережено ✅' : 'Помилка'); upgTab();
+#|    };
+#|    $$('[data-claim]').forEach(b => b.onclick = async () => { await api('upg/claim', { id: +b.dataset.id, status: b.dataset.claim }); upgTab(); });
+#|    $$('[data-uban]').forEach(b => b.onclick = async () => { if (await ask('Заблокувати користувачу доступ до апгрейдера?')) { await api('upg/ban', { id: +b.dataset.uban, banned: true }); toast('Заблоковано'); } });
+#|    $('#gGo').onclick = async () => {
+#|      const r = await api('upg/grant', { user_id: +$('#gUser').value, product_id: +$('#gProd').value, value: $('#gVal').value });
+#|      toast(r.ok ? 'Видано ✅' : (r.message || 'Помилка'));
+#|    };
+#|  }
 #|
 #|  // ───────────── користувачі ─────────────
 #|  let uq = '';
