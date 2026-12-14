@@ -15,7 +15,7 @@ import shutil
 import sys
 from pathlib import Path
 
-VERSION = "2026-12-14.1"
+VERSION = "2026-12-14.2"
 ROOT = Path(__file__).resolve().parent
 APP = ROOT / "shopbot"
 P = "#|"
@@ -132,6 +132,14 @@ if __name__ == "__main__":
 #|
 #|## Відгуки
 #|Після статусу «Видано» клієнт отримує кнопки ⭐1–5, потім може написати текст або пропустити. На одне замовлення — один відгук.
+#|
+#|## 🆕 Розширення v2026-12-14.2
+#|**Арена (вкладка 🎮)**: скрині, Hi-Lo, міни, краш, плінко, слоти, монетка, memory, тап-гонка, вікторина, зоопарк петів (пасивний дохід), батл-пас (30 рівнів), косметика (аватари/рамки), лотерея з призом із магазину, джекпот, PvP-дуелі, погодинний і VIP-бонуси, подарунки монет, рейтинги з тижневими нагородами, статистика.
+#|**Гаманець RKIFY Pay (💳 у шапці)**: віртуальна картка (діє лише в боті, не банківська), 3D-анімація, поповнення через твої реквізити з підтвердженням, перекази між картками, виведення, заморожування, теми карток за VIP-рівнем, оплата замовлень з балансу.
+#|**Маркет (🏪)**: гравці продають предмети Adopt Me/MM2 за реальні гроші (ескроу, комісія, модерація, спори, авто-завершення), **швидкий викуп** магазином за монети 🪙 або на баланс ₴.
+#|**Апгрейдер ускладнено**: комісія 38%, макс. шанс 35%, «жар» (кожна перемога за добу множить шанс на 0.8), ліміт 3 перемоги/добу, штраф шансу для множників > ×10. Усе в адмінці → 🎰 Апгрейдер.
+#|**Адмінка**: 💳 Vault (черга поповнень/виведень/оголошень/угод/викупів, корекція балансу, лотерея) і 🕹 Арена (всі налаштування). Команди бота: /arena /wallet /market, адмін: /vault, /addbal id сума.
+#|**Важливо**: у «Арена → mk_shop_nick» вкажи свій нік у Roblox — туди гравці передають предмети на викуп. Кнопки адміну приходять у бот (✅/❌).
 #|@@END
 #|@@FILE shopbot/config.py
 #|"""Налаштування проєкту. Значення беруться зі змінних середовища або з файлу .env"""
@@ -254,6 +262,9 @@ if __name__ == "__main__":
 #|    import engage            # ігровий шар: власні таблиці та колонки промокодів (безпечні міграції)
 #|    await engage.migrate()
 #|    await _seed()
+#|    import vault, arcade    # розширення: гаманець/маркет та арена (власні таблиці й налаштування)
+#|    await vault.migrate()
+#|    await arcade.migrate()
 #|
 #|
 #|async def close():
@@ -1650,10 +1661,19 @@ if __name__ == "__main__":
 #|        return None, "upg_err_items"
 #|    mult = target["price"] / stake
 #|    raw = stake / target["price"] * 100 * (1 - c["edge"] / 100)
+#|    # ускладнення: «жар» (кожна перемога за добу множить шанс на (1−крок)), ліміт перемог на добу, податок на великі множники
+#|    s = await db.settings()
+#|    wins = (await db.fetchone("SELECT COUNT(*) c FROM upgrades WHERE user_id=? AND win=1 AND created>=?", (uid, db.now() - 86400)))["c"]
+#|    wcap = int(float(s.get("upg_win_cap") or 0))
+#|    if wcap and wins >= wcap:
+#|        return None, "upg_err_wincap"
+#|    raw *= (1 - min(0.9, float(s.get("upg_heat_step") or 0))) ** wins
+#|    if mult > 10:
+#|        raw *= float(s.get("upg_big_tax") or 1)
 #|    if mult < c["min_mult"] or mult > c["max_mult"] or raw < c["min_chance"]:
 #|        return None, "upg_err_mult"
 #|    return {"rows": rows, "ids": ids, "stake": stake, "target": target, "mult": round(mult, 2),
-#|            "chance": round(min(raw, c["max_chance"]), 2)}, None
+#|            "chance": round(min(raw, c["max_chance"]), 2), "heat": wins}, None
 #|
 #|
 #|async def play(bot: Bot, user: dict, ids: list[int], target_id: int, client_seed: str):
@@ -4863,7 +4883,8 @@ if __name__ == "__main__":
 #|
 #|async def sanitize_settings(values: dict) -> dict:
 #|    """Нормалізація перед збереженням: список каналів, і головне — UK та RU не можуть бути вимкнені одночасно."""
-#|    values = {k: v for k, v in values.items() if k in seed.DEFAULT_SETTINGS and k != "last_broadcast"}
+#|    import arcade, vault
+#|    values = {k: v for k, v in values.items() if (k in seed.DEFAULT_SETTINGS or k in vault.VDEF or k in arcade.ADEF or k in vault.UPG_EXTRA) and k != "last_broadcast"}
 #|    if "sub_channels" in values:
 #|        values["sub_channels"] = sanitize_sub_channels(values["sub_channels"])
 #|    cur = await db.settings()
@@ -5270,6 +5291,8 @@ if __name__ == "__main__":
 #|    r.add_get(a + "export/settings", adm_export_settings)
 #|    r.add_post(a + "import/settings", adm_import_settings)
 #|    r.add_post(a + "order/receipt", adm_order_receipt)
+#|    import arcade_api
+#|    arcade_api.register(r)
 #|    # файли
 #|    r.add_static("/uploads", config.UPLOAD_DIR)
 #|    r.add_static("/", config.WEBAPP_DIR, show_index=False)
@@ -5302,6 +5325,8 @@ if __name__ == "__main__":
 #|import config
 #|import db
 #|import engage
+#|import arcade
+#|import arcade_bot
 #|import engage_bot
 #|import server
 #|import services
@@ -6384,11 +6409,13 @@ if __name__ == "__main__":
 #|
 #|# ═════════════ запуск ═════════════
 #|async def setup_bot(bot: Bot):
-#|    await bot.set_my_commands([BotCommand(command="start", description="Меню / Menu")])
+#|    await bot.set_my_commands([BotCommand(command="start", description="Меню / Menu"), BotCommand(command="arena", description="🎮 Арена / Arena"),
+#|                               BotCommand(command="wallet", description="💳 Гаманець / Wallet"), BotCommand(command="market", description="🏪 Маркет / Market")])
 #|    if config.ADMIN_ID:
 #|        from aiogram.types import BotCommandScopeChat
 #|        await bot.set_my_commands(
-#|            [BotCommand(command="start", description="Меню"), BotCommand(command="admin", description="Адмін-меню")],
+#|            [BotCommand(command="start", description="Меню"), BotCommand(command="admin", description="Адмін-меню"), BotCommand(command="arena", description="Арена"),
+#|             BotCommand(command="wallet", description="Гаманець"), BotCommand(command="market", description="Маркет"), BotCommand(command="vault", description="Vault: черга")],
 #|            scope=BotCommandScopeChat(chat_id=config.ADMIN_ID))
 #|    if config.WEBAPP_URL:
 #|        await bot.set_chat_menu_button(menu_button=MenuButtonWebApp(text="🛍 Shop", web_app=WebAppInfo(url=config.WEBAPP_URL + "/")))
@@ -6405,11 +6432,14 @@ if __name__ == "__main__":
 #|    dp.callback_query.outer_middleware(UserMiddleware())
 #|    dp.include_router(admin)
 #|    dp.include_router(engage_bot.admin)
+#|    dp.include_router(arcade_bot.admin)
+#|    dp.include_router(arcade_bot.router)
 #|    dp.include_router(engage_bot.router)
 #|    dp.include_router(router)
 #|    runner = await server.start(bot)
 #|    asyncio.create_task(services.expire_loop(bot))
 #|    asyncio.create_task(services.restock_loop(bot))
+#|    asyncio.create_task(arcade.tick(bot))
 #|    await setup_bot(bot)
 #|    await bot.delete_webhook(drop_pending_updates=True)
 #|    log.info("Бот запущено. Веб-сервер: http://%s:%s", config.HOST, config.PORT)
@@ -6436,6 +6466,7 @@ if __name__ == "__main__":
 #|<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 #|<link href="https://fonts.googleapis.com/css2?family=Unbounded:wght@500;700;800&family=Manrope:wght@400;600;700;800&display=swap" rel="stylesheet">
 #|<link rel="stylesheet" href="/tma.css">
+#|<link rel="stylesheet" href="/arcade.css">
 #|<script src="https://telegram.org/js/telegram-web-app.js"></script>
 #|</head>
 #|<body class="tma anim">
@@ -6445,6 +6476,8 @@ if __name__ == "__main__":
 #|<header class="top">
 #|  <div class="brand"><span id="logo" class="logo">⭐</span><b id="shopName">RKEFY Shop</b></div>
 #|  <div class="top-actions">
+#|    <button id="walletBtn" class="chip chip-wal" data-go="wallet" aria-label="Wallet">💳 <b id="walBal">0</b></button>
+#|    <button id="cartTop" class="chip" data-go="cart" aria-label="Cart">🛒<b id="cartTopN" class="hidden"></b></button>
 #|    <button id="langBtn" class="chip" aria-label="Language">UK</button>
 #|    <button id="adminBtn" class="chip chip-dark hidden" aria-label="Admin">⚙</button>
 #|  </div>
@@ -6460,8 +6493,10 @@ if __name__ == "__main__":
 #|  <button data-tab="home"><span>🏠</span><em id="t_home"></em></button>
 #|  <button data-tab="adopt"><span>🐾</span><em id="t_adopt"></em></button>
 #|  <button data-tab="mm2"><span>🔪</span><em id="t_mm2"></em></button>
-#|  <button data-tab="upg"><span>🎰</span><em id="t_upg"></em></button>
-#|  <button data-tab="cart"><span>🛒<b id="cartBadge" class="badge hidden">0</b></span><em id="t_cart"></em></button>
+#|  <button data-tab="arena"><span>🎮</span><em id="t_arena">Арена</em></button>
+#|  <button data-tab="market"><span>🏪</span><em id="t_market">Маркет</em></button>
+#|  <button data-tab="upg" class="hidden"><span>🎰</span><em id="t_upg"></em></button>
+#|  <button data-tab="cart" class="hidden"><span>🛒<b id="cartBadge" class="badge hidden">0</b></span><em id="t_cart"></em></button>
 #|  <button data-tab="profile"><span>👤</span><em id="t_profile"></em></button>
 #|</nav>
 #|
@@ -6470,6 +6505,7 @@ if __name__ == "__main__":
 #|
 #|<script src="/effects.js"></script>
 #|<script src="/app.js"></script>
+#|<script src="/arcade.js"></script>
 #|</body>
 #|</html>
 #|@@END
@@ -7356,6 +7392,7 @@ if __name__ == "__main__":
 #|    const n = S.cart.items.reduce((a, i) => a + i.qty, 0);
 #|    const b = $('#cartBadge');
 #|    b.textContent = n; b.classList.toggle('hidden', n === 0);
+#|    const ct = $('#cartTopN'); if (ct) { ct.textContent = n; ct.classList.toggle('hidden', n === 0); }
 #|    b.classList.remove('bump'); void b.offsetWidth; b.classList.add('bump');
 #|    updateCartBar(n);
 #|  }
@@ -7459,7 +7496,8 @@ if __name__ == "__main__":
 #|    S.tab = tab;
 #|    $$('#tabbar button').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
 #|    moveInd(); updateCartBar();
-#|    ({ upg: renderUpg, home: renderHome, adopt: () => renderCatalog('adopt'), mm2: () => renderCatalog('mm2'), cart: renderCart, profile: renderProfile }[tab])();
+#|    const ext = (window.RKX && window.RKX.tabs) || {};
+#|    ({ upg: renderUpg, home: renderHome, adopt: () => renderCatalog('adopt'), mm2: () => renderCatalog('mm2'), cart: renderCart, profile: renderProfile, ...ext }[tab] || renderHome)();
 #|  }
 #|
 #|  async function renderHome() {
@@ -7713,7 +7751,7 @@ if __name__ == "__main__":
 #|      <div class="muted" style="margin:6px 0">${o.items.map(i => esc(i.name) + ' ×' + i.qty).join(', ')}</div>
 #|      ${o.admin_note && o.admin_note !== 'timeout' && ['rejected', 'cancelled'].includes(o.status) ? `<div class="muted" style="color:var(--bad)">❗ ${esc(t('order_reason', { note: o.admin_note }))}</div>` : ''}
 #|      <div style="display:flex;justify-content:space-between;align-items:center"><b>${money(o.total)}</b>
-#|      ${o.status === 'new' ? `<button class="btn btn-sm btn-ghost" data-act="cancelorder" data-id="${o.id}">${esc(t('cancel_order'))}</button>` : ''}</div></div>`).join('');
+#|      <div style="display:flex;gap:6px">${['new', 'checking'].includes(o.status) ? `<button class="btn btn-sm" data-ar="payorder" data-id="${o.id}">💳 ${esc(Lg('З балансу', 'С баланса'))}</button>` : ''}${o.status === 'new' ? `<button class="btn btn-sm btn-ghost" data-act="cancelorder" data-id="${o.id}">${esc(t('cancel_order'))}</button>` : ''}</div></div></div>`).join('');
 #|    if (r.some(o => o.status === 'done')) {
 #|      $('#reviewBox').innerHTML = `<button class="btn btn-block" data-act="reviewform">⭐ ${esc(t('write_review'))}</button>`;
 #|    }
@@ -8090,10 +8128,13 @@ if __name__ == "__main__":
 #|    S.me = r.user; S.settings = r.settings; S.texts = r.texts; S.lang = r.user.lang || 'uk';
 #|    S.banners = r.banners; S.favs = new Set(r.favs); S.cart = r.cart; S.numbers = r.numbers;
 #|    applyViewport(); applyTheme(); applyLabels(); updateBadge();
-#|    go('home');
+#|    if (window.RKX) { try { window.RKX.init(window.RK); } catch (e) { console.warn(e); } }
+#|    const h0 = (location.hash || '').replace('#', '');
+#|    go(window.RKX && window.RKX.tabs && window.RKX.tabs[h0] ? h0 : 'home');
 #|    if (document.fonts && document.fonts.ready) document.fonts.ready.then(moveInd);
 #|    setTimeout(() => { $('#splash').classList.add('gone'); moveInd(); }, 350);
 #|  }
+#|  window.RK = { S, api, toast, esc, num, t, Lg, hap, hapN, hapS, openSheet, closeSheet, setView, go, empty, photoUrl, money, $, $$, sleep, tg, renderUpg, renderProfile, reduceMotion };
 #|  boot();
 #|})();
 #|@@END
@@ -8351,7 +8392,7 @@ if __name__ == "__main__":
 #|  const ask = msg => (tg && tg.showConfirm) ? new Promise(res => tg.showConfirm(msg, res)) : Promise.resolve(confirm(msg));
 #|
 #|  const TABS = [['dash', '📊 Огляд'], ['products', '📦 Товари'], ['orders', '🧾 Замовлення'], ['design', '🎨 Дизайн'], ['effects', '❄️ Ефекти'],
-#|    ['upg', '🎰 Апгрейдер'], ['shop', '⚙️ Магазин'], ['bonus', '🎁 Бонуси'], ['game', '🎮 Ігри'], ['texts', '✏️ Тексти'], ['payments', '💳 Оплата'], ['promos', '🏷 Промокоди'], ['banners', '🖼 Банери'],
+#|    ['vault', '💳 Vault'], ['arena', '🕹 Арена'], ['upg', '🎰 Апгрейдер'], ['shop', '⚙️ Магазин'], ['bonus', '🎁 Бонуси'], ['game', '🎮 Ігри'], ['texts', '✏️ Тексти'], ['payments', '💳 Оплата'], ['promos', '🏷 Промокоди'], ['banners', '🖼 Банери'],
 #|    ['users', '👥 Юзери'], ['broadcast', '📣 Розсилка'], ['more', '📜 Відгуки/Логи']];
 #|  let tab = 'dash';
 #|  const main = $('#main');
@@ -8363,7 +8404,7 @@ if __name__ == "__main__":
 #|    tab = k;
 #|    $$('#tabs .pill').forEach(b => b.classList.toggle('on', b.dataset.tab === k));
 #|    main.innerHTML = '<div class="skel"></div>';
-#|    ({ dash, products, orders, design: () => settingsTab('design'), effects: () => settingsTab('effects'), shop: () => settingsTab('shop'), bonus: () => settingsTab('bonus'), game: () => settingsTab('game'), upg: upgTab, texts, payments, promos, banners, users, broadcast, more }[k])();
+#|    ({ dash, products, orders, design: () => settingsTab('design'), effects: () => settingsTab('effects'), shop: () => settingsTab('shop'), bonus: () => settingsTab('bonus'), game: () => settingsTab('game'), upg: upgTab, vault: vaultTab, arena: () => settingsTab('arena'), texts, payments, promos, banners, users, broadcast, more }[k])();
 #|  }
 #|
 #|  // ───────────── універсальна форма налаштувань ─────────────
@@ -8419,6 +8460,23 @@ if __name__ == "__main__":
 #|      ['upg_max_items', 'Макс. предметів у ставці', 'number', { min: 1, max: 20 }], ['upg_daily_limit', 'Ліміт апгрейдів на добу (0 = без ліміту)', 'number', { min: 0 }],
 #|      ['upg_age_gate', 'Підтвердження 18+ перед грою', 'toggle'], ['upg_wd_enabled', 'Дозволити вивід предметів у гру', 'toggle'],
 #|      ['upg_notify_value', 'Сповіщати мене про виграші від (сума)', 'number', { min: 0 }],
+#|      ['upg_heat_step', 'ЖАР: кожна перемога за добу множить шанс на (1 − X). Напр. 0.2', 'number', { min: 0, max: 0.9, step: 0.05 }],
+#|      ['upg_win_cap', 'Макс. перемог на добу (0 = без ліміту)', 'number', { min: 0 }],
+#|      ['upg_big_tax', 'Коеф. шансу для множників > ×10 (1 = без штрафу, 0.75 = −25%)', 'number', { min: 0.1, max: 1, step: 0.05 }],
+#|    ],
+#|    arena: [
+#|      ['vault_on', 'Гаманець / карта RKIFY Pay увімкнено', 'toggle'], ['topup_min', 'Поповнення: мінімум', 'number', { min: 1 }], ['topup_max', 'Поповнення: максимум', 'number', { min: 1 }],
+#|      ['wd_min', 'Виведення: мінімум', 'number', { min: 1 }], ['wd_fee', 'Виведення: комісія, %', 'number', { min: 0, max: 50, step: 0.5 }],
+#|      ['tr_min', 'Перекази: мінімум', 'number', { min: 1 }], ['tr_max', 'Перекази: максимум', 'number', { min: 1 }], ['tr_fee', 'Перекази: комісія, %', 'number', { min: 0, max: 50, step: 0.5 }],
+#|      ['mk_on', 'Маркетплейс увімкнено', 'toggle'], ['mk_premod', 'Оголошення спершу на модерацію', 'toggle'], ['mk_fee', 'Маркет: комісія з продавця, %', 'number', { min: 0, max: 50, step: 0.5 }],
+#|      ['mk_min_price', 'Маркет: мін. ціна', 'number', { min: 1 }], ['mk_max_price', 'Маркет: макс. ціна', 'number', { min: 1 }], ['mk_max_listings', 'Макс. активних оголошень на гравця', 'number', { min: 1 }],
+#|      ['mk_auto_hours', 'Авто-завершення/повернення угоди через (год)', 'number', { min: 1 }], ['mk_shop_nick', 'Твій нік у Roblox (куди передають предмети на викуп)', 'text'],
+#|      ['qs_on', 'Швидкий викуп увімкнено', 'toggle'], ['qs_rate_wallet', 'Викуп на баланс ₴: % від ціни товару', 'number', { min: 1, max: 100 }],
+#|      ['qs_rate_coins', 'Викуп монетами: % від ціни', 'number', { min: 1, max: 100 }], ['qs_coins_per_uah', 'Скільки 🪙 за 1 ₴ ціни (при викупі монетами)', 'number', { min: 0.1, step: 0.1 }], ['qs_max_open', 'Макс. відкритих заявок на викуп', 'number', { min: 1 }],
+#|      ['ar_on', 'Арена (ігри) увімкнена', 'toggle'], ['ar_min_bet', 'Мін. ставка 🪙', 'number', { min: 1 }], ['ar_max_bet', 'Макс. ставка 🪙', 'number', { min: 1 }],
+#|      ['ar_daily_cap', 'Ліміт чистого виграшу в іграх на добу 🪙', 'number', { min: 0 }], ['ar_pass_price', 'Ціна Premium батл-пасу 🪙', 'number', { min: 0 }], ['ar_season', 'ID сезону батл-пасу (змінюй = новий сезон)', 'text'],
+#|      ['ar_jp_round', 'Джекпот: тривалість раунду, сек', 'number', { min: 30 }], ['ar_zoo_slots', 'Зоопарк: місць', 'number', { min: 1 }], ['ar_zoo_hours', 'Зоопарк: макс. накопичення, год', 'number', { min: 1 }],
+#|      ['ar_gift_max', 'Подарунки монет: ліміт на добу', 'number', { min: 10 }], ['ar_raffle_max', 'Лотерея: макс. квитків на гравця', 'number', { min: 1 }],
 #|    ],
 #|    shop: [
 #|      ['shop_open', 'Магазин відкритий', 'toggle'], ['lang_uk_on', 'Українська мова доступна', 'toggle'], ['lang_ru_on', 'Російська мова доступна', 'toggle'],
@@ -8838,6 +8896,30 @@ if __name__ == "__main__":
 #|    };
 #|  }
 #|
+#|  // ───────────── Vault: гаманці, маркет, викуп, лотерея ─────────────
+#|  async function vaultTab() {
+#|    window.Effects.stop();
+#|    const d = await api('vault'), o = d.overview, q = d.queue, rf = await api('arc/raffle'), prods = (await api('products?limit=300')).items || [];
+#|    const nm = x => `${esc(x.first_name || '')} ${x.username ? '@' + esc(x.username) : ''} <span class="muted">ID ${x.user_id || x.buyer_id}</span>`;
+#|    const row = (title, body, btns) => `<div class="hrow"><b>${title}</b><div class="muted">${body}</div><div class="inline">${btns}</div></div>`;
+#|    const B = (k, id, act, label, on) => `<button class="ibtn ${on ? 'on' : ''}" data-vk="${k}" data-id="${id}" data-act="${act}">${label}</button>`;
+#|    main.innerHTML = `<div class="kpis"><div class="kpi"><b>${o.wallets}</b><span>Гаманців</span></div><div class="kpi"><b>${o.balances}</b><span>На балансах</span></div><div class="kpi"><b>${o.topups_sum}</b><span>Поповнено</span></div>
+#|      <div class="kpi"><b>${o.deals_n}</b><span>Угод маркету</span></div><div class="kpi"><b>${o.deals_sum}</b><span>Оборот</span></div><div class="kpi"><b>${o.fees}</b><span>Комісія</span></div></div>
+#|      <div class="panel"><h3>➕ Поповнення (${q.topups.length})</h3>${q.topups.map(t => row(`#${t.id} · ${t.amount} · ${esc(t.method)}`, `${nm(t)} · ${t.status} · чек: ${t.receipt ? 'є' : 'нема'} · ${fmtDate(t.created)}`, B('topup', t.id, 'ok', '✅ Зарахувати', 1) + B('topup', t.id, 'no', '❌ Відхилити'))).join('') || '<span class="muted">Порожньо</span>'}</div>
+#|      <div class="panel"><h3>📤 Виведення (${q.withdrawals.length})</h3>${q.withdrawals.map(t => row(`#${t.id} · ${t.amount} (комісія ${t.fee})`, `${nm(t)}<br>🏦 ${esc(t.details)}`, B('wd', t.id, 'ok', '✅ Виплачено', 1) + B('wd', t.id, 'no', '↩️ Відхилити+повернути'))).join('') || '<span class="muted">Порожньо</span>'}</div>
+#|      <div class="panel"><h3>🏪 Оголошення на модерації (${q.listings.length})</h3>${q.listings.map(t => row(`#${t.id} · ${esc(t.name)} · ${t.price}`, `${nm({ ...t, user_id: t.seller_id })} · ${t.game} · Roblox <b>${esc(t.nick)}</b><br>${esc(t.descr || '')}${t.photo ? `<br><img src="${esc(t.photo)}" style="max-height:90px;border-radius:10px">` : ''}`, B('listing', t.id, 'ok', '✅ Опублікувати', 1) + B('listing', t.id, 'no', '❌ Відхилити'))).join('') || '<span class="muted">Порожньо</span>'}</div>
+#|      <div class="panel"><h3>🤝 Активні угоди (${q.deals.length})</h3>${q.deals.map(t => row(`#${t.id} · ${esc(t.name)} · ${t.price}`, `статус: <b>${t.status}</b> · покупець ${nm(t)} → ${esc(t.buyer_nick)} · продавець ID ${t.seller_id}`, B('deal', t.id, 'done', '✅ Завершити (виплатити)', 1) + B('deal', t.id, 'back', '↩️ Повернути покупцю'))).join('') || '<span class="muted">Порожньо</span>'}</div>
+#|      <div class="panel"><h3>⚡ Швидкий викуп (${q.quick.length})</h3>${q.quick.map(t => row(`#${t.id} · ${esc(t.name)} · ${t.offer} ${t.payout === 'coins' ? '🪙' : '₴'}`, `${nm(t)} · Roblox <b>${esc(t.nick)}</b> · <b>${t.status}</b>`, (t.status === 'pending' ? B('quick', t.id, 'ok', '✅ Прийняти', 1) : B('quick', t.id, 'paid', '💰 Отримав, виплатити', 1)) + B('quick', t.id, 'no', '❌'))).join('') || '<span class="muted">Порожньо</span>'}</div>
+#|      <div class="panel"><h3>🛠 Корекція балансу</h3><div class="field"><label>ID користувача</label><input class="input" type="number" id="adjU"></div><div class="field"><label>Сума (мінус = списати)</label><input class="input" type="number" step="0.01" id="adjA"></div><div class="field"><label>Причина</label><input class="input" id="adjN"></div><button class="btn btn-block" id="adjGo">Застосувати</button></div>
+#|      <div class="panel"><h3>🎟 Лотерея з призом із магазину</h3>${rf.items.slice(0, 4).map(r => `<div class="log">#${r.id} ${esc(r.title)} · ${esc(r.pname || '')} · ${r.status} · квитків ${r.tix} ${r.winner ? '· переможець ' + r.winner : ''}</div>`).join('')}
+#|      <div class="field"><label>Назва</label><input class="input" id="rfT" value="Розіграш"></div><div class="field"><label>Приз (товар)</label><select class="select" id="rfP">${prods.map(p => `<option value="${p.id}">${esc(p.name)} (${p.price})</option>`).join('')}</select></div>
+#|      <div class="field"><label>Ціна квитка 🪙</label><input class="input" type="number" id="rfC" value="50"></div><div class="field"><label>Тривалість, годин</label><input class="input" type="number" id="rfH" value="24"></div>
+#|      <button class="btn btn-buy btn-block" id="rfGo">🎟 Запустити (замінює поточну)</button></div>`;
+#|    $$('[data-vk]').forEach(b => b.onclick = async () => { const r = await api('vault/act', { kind: b.dataset.vk, id: +b.dataset.id, act: b.dataset.act }); toast(r.ok ? 'Готово ✅' : 'Вже оброблено'); vaultTab(); });
+#|    $('#adjGo').onclick = async () => { const r = await api('vault/adjust', { user_id: +$('#adjU').value, amount: $('#adjA').value, note: $('#adjN').value }); toast(r.ok ? 'Готово ✅' : 'Не вдалося'); };
+#|    $('#rfGo').onclick = async () => { const r = await api('arc/raffle', { title: $('#rfT').value, product_id: +$('#rfP').value, price: +$('#rfC').value, hours: +$('#rfH').value }); toast(r.ok ? 'Лотерею запущено 🎟' : 'Помилка'); vaultTab(); };
+#|  }
+#|
 #|  // ───────────── користувачі ─────────────
 #|  let uq = '';
 #|  async function users() {
@@ -8893,4 +8975,2794 @@ if __name__ == "__main__":
 #|    } catch (e) { /* forbidden() вже показано */ }
 #|  })();
 #|})();
+#|@@END
+#|@@FILE shopbot/vault.py
+#|"""Vault — гаманець у ₴, віртуальна карта RKIFY Pay (діє лише всередині бота), поповнення, виведення,
+#|P2P-перекази, маркетплейс (гравці продають предмети Adopt Me / MM2 за реальні гроші, гроші в ескроу) та швидкий викуп магазином.
+#|
+#|Усі гроші — цілі копійки (kop). Усі зміни балансу — атомарні UPDATE з умовами (CAS) + запис у журнал wtx.
+#|Карта НЕ є банківською: це внутрішній ідентифікатор гаманця (префікс 7777 не належить жодній платіжній системі)."""
+#|import asyncio
+#|import json
+#|import logging
+#|import random
+#|import time
+#|
+#|from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+#|
+#|import config
+#|import db
+#|from services import esc, user_link
+#|
+#|log = logging.getLogger("vault")
+#|rnd = random.SystemRandom()
+#|_locks: dict[int, asyncio.Lock] = {}
+#|
+#|SCHEMA = """
+#|CREATE TABLE IF NOT EXISTS wallets (user_id INTEGER PRIMARY KEY, bal INTEGER DEFAULT 0, card_no TEXT UNIQUE, exp TEXT,
+#|    frozen INTEGER DEFAULT 0, theme TEXT DEFAULT 'gold', created INTEGER);
+#|CREATE TABLE IF NOT EXISTS wtx (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, kind TEXT, amount INTEGER, ref TEXT DEFAULT '',
+#|    note TEXT DEFAULT '', ts INTEGER);
+#|CREATE INDEX IF NOT EXISTS idx_wtx_user ON wtx(user_id, id);
+#|CREATE TABLE IF NOT EXISTS topups (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, amount INTEGER, method_id INTEGER, method TEXT DEFAULT '',
+#|    status TEXT DEFAULT 'new', receipt TEXT DEFAULT '', created INTEGER, updated INTEGER);
+#|CREATE TABLE IF NOT EXISTS withdrawals (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, amount INTEGER, fee INTEGER DEFAULT 0,
+#|    details TEXT, status TEXT DEFAULT 'new', created INTEGER, updated INTEGER);
+#|CREATE TABLE IF NOT EXISTS m_listings (id INTEGER PRIMARY KEY AUTOINCREMENT, seller_id INTEGER, game TEXT, category TEXT DEFAULT 'other',
+#|    name TEXT, descr TEXT DEFAULT '', photo TEXT DEFAULT '', price INTEGER, nick TEXT, rarity TEXT DEFAULT '', fly INTEGER DEFAULT 0, ride INTEGER DEFAULT 0,
+#|    variant TEXT DEFAULT '', status TEXT DEFAULT 'pending', views INTEGER DEFAULT 0, created INTEGER, updated INTEGER);
+#|CREATE INDEX IF NOT EXISTS idx_ml_status ON m_listings(status, game, id);
+#|CREATE TABLE IF NOT EXISTS m_deals (id INTEGER PRIMARY KEY AUTOINCREMENT, listing_id INTEGER, buyer_id INTEGER, seller_id INTEGER, price INTEGER,
+#|    fee INTEGER DEFAULT 0, buyer_nick TEXT, status TEXT DEFAULT 'paid', name TEXT, photo TEXT DEFAULT '', created INTEGER, updated INTEGER);
+#|CREATE TABLE IF NOT EXISTS m_quick (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, game TEXT, name TEXT, photo TEXT DEFAULT '', nick TEXT,
+#|    product_id INTEGER DEFAULT 0, payout TEXT DEFAULT 'coins', offer INTEGER DEFAULT 0, status TEXT DEFAULT 'pending', created INTEGER, updated INTEGER);
+#|"""
+#|
+#|VDEF = {
+#|    "vault_on": "1", "mk_on": "1", "mk_premod": "1", "mk_fee": "7", "mk_min_price": "10", "mk_max_price": "50000", "mk_max_listings": "8",
+#|    "mk_auto_hours": "24", "mk_shop_nick": "", "qs_on": "1", "qs_rate_wallet": "55", "qs_rate_coins": "60", "qs_coins_per_uah": "10",
+#|    "qs_max_open": "4", "topup_min": "20", "topup_max": "20000", "wd_min": "50", "wd_fee": "0", "tr_min": "5", "tr_max": "10000", "tr_fee": "0",
+#|}
+#|UPG_EXTRA = {"upg_heat_step", "upg_win_cap", "upg_big_tax"}
+#|THEMES = {"gold": 0, "night": 0, "ocean": 500, "rose": 2000, "obsidian": 10000}      # тема → поріг лайфтайм-поповнень у ₴ (VIP)
+#|VIP = [(0, "Bronze", "🥉"), (500, "Silver", "🥈"), (2000, "Gold", "🥇"), (10000, "Diamond", "💎")]
+#|
+#|
+#|# ───────────── утиліти ─────────────
+#|def K(v) -> int:
+#|    try:
+#|        return int(round(float(str(v).replace(",", ".").replace(" ", "")) * 100))
+#|    except (TypeError, ValueError):
+#|        return 0
+#|
+#|
+#|def U(kop) -> float:
+#|    return round((kop or 0) / 100, 2)
+#|
+#|
+#|def fm(kop, cur="₴") -> str:
+#|    s = f"{(kop or 0) / 100:,.2f}".replace(",", " ").rstrip("0").rstrip(".")
+#|    return f"{s} {cur}"
+#|
+#|
+#|def lk(uid: int) -> asyncio.Lock:
+#|    return _locks.setdefault(uid, asyncio.Lock())
+#|
+#|
+#|def L(u, uk, ru):
+#|    return ru if (u or {}).get("lang") == "ru" else uk
+#|
+#|
+#|def fnum(s, key, default):
+#|    try:
+#|        return float(s.get(key) or default)
+#|    except (TypeError, ValueError):
+#|        return float(default)
+#|
+#|
+#|def kb(rows):
+#|    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=t, callback_data=d) for t, d in row] for row in rows])
+#|
+#|
+#|async def tell(bot, uid, text, markup=None):
+#|    try:
+#|        await bot.send_message(uid, text, reply_markup=markup, disable_web_page_preview=True)
+#|        return True
+#|    except Exception as e:
+#|        log.info("send to %s failed: %s", uid, e)
+#|        return False
+#|
+#|
+#|async def tell_admin(bot, text, markup=None, photo=""):
+#|    if not config.ADMIN_ID:
+#|        return
+#|    try:
+#|        if photo and (photo.startswith("p:") or photo.startswith("d:")):
+#|            fn = bot.send_photo if photo[0] == "p" else bot.send_document
+#|            await fn(config.ADMIN_ID, photo[2:], caption=text[:1000], reply_markup=markup)
+#|        else:
+#|            await bot.send_message(config.ADMIN_ID, text, reply_markup=markup, disable_web_page_preview=True)
+#|    except Exception as e:
+#|        log.warning("admin notify failed: %s", e)
+#|
+#|
+#|async def migrate():
+#|    await db._db.executescript(SCHEMA)
+#|    for k, v in VDEF.items():
+#|        await db._db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (k, v))
+#|    await db._db.commit()
+#|    # ускладнення апгрейдера: один раз перезаписуємо старі «м'які» значення (адмін може змінити їх після цього)
+#|    if not (await db.fetchone("SELECT value FROM settings WHERE key='hard_v1'")):
+#|        for k, v in {"upg_edge": "38", "upg_max_chance": "35", "upg_min_chance": "1", "upg_min_mult": "1.5", "upg_max_mult": "100",
+#|                     "upg_daily_limit": "20", "upg_heat_step": "0.2", "upg_win_cap": "3", "upg_big_tax": "0.75", "hard_v1": "1"}.items():
+#|            await db._db.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (k, v))
+#|        await db._db.commit()
+#|    else:
+#|        for k, v in {"upg_heat_step": "0.2", "upg_win_cap": "3", "upg_big_tax": "0.75"}.items():
+#|            await db._db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (k, v))
+#|        await db._db.commit()
+#|    for k, uk, ru in (("upg_err_wincap", "🔥 Ліміт перемог на добу вичерпано — спробуй пізніше (апгрейдер стає складнішим після виграшів).",
+#|                       "🔥 Лимит побед за сутки исчерпан — попробуй позже (апгрейдер усложняется после выигрышей)."),):
+#|        await db._db.execute("INSERT OR IGNORE INTO texts(key,grp,uk,ru) VALUES(?,?,?,?)", (k, "upg", uk, ru))
+#|    await db._db.commit()
+#|    await db.texts(refresh=True)
+#|    await db.settings(refresh=True)
+#|
+#|
+#|async def on() -> bool:
+#|    return (await db.setting("vault_on", "1")) == "1"
+#|
+#|
+#|# ───────────── гаманець і карта ─────────────
+#|def gen_card() -> str:
+#|    return "7777" + "".join(str(rnd.randrange(10)) for _ in range(12))
+#|
+#|
+#|async def wallet(uid: int) -> dict:
+#|    w = await db.fetchone("SELECT * FROM wallets WHERE user_id=?", (uid,))
+#|    for _ in range(30):
+#|        if w:
+#|            return w
+#|        exp = time.strftime("%m/%y", time.localtime(time.time() + 4 * 365 * 86400))
+#|        try:
+#|            await db._db.execute("INSERT INTO wallets(user_id,card_no,exp,created) VALUES(?,?,?,?)", (uid, gen_card(), exp, db.now()))
+#|            await db._db.commit()
+#|        except Exception:
+#|            pass
+#|        w = await db.fetchone("SELECT * FROM wallets WHERE user_id=?", (uid,))
+#|    return w
+#|
+#|
+#|async def lifetime(uid: int) -> int:
+#|    r = await db.fetchone("SELECT COALESCE(SUM(amount),0) s FROM topups WHERE user_id=? AND status='ok'", (uid,))
+#|    return r["s"]
+#|
+#|
+#|def vip_of(kop: int) -> dict:
+#|    uah = kop / 100
+#|    cur = VIP[0]
+#|    for v in VIP:
+#|        if uah >= v[0]:
+#|            cur = v
+#|    nxt = next((v for v in VIP if v[0] > uah), None)
+#|    return {"name": cur[1], "icon": cur[2], "next": nxt[0] if nxt else None, "next_name": nxt[1] if nxt else None}
+#|
+#|
+#|async def wallet_public(uid: int) -> dict:
+#|    w = await wallet(uid)
+#|    life = await lifetime(uid)
+#|    return {"balance": U(w["bal"]), "card": w["card_no"], "exp": w["exp"], "frozen": bool(w["frozen"]), "theme": w["theme"],
+#|            "vip": vip_of(life), "lifetime": U(life), "themes": {k: (life / 100 >= v) for k, v in THEMES.items()}}
+#|
+#|
+#|async def _ledger(uid, kind, amount, ref="", note=""):
+#|    await db._db.execute("INSERT INTO wtx(user_id,kind,amount,ref,note,ts) VALUES(?,?,?,?,?,?)", (uid, kind, amount, str(ref), note[:120], db.now()))
+#|
+#|
+#|async def credit(uid: int, kop: int, kind: str, ref="", note="") -> bool:
+#|    if kop <= 0:
+#|        return False
+#|    await wallet(uid)
+#|    await db._db.execute("UPDATE wallets SET bal=bal+? WHERE user_id=?", (kop, uid))
+#|    await _ledger(uid, kind, kop, ref, note)
+#|    await db._db.commit()
+#|    return True
+#|
+#|
+#|async def debit(uid: int, kop: int, kind: str, ref="", note="", allow_frozen=False) -> bool:
+#|    if kop <= 0:
+#|        return False
+#|    await wallet(uid)
+#|    q = "UPDATE wallets SET bal=bal-? WHERE user_id=? AND bal>=?" + ("" if allow_frozen else " AND frozen=0")
+#|    cur = await db._db.execute(q, (kop, uid, kop))
+#|    if cur.rowcount != 1:
+#|        await db._db.commit()
+#|        return False
+#|    await _ledger(uid, kind, -kop, ref, note)
+#|    await db._db.commit()
+#|    return True
+#|
+#|
+#|async def history(uid: int, limit=40) -> list[dict]:
+#|    rows = await db.fetchall("SELECT kind, amount, ref, note, ts FROM wtx WHERE user_id=? ORDER BY id DESC LIMIT ?", (uid, limit))
+#|    return [{**r, "amount": U(r["amount"])} for r in rows]
+#|
+#|
+#|async def set_frozen(uid: int, v: bool):
+#|    await wallet(uid)
+#|    await db.execute("UPDATE wallets SET frozen=? WHERE user_id=?", (1 if v else 0, uid))
+#|
+#|
+#|async def set_theme(uid: int, theme: str) -> bool:
+#|    if theme not in THEMES:
+#|        return False
+#|    if await lifetime(uid) / 100 < THEMES[theme]:
+#|        return False
+#|    await wallet(uid)
+#|    await db.execute("UPDATE wallets SET theme=? WHERE user_id=?", (theme, uid))
+#|    return True
+#|
+#|
+#|async def transfer(bot, user: dict, card: str, amount, note="") -> tuple[bool, str]:
+#|    s = await db.settings()
+#|    kop = K(amount)
+#|    digits = "".join(ch for ch in str(card) if ch.isdigit())
+#|    if not (K(s.get("tr_min", 5)) <= kop <= K(s.get("tr_max", 10000))):
+#|        return False, "tr_amount"
+#|    me = await wallet(user["id"])
+#|    if digits == me["card_no"]:
+#|        return False, "tr_self"
+#|    to = await db.fetchone("SELECT user_id FROM wallets WHERE card_no=?", (digits,))
+#|    if not to:
+#|        return False, "tr_nocard"
+#|    fee = int(round(kop * fnum(s, "tr_fee", 0) / 100))
+#|    async with lk(user["id"]):
+#|        if not await debit(user["id"], kop + fee, "transfer_out", f"→{digits[-4:]}", note):
+#|            return False, "no_funds"
+#|        await credit(to["user_id"], kop, "transfer_in", f"←{me['card_no'][-4:]}", note)
+#|    rcp = await db.get_user(to["user_id"]) or {"lang": "uk"}
+#|    await tell(bot, to["user_id"], L(rcp, f"💳 Вам надійшов переказ <b>{fm(kop)}</b> від {esc(user.get('first_name') or 'гравця')}"
+#|                                          f"{(chr(10) + '💬 ' + esc(note)) if note else ''}",
+#|                                     f"💳 Вам пришёл перевод <b>{fm(kop)}</b> от {esc(user.get('first_name') or 'игрока')}"
+#|                                     f"{(chr(10) + '💬 ' + esc(note)) if note else ''}"))
+#|    return True, ""
+#|
+#|
+#|# ───────────── поповнення ─────────────
+#|async def topup_create(user: dict, amount, method_id: int):
+#|    s = await db.settings()
+#|    kop = K(amount)
+#|    if not (K(s.get("topup_min", 20)) <= kop <= K(s.get("topup_max", 20000))):
+#|        return None, "tp_amount"
+#|    pay = await db.get_payment(int(method_id or 0))
+#|    if not pay or not pay["active"]:
+#|        return None, "no_payments"
+#|    open_n = (await db.fetchone("SELECT COUNT(*) c FROM topups WHERE user_id=? AND status IN ('new','checking')", (user["id"],)))["c"]
+#|    if open_n >= 3:
+#|        return None, "tp_many"
+#|    await wallet(user["id"])
+#|    tid = await db.execute("INSERT INTO topups(user_id,amount,method_id,method,created,updated) VALUES(?,?,?,?,?,?)",
+#|                           (user["id"], kop, pay["id"], pay["title"], db.now(), db.now()))
+#|    return {"id": tid, "amount": U(kop), "method": pay["title"], "details": pay["details"], "note": pay.get("note", "")}, None
+#|
+#|
+#|def tp_admin_kb(tid):
+#|    return kb([[("✅ Зарахувати", f"vt:ok:{tid}"), ("❌ Відхилити", f"vt:no:{tid}")]])
+#|
+#|
+#|async def topup_paid(bot, user: dict, tid: int) -> tuple[bool, str]:
+#|    t = await db.fetchone("SELECT * FROM topups WHERE id=? AND user_id=?", (tid, user["id"]))
+#|    if not t or t["status"] not in ("new", "checking"):
+#|        return False, "gone"
+#|    first = t["status"] == "new"
+#|    await db.execute("UPDATE topups SET status='checking', updated=? WHERE id=?", (db.now(), tid))
+#|    await tell(bot, user["id"], L(user, f"🧾 Заявка #{tid} на <b>{fm(t['amount'])}</b> прийнята.\nНадішліть сюди <b>фото або скріншот чека</b> — так зарахування буде швидше.",
+#|                                  f"🧾 Заявка #{tid} на <b>{fm(t['amount'])}</b> принята.\nОтправьте сюда <b>фото или скриншот чека</b> — так зачисление будет быстрее."))
+#|    if first:
+#|        await tell_admin(bot, f"💳 <b>Поповнення #{tid}</b>\n👤 {user_link(user)}\n💰 {fm(t['amount'])} · {esc(t['method'])}\n🧾 чек: очікується", tp_admin_kb(tid))
+#|    return True, ""
+#|
+#|
+#|async def topup_receipt(bot, user: dict, receipt: str) -> bool:
+#|    t = await db.fetchone("SELECT * FROM topups WHERE user_id=? AND status='checking' AND receipt='' ORDER BY id DESC LIMIT 1", (user["id"],))
+#|    if not t:
+#|        return False
+#|    await db.execute("UPDATE topups SET receipt=?, updated=? WHERE id=?", (receipt, db.now(), t["id"]))
+#|    await tell(bot, user["id"], L(user, "✅ Чек отримано. Очікуйте зарахування.", "✅ Чек получен. Ожидайте зачисления."))
+#|    await tell_admin(bot, f"🧾 <b>Чек до поповнення #{t['id']}</b>\n👤 {user_link(user)}\n💰 {fm(t['amount'])} · {esc(t['method'])}", tp_admin_kb(t["id"]), receipt)
+#|    return True
+#|
+#|
+#|async def awaiting_receipt(uid: int) -> bool:
+#|    return bool(await db.fetchone("SELECT id FROM topups WHERE user_id=? AND status='checking' AND receipt=''", (uid,)))
+#|
+#|
+#|async def topup_resolve(bot, tid: int, ok: bool, note="") -> bool:
+#|    t = await db.fetchone("SELECT * FROM topups WHERE id=?", (tid,))
+#|    if not t:
+#|        return False
+#|    new = "ok" if ok else "rejected"
+#|    if await db.execute_rc("UPDATE topups SET status=?, updated=? WHERE id=? AND status IN ('new','checking')", (new, db.now(), tid)) != 1:
+#|        return False
+#|    u = await db.get_user(t["user_id"]) or {"lang": "uk"}
+#|    if ok:
+#|        await credit(t["user_id"], t["amount"], "topup", f"#{tid}", t["method"])
+#|        await tell(bot, t["user_id"], L(u, f"✅ Баланс поповнено на <b>{fm(t['amount'])}</b>. Дякуємо!", f"✅ Баланс пополнен на <b>{fm(t['amount'])}</b>. Спасибо!"))
+#|    else:
+#|        await tell(bot, t["user_id"], L(u, f"❌ Поповнення #{tid} відхилено.{(chr(10) + esc(note)) if note else ''}\nЯкщо це помилка — напишіть у підтримку.",
+#|                                        f"❌ Пополнение #{tid} отклонено.{(chr(10) + esc(note)) if note else ''}\nЕсли это ошибка — напишите в поддержку."))
+#|    await db.log(config.ADMIN_ID, "topup_" + new, f"#{tid} {fm(t['amount'])}")
+#|    return True
+#|
+#|
+#|async def topups_of(uid: int, limit=15):
+#|    rows = await db.fetchall("SELECT id, amount, method, status, created FROM topups WHERE user_id=? ORDER BY id DESC LIMIT ?", (uid, limit))
+#|    return [{**r, "amount": U(r["amount"])} for r in rows]
+#|
+#|
+#|# ───────────── виведення ─────────────
+#|async def wd_create(bot, user: dict, amount, details: str):
+#|    s = await db.settings()
+#|    kop = K(amount)
+#|    details = (details or "").strip()[:200]
+#|    if kop < K(s.get("wd_min", 50)) or len(details) < 5:
+#|        return None, "wd_bad"
+#|    fee = int(round(kop * fnum(s, "wd_fee", 0) / 100))
+#|    async with lk(user["id"]):
+#|        if not await debit(user["id"], kop, "withdraw", "hold", "виведення"):
+#|            return None, "no_funds"
+#|        wid = await db.execute("INSERT INTO withdrawals(user_id,amount,fee,details,created,updated) VALUES(?,?,?,?,?,?)",
+#|                               (user["id"], kop, fee, details, db.now(), db.now()))
+#|    await tell_admin(bot, f"📤 <b>Виведення #{wid}</b>\n👤 {user_link(user)}\n💰 {fm(kop)} (комісія {fm(fee)}) → <b>{fm(kop - fee)}</b>\n🏦 <code>{esc(details)}</code>",
+#|                     kb([[("✅ Виплачено", f"vw:ok:{wid}"), ("❌ Відхилити + повернути", f"vw:no:{wid}")]]))
+#|    return wid, None
+#|
+#|
+#|async def wd_resolve(bot, wid: int, ok: bool) -> bool:
+#|    w = await db.fetchone("SELECT * FROM withdrawals WHERE id=?", (wid,))
+#|    if not w or await db.execute_rc("UPDATE withdrawals SET status=?, updated=? WHERE id=? AND status='new'",
+#|                                    ("paid" if ok else "rejected", db.now(), wid)) != 1:
+#|        return False
+#|    u = await db.get_user(w["user_id"]) or {"lang": "uk"}
+#|    if ok:
+#|        await tell(bot, w["user_id"], L(u, f"✅ Виведення #{wid} виплачено: <b>{fm(w['amount'] - w['fee'])}</b>.", f"✅ Вывод #{wid} выплачен: <b>{fm(w['amount'] - w['fee'])}</b>."))
+#|    else:
+#|        await credit(w["user_id"], w["amount"], "refund", f"wd#{wid}", "виведення відхилено")
+#|        await tell(bot, w["user_id"], L(u, f"↩️ Виведення #{wid} відхилено, кошти повернуто на баланс.", f"↩️ Вывод #{wid} отклонён, средства возвращены на баланс."))
+#|    return True
+#|
+#|
+#|async def wds_of(uid: int, limit=10):
+#|    rows = await db.fetchall("SELECT id, amount, fee, status, created FROM withdrawals WHERE user_id=? ORDER BY id DESC LIMIT ?", (uid, limit))
+#|    return [{**r, "amount": U(r["amount"]), "fee": U(r["fee"])} for r in rows]
+#|
+#|
+#|# ───────────── оплата замовлення з балансу ─────────────
+#|async def pay_order(bot, user: dict, oid: int) -> tuple[bool, str]:
+#|    import services
+#|    order = await db.get_order(int(oid or 0))
+#|    if not order or order["user_id"] != user["id"] or order["status"] not in ("new", "checking"):
+#|        return False, "gone"
+#|    kop = K(order["total"])
+#|    async with lk(user["id"]):
+#|        if not await debit(user["id"], kop, "order", f"#{oid}", "оплата замовлення"):
+#|            return False, "no_funds"
+#|        res, err = await services.set_status(bot, oid, "paid", user["id"])
+#|        if err and (res or {}).get("status") != "paid":
+#|            await credit(user["id"], kop, "refund", f"#{oid}", "помилка оплати")
+#|            return False, err
+#|    await tell_admin(bot, f"💳 Замовлення #{oid} оплачено з балансу RKIFY Pay ({fm(kop)})")
+#|    return True, ""
+#|
+#|
+#|# ───────────── маркетплейс ─────────────
+#|def photo_ok(p: str) -> str:
+#|    p = (p or "").strip()
+#|    return p if p.startswith("/uploads/") or p.startswith("https://") else ""
+#|
+#|
+#|def listing_public(r: dict, me: int = 0) -> dict:
+#|    return {"id": r["id"], "game": r["game"], "category": r["category"], "name": r["name"], "descr": r["descr"], "photo": r["photo"], "price": U(r["price"]),
+#|            "rarity": r["rarity"], "fly": r["fly"], "ride": r["ride"], "variant": r["variant"], "status": r["status"], "views": r["views"],
+#|            "seller": (r.get("seller_name") or "—")[:12], "sdeals": r.get("sdeals", 0), "mine": r["seller_id"] == me, "created": r["created"]}
+#|
+#|
+#|async def mk_create(bot, user: dict, d: dict):
+#|    s = await db.settings()
+#|    if s.get("mk_on") != "1":
+#|        return None, "mk_off"
+#|    name, nick = (d.get("name") or "").strip()[:60], (d.get("nick") or "").strip()[:40]
+#|    game = d.get("game") if d.get("game") in ("adopt", "mm2") else ""
+#|    price = K(d.get("price"))
+#|    if len(name) < 2 or not game or not nick:
+#|        return None, "mk_bad"
+#|    if not (K(s.get("mk_min_price", 10)) <= price <= K(s.get("mk_max_price", 50000))):
+#|        return None, "mk_price"
+#|    n = (await db.fetchone("SELECT COUNT(*) c FROM m_listings WHERE seller_id=? AND status IN ('pending','active','reserved')", (user["id"],)))["c"]
+#|    if n >= int(fnum(s, "mk_max_listings", 8)):
+#|        return None, "mk_limit"
+#|    status = "pending" if s.get("mk_premod") == "1" else "active"
+#|    lid = await db.execute(
+#|        "INSERT INTO m_listings(seller_id,game,category,name,descr,photo,price,nick,rarity,fly,ride,variant,status,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+#|        (user["id"], game, (d.get("category") or "other")[:20], name, (d.get("descr") or "").strip()[:300], photo_ok(d.get("photo")), price, nick,
+#|         (d.get("rarity") or "")[:20], 1 if d.get("fly") else 0, 1 if d.get("ride") else 0, (d.get("variant") or "")[:20], status, db.now(), db.now()))
+#|    await db.set_nick(user["id"], nick)
+#|    if status == "pending":
+#|        await tell_admin(bot, f"🏪 <b>Нове оголошення #{lid}</b>\n👤 {user_link(user)}\n🎮 {game.upper()} · <b>{esc(name)}</b>\n💰 {fm(price)} · Roblox: <code>{esc(nick)}</code>\n"
+#|                              f"{esc(d.get('descr') or '')[:200]}", kb([[("✅ Опублікувати", f"vm:ok:{lid}"), ("❌ Відхилити", f"vm:no:{lid}")]]))
+#|    return {"id": lid, "status": status}, None
+#|
+#|
+#|async def mk_moderate(bot, lid: int, ok: bool) -> bool:
+#|    r = await db.fetchone("SELECT * FROM m_listings WHERE id=?", (lid,))
+#|    if not r or await db.execute_rc("UPDATE m_listings SET status=?, updated=? WHERE id=? AND status='pending'", ("active" if ok else "rejected", db.now(), lid)) != 1:
+#|        return False
+#|    u = await db.get_user(r["seller_id"]) or {"lang": "uk"}
+#|    await tell(bot, r["seller_id"], L(u, f"{'✅ Ваше оголошення «' + esc(r['name']) + '» опубліковано на маркеті!' if ok else '❌ Оголошення «' + esc(r['name']) + '» відхилено модератором.'}",
+#|                                      f"{'✅ Ваше объявление «' + esc(r['name']) + '» опубликовано на маркете!' if ok else '❌ Объявление «' + esc(r['name']) + '» отклонено модератором.'}"))
+#|    return True
+#|
+#|
+#|async def mk_cancel(user: dict, lid: int) -> bool:
+#|    return await db.execute_rc("UPDATE m_listings SET status='cancelled', updated=? WHERE id=? AND seller_id=? AND status IN ('pending','active')",
+#|                               (db.now(), lid, user["id"])) == 1
+#|
+#|
+#|async def mk_list(game="", q="", sort="new", limit=30, offset=0, me=0, pmin=0, pmax=0) -> list[dict]:
+#|    where, args = ["l.status='active'"], []
+#|    if game in ("adopt", "mm2"):
+#|        where.append("l.game=?")
+#|        args.append(game)
+#|    if q:
+#|        where.append("l.name LIKE ?")
+#|        args.append(f"%{q[:40]}%")
+#|    if pmin:
+#|        where.append("l.price>=?")
+#|        args.append(K(pmin))
+#|    if pmax:
+#|        where.append("l.price<=?")
+#|        args.append(K(pmax))
+#|    order = {"cheap": "l.price ASC", "exp": "l.price DESC", "hot": "l.views DESC"}.get(sort, "l.id DESC")
+#|    rows = await db.fetchall(
+#|        "SELECT l.*, u.first_name seller_name, (SELECT COUNT(*) FROM m_deals d WHERE d.seller_id=l.seller_id AND d.status='done') sdeals "
+#|        f"FROM m_listings l LEFT JOIN users u ON u.id=l.seller_id WHERE {' AND '.join(where)} ORDER BY {order} LIMIT ? OFFSET ?", (*args, limit, offset))
+#|    return [listing_public(r, me) for r in rows]
+#|
+#|
+#|async def mk_get(lid: int, me=0):
+#|    r = await db.fetchone("SELECT l.*, u.first_name seller_name, (SELECT COUNT(*) FROM m_deals d WHERE d.seller_id=l.seller_id AND d.status='done') sdeals "
+#|                          "FROM m_listings l LEFT JOIN users u ON u.id=l.seller_id WHERE l.id=?", (lid,))
+#|    if not r or (r["status"] not in ("active", "reserved", "sold") and r["seller_id"] != me):
+#|        return None
+#|    await db.execute("UPDATE m_listings SET views=views+1 WHERE id=?", (lid,))
+#|    return listing_public(r, me)
+#|
+#|
+#|async def mk_mine(uid: int):
+#|    rows = await db.fetchall("SELECT * FROM m_listings WHERE seller_id=? ORDER BY id DESC LIMIT 40", (uid,))
+#|    return [listing_public(r, uid) for r in rows]
+#|
+#|
+#|def deal_public(d: dict, me: int) -> dict:
+#|    return {"id": d["id"], "name": d["name"], "photo": d["photo"], "price": U(d["price"]), "fee": U(d["fee"]), "status": d["status"], "role": "seller" if d["seller_id"] == me else "buyer",
+#|            "buyer_nick": d["buyer_nick"], "created": d["created"], "get": U(d["price"] - d["fee"])}
+#|
+#|
+#|async def deals_of(uid: int):
+#|    rows = await db.fetchall("SELECT * FROM m_deals WHERE buyer_id=? OR seller_id=? ORDER BY id DESC LIMIT 40", (uid, uid))
+#|    return [deal_public(r, uid) for r in rows]
+#|
+#|
+#|def deal_kb_admin(did):
+#|    return kb([[("✅ Завершити (виплатити)", f"vd:done:{did}"), ("↩️ Повернути покупцю", f"vd:back:{did}")]])
+#|
+#|
+#|async def mk_buy(bot, buyer: dict, lid: int, nick: str):
+#|    s = await db.settings()
+#|    if s.get("mk_on") != "1":
+#|        return None, "mk_off"
+#|    nick = (nick or buyer.get("roblox_nick") or "").strip()[:40]
+#|    if not nick:
+#|        return None, "nick_required"
+#|    async with lk(buyer["id"]):
+#|        r = await db.fetchone("SELECT * FROM m_listings WHERE id=?", (lid,))
+#|        if not r or r["status"] != "active":
+#|            return None, "mk_gone"
+#|        if r["seller_id"] == buyer["id"]:
+#|            return None, "mk_own"
+#|        if await db.execute_rc("UPDATE m_listings SET status='reserved', updated=? WHERE id=? AND status='active'", (db.now(), lid)) != 1:
+#|            return None, "mk_gone"
+#|        if not await debit(buyer["id"], r["price"], "market_buy", f"#{lid}", r["name"]):
+#|            await db.execute("UPDATE m_listings SET status='active' WHERE id=? AND status='reserved'", (lid,))
+#|            return None, "no_funds"
+#|        fee = int(round(r["price"] * fnum(s, "mk_fee", 7) / 100))
+#|        did = await db.execute("INSERT INTO m_deals(listing_id,buyer_id,seller_id,price,fee,buyer_nick,name,photo,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?)",
+#|                               (lid, buyer["id"], r["seller_id"], r["price"], fee, nick, r["name"], r["photo"], db.now(), db.now()))
+#|    await db.set_nick(buyer["id"], nick)
+#|    su = await db.get_user(r["seller_id"]) or {"lang": "uk"}
+#|    await tell(bot, r["seller_id"], L(su, f"🛒 <b>Ваш предмет купили!</b> #{did}\n📦 {esc(r['name'])} · {fm(r['price'])}\n🎮 Передайте предмет в Roblox гравцю <code>{esc(nick)}</code>, "
+#|                                         f"потім у Mini App → Маркет → Мої угоди натисніть «Передав». Гроші вже заблоковано, виплата — після підтвердження: <b>{fm(r['price'] - fee)}</b>.",
+#|                                      f"🛒 <b>Ваш предмет купили!</b> #{did}\n📦 {esc(r['name'])} · {fm(r['price'])}\n🎮 Передайте предмет в Roblox игроку <code>{esc(nick)}</code>, "
+#|                                      f"затем в Mini App → Маркет → Мои сделки нажмите «Передал». Деньги заблокированы, выплата после подтверждения: <b>{fm(r['price'] - fee)}</b>."))
+#|    await tell_admin(bot, f"🛒 <b>Угода #{did}</b>\n📦 {esc(r['name'])} · {fm(r['price'])} (комісія {fm(fee)})\n👤 Покупець: {user_link(buyer)} · <code>{esc(nick)}</code>\n🧑‍💼 Продавець ID <code>{r['seller_id']}</code> · <code>{esc(r['nick'])}</code>",
+#|                     deal_kb_admin(did))
+#|    return {"deal": did, "price": U(r["price"])}, None
+#|
+#|
+#|async def deal_sent(bot, user: dict, did: int) -> bool:
+#|    d = await db.fetchone("SELECT * FROM m_deals WHERE id=?", (did,))
+#|    if not d or d["seller_id"] != user["id"]:
+#|        return False
+#|    if await db.execute_rc("UPDATE m_deals SET status='sent', updated=? WHERE id=? AND status='paid'", (db.now(), did)) != 1:
+#|        return False
+#|    bu = await db.get_user(d["buyer_id"]) or {"lang": "uk"}
+#|    await tell(bot, d["buyer_id"], L(bu, f"📦 Продавець передав «{esc(d['name'])}» (угода #{did}). Перевірте інвентар у Roblox і підтвердьте отримання: Mini App → Маркет → Мої угоди.",
+#|                                     f"📦 Продавец передал «{esc(d['name'])}» (сделка #{did}). Проверьте инвентарь в Roblox и подтвердите получение: Mini App → Маркет → Мои сделки."),
+#|               kb([[("✅ Отримав", f"vd:got:{did}"), ("⚠️ Проблема", f"vd:bad:{did}")]]))
+#|    return True
+#|
+#|
+#|async def deal_complete(bot, did: int) -> bool:
+#|    d = await db.fetchone("SELECT * FROM m_deals WHERE id=?", (did,))
+#|    if not d or await db.execute_rc("UPDATE m_deals SET status='done', updated=? WHERE id=? AND status IN ('paid','sent','dispute')", (db.now(), did)) != 1:
+#|        return False
+#|    await credit(d["seller_id"], d["price"] - d["fee"], "market_sell", f"#{did}", d["name"])
+#|    await db.execute("UPDATE m_listings SET status='sold', updated=? WHERE id=?", (db.now(), d["listing_id"]))
+#|    su, bu = await db.get_user(d["seller_id"]) or {"lang": "uk"}, await db.get_user(d["buyer_id"]) or {"lang": "uk"}
+#|    await tell(bot, d["seller_id"], L(su, f"💰 Угода #{did} завершена. На баланс зараховано <b>{fm(d['price'] - d['fee'])}</b>.", f"💰 Сделка #{did} завершена. На баланс зачислено <b>{fm(d['price'] - d['fee'])}</b>."))
+#|    await tell(bot, d["buyer_id"], L(bu, f"✅ Угода #{did} завершена. Приємної гри!", f"✅ Сделка #{did} завершена. Приятной игры!"))
+#|    try:
+#|        import engage
+#|        await engage.grant_xp(bot, d["buyer_id"], 20)
+#|        await engage.grant_xp(bot, d["seller_id"], 25)
+#|    except Exception:
+#|        pass
+#|    return True
+#|
+#|
+#|async def deal_dispute(bot, user: dict, did: int) -> bool:
+#|    d = await db.fetchone("SELECT * FROM m_deals WHERE id=?", (did,))
+#|    if not d or user["id"] not in (d["buyer_id"], d["seller_id"]):
+#|        return False
+#|    if await db.execute_rc("UPDATE m_deals SET status='dispute', updated=? WHERE id=? AND status IN ('paid','sent')", (db.now(), did)) != 1:
+#|        return False
+#|    await tell_admin(bot, f"⚠️ <b>Спір по угоді #{did}</b>\n📦 {esc(d['name'])} · {fm(d['price'])}\nВідкрив: {user_link(user)}\nПокупець ID <code>{d['buyer_id']}</code> · продавець ID <code>{d['seller_id']}</code>", deal_kb_admin(did))
+#|    return True
+#|
+#|
+#|async def deal_refund(bot, did: int, relist=True) -> bool:
+#|    d = await db.fetchone("SELECT * FROM m_deals WHERE id=?", (did,))
+#|    if not d or await db.execute_rc("UPDATE m_deals SET status='refunded', updated=? WHERE id=? AND status IN ('paid','sent','dispute')", (db.now(), did)) != 1:
+#|        return False
+#|    await credit(d["buyer_id"], d["price"], "refund", f"deal#{did}", d["name"])
+#|    await db.execute("UPDATE m_listings SET status=?, updated=? WHERE id=?", ("active" if relist else "cancelled", db.now(), d["listing_id"]))
+#|    bu = await db.get_user(d["buyer_id"]) or {"lang": "uk"}
+#|    su = await db.get_user(d["seller_id"]) or {"lang": "uk"}
+#|    await tell(bot, d["buyer_id"], L(bu, f"↩️ Угоду #{did} скасовано, <b>{fm(d['price'])}</b> повернуто на баланс.", f"↩️ Сделка #{did} отменена, <b>{fm(d['price'])}</b> возвращены на баланс."))
+#|    await tell(bot, d["seller_id"], L(su, f"↩️ Угоду #{did} скасовано. Оголошення {'знову активне' if relist else 'знято'}.", f"↩️ Сделка #{did} отменена. Объявление {'снова активно' if relist else 'снято'}."))
+#|    return True
+#|
+#|
+#|# ───────────── швидкий викуп магазином ─────────────
+#|async def qs_offer(product_id: int, payout: str) -> dict | None:
+#|    s = await db.settings()
+#|    p = await db.get_product(int(product_id or 0))
+#|    if not p:
+#|        return None
+#|    if payout == "wallet":
+#|        return {"offer": K(p["price"] * fnum(s, "qs_rate_wallet", 55) / 100), "unit": "₴", "product": p}
+#|    return {"offer": int(round(p["price"] * fnum(s, "qs_coins_per_uah", 10) * fnum(s, "qs_rate_coins", 60) / 100)), "unit": "🪙", "product": p}
+#|
+#|
+#|async def qs_create(bot, user: dict, d: dict):
+#|    s = await db.settings()
+#|    if s.get("qs_on") != "1":
+#|        return None, "qs_off"
+#|    payout = "wallet" if d.get("payout") == "wallet" else "coins"
+#|    nick = (d.get("nick") or user.get("roblox_nick") or "").strip()[:40]
+#|    if not nick:
+#|        return None, "nick_required"
+#|    open_n = (await db.fetchone("SELECT COUNT(*) c FROM m_quick WHERE user_id=? AND status IN ('pending','accepted')", (user["id"],)))["c"]
+#|    if open_n >= int(fnum(s, "qs_max_open", 4)):
+#|        return None, "qs_limit"
+#|    pid, name, game, photo, offer = int(d.get("product_id") or 0), (d.get("name") or "").strip()[:60], d.get("game") or "adopt", photo_ok(d.get("photo")), 0
+#|    if pid:
+#|        q = await qs_offer(pid, payout)
+#|        if not q:
+#|            return None, "qs_bad"
+#|        name, game, photo, offer = q["product"]["name"], q["product"]["game"], photo or q["product"].get("photo") or "", q["offer"]
+#|    else:
+#|        offer = K(d.get("ask")) if payout == "wallet" else int(float(d.get("ask") or 0))
+#|    if len(name) < 2 or offer <= 0:
+#|        return None, "qs_bad"
+#|    qid = await db.execute("INSERT INTO m_quick(user_id,game,name,photo,nick,product_id,payout,offer,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?)",
+#|                           (user["id"], game if game in ("adopt", "mm2") else "adopt", name, photo, nick, pid, payout, offer, db.now(), db.now()))
+#|    await db.set_nick(user["id"], nick)
+#|    shown = fm(offer) if payout == "wallet" else f"{offer} 🪙"
+#|    await tell_admin(bot, f"⚡ <b>Швидкий викуп #{qid}</b>\n👤 {user_link(user)}\n📦 {esc(name)} ({game.upper()}) · Roblox: <code>{esc(nick)}</code>\n💵 Пропозиція: <b>{shown}</b> ({'на баланс ₴' if payout == 'wallet' else 'монети'}){'' if pid else ' · ⚠ ціну вказав гравець'}",
+#|                     kb([[("✅ Прийняти", f"vq:ok:{qid}"), ("❌ Відхилити", f"vq:no:{qid}")]]), "")
+#|    return {"id": qid, "offer": offer if payout == "coins" else U(offer), "payout": payout}, None
+#|
+#|
+#|async def qs_resolve(bot, qid: int, act: str) -> bool:
+#|    q = await db.fetchone("SELECT * FROM m_quick WHERE id=?", (qid,))
+#|    if not q:
+#|        return False
+#|    u = await db.get_user(q["user_id"]) or {"lang": "uk"}
+#|    shown = fm(q["offer"]) if q["payout"] == "wallet" else f"{q['offer']} 🪙"
+#|    if act == "ok":
+#|        if await db.execute_rc("UPDATE m_quick SET status='accepted', updated=? WHERE id=? AND status='pending'", (db.now(), qid)) != 1:
+#|            return False
+#|        nick = (await db.setting("mk_shop_nick", "")) or "—"
+#|        await tell(bot, q["user_id"], L(u, f"⚡ Викуп #{qid} <b>прийнято</b>: {esc(q['name'])} за <b>{shown}</b>.\n🎮 Передайте предмет у Roblox гравцю <code>{esc(nick)}</code> — виплата одразу після отримання.",
+#|                                        f"⚡ Выкуп #{qid} <b>принят</b>: {esc(q['name'])} за <b>{shown}</b>.\n🎮 Передайте предмет в Roblox игроку <code>{esc(nick)}</code> — выплата сразу после получения."))
+#|        await tell_admin(bot, f"⚡ Викуп #{qid} прийнято. Коли отримаєш предмет від <code>{esc(q['nick'])}</code> — тисни:", kb([[("💰 Отримав, виплатити", f"vq:paid:{qid}"), ("❌ Скасувати", f"vq:no:{qid}")]]))
+#|        return True
+#|    if act == "paid":
+#|        if await db.execute_rc("UPDATE m_quick SET status='paid', updated=? WHERE id=? AND status='accepted'", (db.now(), qid)) != 1:
+#|            return False
+#|        if q["payout"] == "wallet":
+#|            await credit(q["user_id"], q["offer"], "quick_sell", f"#{qid}", q["name"])
+#|        else:
+#|            import engage
+#|            await engage.player(q["user_id"])
+#|            await engage.add(q["user_id"], coins=q["offer"])
+#|        await tell(bot, q["user_id"], L(u, f"💰 Викуп #{qid} виплачено: <b>{shown}</b>. Дякуємо!", f"💰 Выкуп #{qid} выплачен: <b>{shown}</b>. Спасибо!"))
+#|        return True
+#|    if await db.execute_rc("UPDATE m_quick SET status='rejected', updated=? WHERE id=? AND status IN ('pending','accepted')", (db.now(), qid)) != 1:
+#|        return False
+#|    await tell(bot, q["user_id"], L(u, f"❌ Викуп #{qid} відхилено.", f"❌ Выкуп #{qid} отклонён."))
+#|    return True
+#|
+#|
+#|async def qs_mine(uid: int):
+#|    rows = await db.fetchall("SELECT * FROM m_quick WHERE user_id=? ORDER BY id DESC LIMIT 20", (uid,))
+#|    return [{"id": r["id"], "name": r["name"], "game": r["game"], "payout": r["payout"], "status": r["status"], "created": r["created"],
+#|             "offer": U(r["offer"]) if r["payout"] == "wallet" else r["offer"]} for r in rows]
+#|
+#|
+#|# ───────────── фонова обробка: авто-завершення / авто-повернення угод ─────────────
+#|async def sweep(bot):
+#|    s = await db.settings()
+#|    hours = max(1, int(fnum(s, "mk_auto_hours", 24)))
+#|    cut = db.now() - hours * 3600
+#|    for d in await db.fetchall("SELECT id FROM m_deals WHERE status='sent' AND updated<?", (cut,)):
+#|        await deal_complete(bot, d["id"])
+#|    for d in await db.fetchall("SELECT id FROM m_deals WHERE status='paid' AND updated<?", (cut,)):
+#|        await deal_refund(bot, d["id"], relist=False)
+#|
+#|
+#|# ───────────── адмін ─────────────
+#|async def admin_overview() -> dict:
+#|    one = lambda q: db.fetchone(q)
+#|    bal = await one("SELECT COALESCE(SUM(bal),0) s, COUNT(*) n FROM wallets")
+#|    tp = await one("SELECT COALESCE(SUM(amount),0) s, COUNT(*) n FROM topups WHERE status='ok'")
+#|    deals = await one("SELECT COUNT(*) n, COALESCE(SUM(price),0) s, COALESCE(SUM(fee),0) f FROM m_deals WHERE status='done'")
+#|    return {"wallets": bal["n"], "balances": U(bal["s"]), "topups_sum": U(tp["s"]), "topups_n": tp["n"], "deals_n": deals["n"], "deals_sum": U(deals["s"]), "fees": U(deals["f"]),
+#|            "pending": {"topups": (await one("SELECT COUNT(*) c FROM topups WHERE status IN ('new','checking')"))["c"],
+#|                        "withdrawals": (await one("SELECT COUNT(*) c FROM withdrawals WHERE status='new'"))["c"],
+#|                        "listings": (await one("SELECT COUNT(*) c FROM m_listings WHERE status='pending'"))["c"],
+#|                        "deals": (await one("SELECT COUNT(*) c FROM m_deals WHERE status IN ('paid','sent','dispute')"))["c"],
+#|                        "quick": (await one("SELECT COUNT(*) c FROM m_quick WHERE status IN ('pending','accepted')"))["c"]}}
+#|
+#|
+#|async def admin_queue() -> dict:
+#|    j = lambda rows, amt=("amount",): [{**r, **{a: U(r[a]) for a in amt if a in r}} for r in rows]
+#|    return {
+#|        "topups": j(await db.fetchall("SELECT t.*, u.first_name, u.username FROM topups t LEFT JOIN users u ON u.id=t.user_id WHERE t.status IN ('new','checking') ORDER BY t.id DESC LIMIT 40")),
+#|        "withdrawals": j(await db.fetchall("SELECT w.*, u.first_name, u.username FROM withdrawals w LEFT JOIN users u ON u.id=w.user_id WHERE w.status='new' ORDER BY w.id DESC LIMIT 40"), ("amount", "fee")),
+#|        "listings": j(await db.fetchall("SELECT l.*, u.first_name, u.username FROM m_listings l LEFT JOIN users u ON u.id=l.seller_id WHERE l.status='pending' ORDER BY l.id DESC LIMIT 40"), ("price",)),
+#|        "deals": j(await db.fetchall("SELECT d.*, u.first_name FROM m_deals d LEFT JOIN users u ON u.id=d.buyer_id WHERE d.status IN ('paid','sent','dispute') ORDER BY d.id DESC LIMIT 40"), ("price", "fee")),
+#|        "quick": [{**r, "offer": U(r["offer"]) if r["payout"] == "wallet" else r["offer"]} for r in await db.fetchall(
+#|            "SELECT q.*, u.first_name, u.username FROM m_quick q LEFT JOIN users u ON u.id=q.user_id WHERE q.status IN ('pending','accepted') ORDER BY q.id DESC LIMIT 40")],
+#|    }
+#|
+#|
+#|async def admin_adjust(uid: int, amount, note="") -> bool:
+#|    kop = K(amount)
+#|    if kop == 0:
+#|        return False
+#|    if kop > 0:
+#|        return await credit(uid, kop, "admin", "", note or "корекція адміном")
+#|    return await debit(uid, -kop, "admin", "", note or "корекція адміном", allow_frozen=True)
+#|@@END
+#|@@FILE shopbot/arcade.py
+#|"""Arcade — розширений ігровий шар Mini App: 10 ігор (скриньки, Hi-Lo, міни, краш, плінко, слоти, монетка, memory, тап-гонка, вікторина),
+#|зоопарк петів (пасивний дохід), батл-пас, косметика, лотерея з призом із магазину, джекпот, дуелі, бонуси, подарунки, рейтинги.
+#|
+#|Усе — на внутрішніх монетах 🪙/квитках 🎟/енергії ⚡ (engage). Жодних знижок і промокодів. Результат рахується лише на сервері.
+#|Щоденний ліміт чистого виграшу (ar_daily_cap) стримує інфляцію монет; RTP усіх ігор < 100%."""
+#|import asyncio
+#|import json
+#|import logging
+#|import math
+#|import random
+#|import time
+#|
+#|import config
+#|import db
+#|import engage
+#|
+#|log = logging.getLogger("arcade")
+#|rnd = random.SystemRandom()
+#|
+#|SCHEMA = """
+#|CREATE TABLE IF NOT EXISTS ar_kv (user_id INTEGER, k TEXT, v TEXT, PRIMARY KEY (user_id, k));
+#|CREATE TABLE IF NOT EXISTS ar_daily (user_id INTEGER, day INTEGER, won INTEGER DEFAULT 0, PRIMARY KEY (user_id, day));
+#|CREATE TABLE IF NOT EXISTS ar_stats (user_id INTEGER, week INTEGER, games INTEGER DEFAULT 0, wins INTEGER DEFAULT 0, won INTEGER DEFAULT 0, best INTEGER DEFAULT 0,
+#|    PRIMARY KEY (user_id, week));
+#|CREATE TABLE IF NOT EXISTS ar_pets (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, kind TEXT, rarity TEXT, level INTEGER DEFAULT 1, created INTEGER);
+#|CREATE INDEX IF NOT EXISTS idx_ar_pets_user ON ar_pets(user_id);
+#|CREATE TABLE IF NOT EXISTS ar_inv (user_id INTEGER, item TEXT, ts INTEGER, PRIMARY KEY (user_id, item));
+#|CREATE TABLE IF NOT EXISTS ar_raffle (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, product_id INTEGER, price INTEGER, ends INTEGER, status TEXT DEFAULT 'open',
+#|    winner INTEGER DEFAULT 0, created INTEGER);
+#|CREATE TABLE IF NOT EXISTS ar_raffle_tix (raffle_id INTEGER, user_id INTEGER, n INTEGER DEFAULT 0, PRIMARY KEY (raffle_id, user_id));
+#|CREATE TABLE IF NOT EXISTS ar_jp (id INTEGER PRIMARY KEY AUTOINCREMENT, status TEXT DEFAULT 'open', ends INTEGER, pot INTEGER DEFAULT 0, winner INTEGER DEFAULT 0, created INTEGER);
+#|CREATE TABLE IF NOT EXISTS ar_jp_bets (id INTEGER PRIMARY KEY AUTOINCREMENT, jp_id INTEGER, user_id INTEGER, amount INTEGER);
+#|CREATE TABLE IF NOT EXISTS ar_duels (id INTEGER PRIMARY KEY AUTOINCREMENT, creator INTEGER, opponent INTEGER DEFAULT 0, stake INTEGER, status TEXT DEFAULT 'open',
+#|    winner INTEGER DEFAULT 0, created INTEGER);
+#|"""
+#|ADEF = {"ar_on": "1", "ar_min_bet": "10", "ar_max_bet": "300", "ar_daily_cap": "2500", "ar_season": "S1", "ar_pass_price": "1500", "ar_raffle_max": "50",
+#|        "ar_jp_round": "180", "ar_jp_min": "10", "ar_jp_max": "500", "ar_gift_max": "500", "ar_zoo_slots": "12", "ar_zoo_hours": "8"}
+#|
+#|# ───────────── довідники ─────────────
+#|RARS = ["common", "rare", "epic", "legendary", "mythic"]
+#|PETS = {"common": [("🐶", "Пес", "Пёс"), ("🐱", "Кіт", "Кот"), ("🐰", "Кролик", "Кролик"), ("🐹", "Хом'як", "Хомяк")],
+#|        "rare": [("🦊", "Лис", "Лис"), ("🐼", "Панда", "Панда"), ("🐨", "Коала", "Коала"), ("🐯", "Тигр", "Тигр")],
+#|        "epic": [("🦄", "Єдиноріг", "Единорог"), ("🐲", "Дракончик", "Дракончик"), ("🦉", "Сова", "Сова")],
+#|        "legendary": [("🦚", "Павич", "Павлин"), ("🐉", "Давній дракон", "Древний дракон")],
+#|        "mythic": [("🪐", "Космокіт", "Космокот"), ("👑", "Король петів", "Король питомцев")]}
+#|INCOME = {"common": 1.5, "rare": 4, "epic": 10, "legendary": 28, "mythic": 70}           # монет/год на 1 рівні
+#|LVL_COST = {"common": 60, "rare": 150, "epic": 400, "legendary": 1000, "mythic": 2500}
+#|EGGS = {"basic": (100, [70, 22, 6, 1.8, 0.2]), "rare": (450, [35, 40, 19, 5.5, 0.5]), "mythic": (1800, [0, 30, 50, 17, 3])}
+#|AVATARS = {"😎": 0, "🤠": 100, "🥷": 150, "👻": 200, "🤖": 300, "🦸": 400, "🧙": 600, "🐲": 900, "👑": 1500, "💎": 3000}
+#|FRAMES = {"f_none": 0, "f_gold": 500, "f_neon": 800, "f_fire": 1200, "f_ice": 1500, "f_rainbow": 2500}
+#|PLINKO = {"low": [5, 2, 1.1, 0.9, 0.4, 0.9, 1.1, 2, 5], "high": [20, 4.5, 1.2, 0.35, 0.2, 0.35, 1.2, 4.5, 20]}
+#|SLOT_SYM = [("🍒", 30), ("🍋", 25), ("🍇", 20), ("🔔", 14), ("⭐", 8), ("💎", 3)]
+#|SLOT_PAY3 = {"🍒": 5, "🍋": 8, "🍇": 12, "🔔": 20, "⭐": 50, "💎": 200}
+#|MEM_SYM = ["🐶", "🐱", "🦊", "🐼", "🦄", "🐲"]
+#|TRIVIA = [
+#|    ("Скільки однакових повністю виросших петів потрібно для Neon у Adopt Me?", "Сколько одинаковых полностью выросших петов нужно для Neon в Adopt Me?", ["2", "3", "4", "6"], 2),
+#|    ("З чого створюється Mega Neon?", "Из чего создаётся Mega Neon?", ["З 4 Neon", "З 2 Neon", "З яйця", "З 3 зілля"], 0),
+#|    ("Яку роль у MM2 має гравець із ножем?", "Какую роль в MM2 имеет игрок с ножом?", ["Шериф", "Мирний", "Вбивця", "Герой"], 2),
+#|    ("Хто в MM2 починає раунд із пістолетом?", "Кто в MM2 начинает раунд с пистолетом?", ["Шериф", "Вбивця", "Мирний", "Спостерігач"], 0),
+#|    ("Яка валюта в Roblox?", "Какая валюта в Roblox?", ["Coins", "Robux", "Gems", "Stars"], 1),
+#|    ("Яка рідкість в Adopt Me вища за Ultra-Rare?", "Какая редкость в Adopt Me выше Ultra-Rare?", ["Common", "Uncommon", "Rare", "Legendary"], 3),
+#|    ("Яка з цих рідкостей існує в MM2?", "Какая из этих редкостей существует в MM2?", ["Godly", "Divine", "Epic", "Mythic"], 0),
+#|    ("Що дає Fly Potion у Adopt Me?", "Что даёт Fly Potion в Adopt Me?", ["Швидкість", "Політ", "Невидимість", "Рівень"], 1),
+#|    ("Як називається вбудований застосунок усередині Telegram-бота?", "Как называется встроенное приложение внутри Telegram-бота?", ["Mini App", "Widget", "Plugin", "Story"], 0),
+#|    ("Яка планета найближча до Сонця?", "Какая планета ближе всего к Солнцу?", ["Венера", "Земля", "Меркурій", "Марс"], 2),
+#|    ("Скільки буде 2 + 2 × 2?", "Сколько будет 2 + 2 × 2?", ["8", "6", "4", "10"], 1),
+#|    ("Який колір утвориться зі змішування синього та жовтого?", "Какой цвет получится при смешивании синего и жёлтого?", ["Зелений", "Фіолетовий", "Помаранчевий", "Рожевий"], 0)]
+#|
+#|
+#|# ───────────── утиліти ─────────────
+#|def L(u, uk, ru):
+#|    return ru if (u or {}).get("lang") == "ru" else uk
+#|
+#|
+#|def fnum(s, key, default):
+#|    try:
+#|        return float(s.get(key) or default)
+#|    except (TypeError, ValueError):
+#|        return float(default)
+#|
+#|
+#|async def migrate():
+#|    await db._db.executescript(SCHEMA)
+#|    for k, v in ADEF.items():
+#|        await db._db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (k, v))
+#|    await db._db.commit()
+#|    await db.settings(refresh=True)
+#|
+#|
+#|async def kv(uid: int, k: str, default=None):
+#|    r = await db.fetchone("SELECT v FROM ar_kv WHERE user_id=? AND k=?", (uid, k))
+#|    try:
+#|        return json.loads(r["v"]) if r else default
+#|    except ValueError:
+#|        return default
+#|
+#|
+#|async def kv_set(uid: int, k: str, v):
+#|    await db.execute("INSERT INTO ar_kv(user_id,k,v) VALUES(?,?,?) ON CONFLICT(user_id,k) DO UPDATE SET v=excluded.v", (uid, k, json.dumps(v, ensure_ascii=False)))
+#|
+#|
+#|async def day_now() -> int:
+#|    return engage.day_idx(engage.num(await db.settings(), "eng_tz", 2))
+#|
+#|
+#|async def me(uid: int) -> dict:
+#|    p = await engage.player(uid)
+#|    return {"coins": p["coins"], "tickets": p["tickets"], "energy": p["energy"], "emax": p["emax"]}
+#|
+#|
+#|async def bet_of(uid: int, b: dict):
+#|    s = await db.settings()
+#|    lo, hi = int(fnum(s, "ar_min_bet", 10)), int(fnum(s, "ar_max_bet", 300))
+#|    try:
+#|        bet = int(float(b.get("bet")))
+#|    except (TypeError, ValueError):
+#|        return None, "bet"
+#|    if not lo <= bet <= hi:
+#|        return None, "bet"
+#|    await engage.player(uid)
+#|    if not await engage.spend(uid, coins=bet):
+#|        return None, "coins"
+#|    return bet, None
+#|
+#|
+#|async def settle(bot, uid: int, bet: int, payout: int, rounds: int = 1):
+#|    """Виплата з урахуванням щоденного ліміту чистого виграшу + XP, квести, батл-пас, статистика. Повертає (виплачено, обмежено)."""
+#|    s = await db.settings()
+#|    cap, d = int(fnum(s, "ar_daily_cap", 2500)), await day_now()
+#|    r = await db.fetchone("SELECT won FROM ar_daily WHERE user_id=? AND day=?", (uid, d))
+#|    used, net, capped = (r["won"] if r else 0), payout - bet, False
+#|    if net > 0:
+#|        allow = max(0, cap - used)
+#|        if net > allow:
+#|            payout, net, capped = bet + allow, allow, True
+#|        if net > 0:
+#|            await db.execute("INSERT INTO ar_daily(user_id,day,won) VALUES(?,?,?) ON CONFLICT(user_id,day) DO UPDATE SET won=won+?", (uid, d, net, net))
+#|    if payout > 0:
+#|        await engage.add(uid, coins=payout)
+#|        await db.execute("UPDATE player_stats SET coins_earned=MAX(0, coins_earned-?) WHERE user_id=?", (min(bet, payout), uid))
+#|    wk = engage.week_idx(d)
+#|    for w in (wk, 0):
+#|        await db.execute("INSERT INTO ar_stats(user_id,week,games,wins,won,best) VALUES(?,?,1,?,?,?) ON CONFLICT(user_id,week) DO UPDATE SET games=games+1, wins=wins+?, won=won+?, best=MAX(best,?)",
+#|                         (uid, w, 1 if net > 0 else 0, max(0, net), max(0, net), 1 if net > 0 else 0, max(0, net), max(0, net)))
+#|    await after(bot, uid, rounds)
+#|    return payout, capped
+#|
+#|
+#|async def after(bot, uid: int, rounds: int = 1):
+#|    try:
+#|        await engage.grant_xp(bot, uid, 4 + min(6, rounds))
+#|        await engage.progress(uid, "game")
+#|        await db.execute("UPDATE player_stats SET games_played=games_played+1 WHERE user_id=?", (uid,))
+#|        await bp_add(uid, 5)
+#|        await engage.check_achievements(bot, uid)
+#|    except Exception as e:
+#|        log.warning("after-game hooks failed: %s", e)
+#|
+#|
+#|async def active(uid: int, kind: str):
+#|    r = await db.fetchone("SELECT id FROM game_sessions WHERE user_id=? AND kind=? AND status='active' AND ts>?", (uid, kind, db.now() - 3600))
+#|    return await engage._load(uid, r["id"]) if r else None
+#|
+#|
+#|async def close_sess(sid: int) -> bool:
+#|    return await db.execute_rc("UPDATE game_sessions SET status='done' WHERE id=? AND status='active'", (sid,)) == 1
+#|
+#|
+#|async def put_state(sid: int, st: dict):
+#|    await db.execute("UPDATE game_sessions SET state=? WHERE id=?", (json.dumps(st), sid))
+#|
+#|
+#|async def new_sess(uid: int, kind: str, st: dict) -> int:
+#|    await db.execute("UPDATE game_sessions SET status='abandoned' WHERE user_id=? AND kind=? AND status='active'", (uid, kind))
+#|    return await db.execute("INSERT INTO game_sessions(user_id,kind,state,ts) VALUES(?,?,?,?)", (uid, kind, json.dumps(st), db.now()))
+#|
+#|
+#|def fail(err, **kw):
+#|    return {"ok": False, "error": err, **kw}
+#|
+#|
+#|# ───────────── МІНИ ─────────────
+#|def mines_mult(m: int, k: int) -> float:
+#|    p = 1.0
+#|    for i in range(k):
+#|        p *= (25 - i) / (25 - m - i)
+#|    return round(0.92 * p, 2)
+#|
+#|
+#|async def g_mines(bot, user, a, b):
+#|    uid = user["id"]
+#|    if a == "start":
+#|        sess = await active(uid, "a_mines")
+#|        if sess:
+#|            st = sess["state"]
+#|            return {"ok": True, "sid": sess["id"], "resume": True, "m": st["m"], "open": st["open"], "bet": st["bet"], "mult": mines_mult(st["m"], len(st["open"])), "next": mines_mult(st["m"], len(st["open"]) + 1)}
+#|        m = int(b.get("m") or 3)
+#|        m = m if m in (3, 5, 8, 12) else 3
+#|        bet, err = await bet_of(uid, b)
+#|        if err:
+#|            return fail(err)
+#|        st = {"m": m, "mines": rnd.sample(range(25), m), "open": [], "bet": bet}
+#|        sid = await new_sess(uid, "a_mines", st)
+#|        return {"ok": True, "sid": sid, "m": m, "open": [], "bet": bet, "mult": 1, "next": mines_mult(m, 1)}
+#|    sess = await engage._load(uid, int(b.get("sid") or 0))
+#|    if not sess or sess["kind"] != "a_mines":
+#|        return fail("gone")
+#|    st = sess["state"]
+#|    if a == "pick":
+#|        i = int(b.get("i", -1))
+#|        if not 0 <= i < 25 or i in st["open"]:
+#|            return fail("bad")
+#|        if i in st["mines"]:
+#|            if not await close_sess(sess["id"]):
+#|                return fail("gone")
+#|            await settle(bot, uid, st["bet"], 0, len(st["open"]))
+#|            return {"ok": True, "boom": True, "mines": st["mines"], "i": i}
+#|        st["open"].append(i)
+#|        k = len(st["open"])
+#|        if k >= 25 - st["m"]:
+#|            return await g_mines(bot, user, "cash", b)
+#|        await put_state(sess["id"], st)
+#|        return {"ok": True, "boom": False, "i": i, "mult": mines_mult(st["m"], k), "next": mines_mult(st["m"], k + 1), "win": int(st["bet"] * mines_mult(st["m"], k))}
+#|    if a == "cash":
+#|        if not st["open"] or not await close_sess(sess["id"]):
+#|            return fail("gone")
+#|        pay, capped = await settle(bot, uid, st["bet"], int(st["bet"] * mines_mult(st["m"], len(st["open"]))), len(st["open"]))
+#|        return {"ok": True, "cashed": True, "pay": pay, "capped": capped, "mines": st["mines"]}
+#|    return fail("bad")
+#|
+#|
+#|# ───────────── КРАШ ─────────────
+#|GROW = 0.09
+#|
+#|
+#|def crash_mult(t0: float) -> float:
+#|    return math.exp(GROW * max(0.0, time.time() - t0))
+#|
+#|
+#|async def g_crash(bot, user, a, b):
+#|    uid = user["id"]
+#|    if a == "start":
+#|        if await active(uid, "a_crash"):
+#|            return fail("active")
+#|        bet, err = await bet_of(uid, b)
+#|        if err:
+#|            return fail(err)
+#|        cp = max(1.0, min(100.0, 0.92 / (1 - rnd.random())))
+#|        sid = await new_sess(uid, "a_crash", {"bet": bet, "cp": round(cp, 2), "t0": time.time()})
+#|        return {"ok": True, "sid": sid, "bet": bet, "grow": GROW}
+#|    sess = await engage._load(uid, int(b.get("sid") or 0))
+#|    if not sess or sess["kind"] != "a_crash":
+#|        return fail("gone")
+#|    st = sess["state"]
+#|    m = crash_mult(st["t0"])
+#|    if m >= st["cp"]:
+#|        if await close_sess(sess["id"]):
+#|            await settle(bot, uid, st["bet"], 0)
+#|        return {"ok": True, "crashed": True, "cp": st["cp"]}
+#|    if a == "poll":
+#|        return {"ok": True, "crashed": False, "m": round(m, 2)}
+#|    if a == "cash":
+#|        if not await close_sess(sess["id"]):
+#|            return fail("gone")
+#|        mult = math.floor(m * 100) / 100
+#|        pay, capped = await settle(bot, uid, st["bet"], int(st["bet"] * mult))
+#|        return {"ok": True, "crashed": False, "cashed": True, "m": mult, "pay": pay, "capped": capped, "cp": st["cp"]}
+#|    return fail("bad")
+#|
+#|
+#|# ───────────── МОНЕТКА ─────────────
+#|FLIP_P, FLIP_X, FLIP_MAX = 0.48, 1.9, 8
+#|
+#|
+#|async def g_flip(bot, user, a, b):
+#|    uid = user["id"]
+#|    if a == "start":
+#|        sess = await active(uid, "a_flip")
+#|        if sess:
+#|            st = sess["state"]
+#|            return {"ok": True, "sid": sess["id"], "resume": True, "streak": st["streak"], "bet": st["bet"], "win": int(st["bet"] * FLIP_X ** st["streak"])}
+#|        bet, err = await bet_of(uid, b)
+#|        if err:
+#|            return fail(err)
+#|        return {"ok": True, "sid": await new_sess(uid, "a_flip", {"bet": bet, "streak": 0}), "streak": 0, "bet": bet, "win": 0}
+#|    sess = await engage._load(uid, int(b.get("sid") or 0))
+#|    if not sess or sess["kind"] != "a_flip":
+#|        return fail("gone")
+#|    st = sess["state"]
+#|    if a == "flip":
+#|        if rnd.random() < FLIP_P:
+#|            st["streak"] += 1
+#|            if st["streak"] >= FLIP_MAX:
+#|                if not await close_sess(sess["id"]):
+#|                    return fail("gone")
+#|                pay, capped = await settle(bot, uid, st["bet"], int(st["bet"] * FLIP_X ** st["streak"]), st["streak"])
+#|                return {"ok": True, "win": True, "done": True, "pay": pay, "capped": capped, "streak": st["streak"]}
+#|            await put_state(sess["id"], st)
+#|            return {"ok": True, "win": True, "done": False, "streak": st["streak"], "prize": int(st["bet"] * FLIP_X ** st["streak"])}
+#|        if not await close_sess(sess["id"]):
+#|            return fail("gone")
+#|        await settle(bot, uid, st["bet"], 0, st["streak"])
+#|        return {"ok": True, "win": False, "done": True}
+#|    if a == "cash":
+#|        if st["streak"] < 1 or not await close_sess(sess["id"]):
+#|            return fail("gone")
+#|        pay, capped = await settle(bot, uid, st["bet"], int(st["bet"] * FLIP_X ** st["streak"]), st["streak"])
+#|        return {"ok": True, "cashed": True, "pay": pay, "capped": capped}
+#|    return fail("bad")
+#|
+#|
+#|# ───────────── ПЛІНКО / СЛОТИ ─────────────
+#|async def g_plinko(bot, user, a, b):
+#|    bet, err = await bet_of(user["id"], b)
+#|    if err:
+#|        return fail(err)
+#|    risk = "high" if b.get("risk") == "high" else "low"
+#|    path = [rnd.randrange(2) for _ in range(8)]
+#|    slot = sum(path)
+#|    mult = PLINKO[risk][slot]
+#|    pay, capped = await settle(bot, user["id"], bet, int(bet * mult))
+#|    return {"ok": True, "path": path, "slot": slot, "mult": mult, "pay": pay, "capped": capped, "table": PLINKO[risk]}
+#|
+#|
+#|def _slot():
+#|    pick = rnd.uniform(0, sum(w for _, w in SLOT_SYM))
+#|    for s, w in SLOT_SYM:
+#|        pick -= w
+#|        if pick <= 0:
+#|            return s
+#|    return SLOT_SYM[0][0]
+#|
+#|
+#|async def g_slots(bot, user, a, b):
+#|    bet, err = await bet_of(user["id"], b)
+#|    if err:
+#|        return fail(err)
+#|    reels = [_slot() for _ in range(3)]
+#|    mult = 0.0
+#|    if reels[0] == reels[1] == reels[2]:
+#|        mult = SLOT_PAY3[reels[0]]
+#|    else:
+#|        ch = reels.count("🍒")
+#|        if ch == 2:
+#|            mult = 1.0
+#|        elif ch == 1:
+#|            mult = 0.4
+#|        elif len(set(reels)) == 2:
+#|            mult = 0.25
+#|    pay, capped = await settle(bot, user["id"], bet, int(bet * mult))
+#|    return {"ok": True, "reels": reels, "mult": mult, "pay": pay, "capped": capped}
+#|
+#|
+#|# ───────────── MEMORY ─────────────
+#|async def g_memory(bot, user, a, b):
+#|    uid = user["id"]
+#|    if a == "start":
+#|        bet, err = await bet_of(uid, b)
+#|        if err:
+#|            return fail(err)
+#|        cards = MEM_SYM * 2
+#|        rnd.shuffle(cards)
+#|        sid = await new_sess(uid, "a_mem", {"cards": cards, "matched": [], "first": None, "tries": 0, "bet": bet})
+#|        return {"ok": True, "sid": sid, "bet": bet}
+#|    sess = await engage._load(uid, int(b.get("sid") or 0))
+#|    if not sess or sess["kind"] != "a_mem" or a != "flip":
+#|        return fail("gone")
+#|    st, i = sess["state"], int(b.get("i", -1))
+#|    if not 0 <= i < 12 or i in st["matched"] or i == st["first"]:
+#|        return fail("bad")
+#|    sym = st["cards"][i]
+#|    if st["first"] is None:
+#|        st["first"] = i
+#|        await put_state(sess["id"], st)
+#|        return {"ok": True, "sym": sym}
+#|    first, st["tries"] = st["first"], st["tries"] + 1
+#|    st["first"] = None
+#|    if st["cards"][first] == sym:
+#|        st["matched"] += [first, i]
+#|        if len(st["matched"]) == 12:
+#|            if not await close_sess(sess["id"]):
+#|                return fail("gone")
+#|            t = st["tries"]
+#|            mult = 3 if t <= 7 else 2 if t <= 9 else 1.3 if t <= 11 else 1 if t <= 14 else 0.5
+#|            pay, capped = await settle(bot, uid, st["bet"], int(st["bet"] * mult), 3)
+#|            return {"ok": True, "sym": sym, "match": True, "done": True, "tries": t, "mult": mult, "pay": pay, "capped": capped}
+#|        await put_state(sess["id"], st)
+#|        return {"ok": True, "sym": sym, "match": True, "first": first}
+#|    await put_state(sess["id"], st)
+#|    return {"ok": True, "sym": sym, "match": False, "first": first, "first_sym": st["cards"][first]}
+#|
+#|
+#|# ───────────── ТАП-ГОНКА ─────────────
+#|async def g_tap(bot, user, a, b):
+#|    uid = user["id"]
+#|    if a == "start":
+#|        await engage.player(uid)
+#|        if not await engage.spend(uid, energy=1):
+#|            return fail("energy")
+#|        return {"ok": True, "sid": await new_sess(uid, "a_tap", {"t0": time.time()}), "secs": 10}
+#|    sess = await engage._load(uid, int(b.get("sid") or 0))
+#|    if not sess or sess["kind"] != "a_tap" or a != "finish":
+#|        return fail("gone")
+#|    el = time.time() - sess["state"]["t0"]
+#|    if not close_sess_ok(el):
+#|        await close_sess(sess["id"])
+#|        return fail("early")
+#|    if not await close_sess(sess["id"]):
+#|        return fail("gone")
+#|    taps = max(0, min(int(b.get("taps") or 0), int(min(el, 12) * 11) + 5))
+#|    coins = min(80, taps // 2)
+#|    pay, capped = await settle(bot, uid, 0, coins, 2)
+#|    return {"ok": True, "taps": taps, "pay": pay, "capped": capped}
+#|
+#|
+#|def close_sess_ok(el: float) -> bool:
+#|    return 9.0 <= el <= 40.0
+#|
+#|
+#|# ───────────── ВІКТОРИНА ─────────────
+#|async def trivia_state(user) -> dict:
+#|    uid, d = user["id"], await day_now()
+#|    st = await kv(uid, "tv", None)
+#|    if not st or st.get("day") != d:
+#|        st = {"day": d, "idx": rnd.sample(range(len(TRIVIA)), 3), "i": 0, "ok": 0, "done": False}
+#|        await kv_set(uid, "tv", st)
+#|    return st
+#|
+#|
+#|def _tq(user, st):
+#|    q = TRIVIA[st["idx"][st["i"]]]
+#|    return {"i": st["i"], "q": L(user, q[0], q[1]), "opts": q[2], "n": 3}
+#|
+#|
+#|async def g_trivia(bot, user, a, b):
+#|    uid = user["id"]
+#|    st = await trivia_state(user)
+#|    if a == "get":
+#|        return {"ok": True, "done": st["done"], "ok_n": st["ok"], **({} if st["done"] else {"question": _tq(user, st)})}
+#|    if a == "answer" and not st["done"]:
+#|        q = TRIVIA[st["idx"][st["i"]]]
+#|        good = int(b.get("a", -1)) == q[3]
+#|        st["ok"] += 1 if good else 0
+#|        st["i"] += 1
+#|        res = {"ok": True, "good": good, "right": q[3]}
+#|        reward = 20 if good else 0
+#|        if st["i"] >= 3:
+#|            st["done"] = True
+#|            reward += 40 if st["ok"] == 3 else 0
+#|            res["bonus"] = st["ok"] == 3
+#|        await kv_set(uid, "tv", st)
+#|        if reward:
+#|            await engage.add(uid, coins=reward)
+#|            res["pay"] = reward
+#|        if st["done"]:
+#|            await after(bot, uid, st["ok"])
+#|            res["done"], res["ok_n"] = True, st["ok"]
+#|        else:
+#|            res["question"] = _tq(user, st)
+#|        return res
+#|    return fail("done")
+#|
+#|
+#|# ───────────── ЗООПАРК ─────────────
+#|def pet_info(p: dict, lang: str) -> dict:
+#|    em = next((x for x in PETS[p["rarity"]] if x[0] == p["kind"]), PETS[p["rarity"]][0])
+#|    inc = round(INCOME[p["rarity"]] * (1 + 0.4 * (p["level"] - 1)), 2)
+#|    return {"id": p["id"], "emoji": em[0], "name": em[2] if lang == "ru" else em[1], "rarity": p["rarity"], "level": p["level"], "income": inc,
+#|            "up_cost": LVL_COST[p["rarity"]] * p["level"] if p["level"] < 5 else 0}
+#|
+#|
+#|async def zoo_state(user) -> dict:
+#|    uid, s = user["id"], await db.settings()
+#|    pets = await db.fetchall("SELECT * FROM ar_pets WHERE user_id=? ORDER BY id", (uid,))
+#|    ts = await kv(uid, "zoo_ts", db.now())
+#|    hrs = min(fnum(s, "ar_zoo_hours", 8), (db.now() - ts) / 3600)
+#|    rate = sum(pet_info(p, "uk")["income"] for p in pets)
+#|    return {"pets": [pet_info(p, user.get("lang", "uk")) for p in pets], "rate": round(rate, 2), "pending": int(rate * hrs), "slots": int(fnum(s, "ar_zoo_slots", 12)),
+#|            "eggs": {k: v[0] for k, v in EGGS.items()}, "max_h": fnum(s, "ar_zoo_hours", 8)}
+#|
+#|
+#|async def g_zoo(bot, user, a, b):
+#|    uid, s = user["id"], await db.settings()
+#|    if a == "state":
+#|        return {"ok": True, **await zoo_state(user)}
+#|    if a == "collect":
+#|        z = await zoo_state(user)
+#|        await kv_set(uid, "zoo_ts", db.now())
+#|        if z["pending"] > 0:
+#|            await engage.add(uid, coins=z["pending"])
+#|            await db.execute("UPDATE player_stats SET coins_earned=MAX(0,coins_earned-?) WHERE user_id=?", (z["pending"], uid))
+#|        return {"ok": True, "pay": z["pending"]}
+#|    if a == "hatch":
+#|        egg = EGGS.get(b.get("egg"))
+#|        n = (await db.fetchone("SELECT COUNT(*) c FROM ar_pets WHERE user_id=?", (uid,)))["c"]
+#|        if not egg:
+#|            return fail("bad")
+#|        if n >= int(fnum(s, "ar_zoo_slots", 12)):
+#|            return fail("slots")
+#|        await zoo_collect_before(uid)
+#|        await engage.player(uid)
+#|        if not await engage.spend(uid, coins=egg[0]):
+#|            return fail("coins")
+#|        rar = rnd.choices(RARS, weights=egg[1])[0]
+#|        em = rnd.choice(PETS[rar])
+#|        pid = await db.execute("INSERT INTO ar_pets(user_id,kind,rarity,created) VALUES(?,?,?,?)", (uid, em[0], rar, db.now()))
+#|        await after(bot, uid, 2)
+#|        if rar in ("legendary", "mythic"):
+#|            await engage.feed_add(uid, "pet", {"pet": em[0], "rar": rar})
+#|        return {"ok": True, "pet": pet_info({"id": pid, "kind": em[0], "rarity": rar, "level": 1}, user.get("lang", "uk"))}
+#|    p = await db.fetchone("SELECT * FROM ar_pets WHERE id=? AND user_id=?", (int(b.get("id") or 0), uid))
+#|    if not p:
+#|        return fail("gone")
+#|    if a == "up":
+#|        if p["level"] >= 5:
+#|            return fail("max")
+#|        await zoo_collect_before(uid)
+#|        if not await engage.spend(uid, coins=LVL_COST[p["rarity"]] * p["level"]):
+#|            return fail("coins")
+#|        await db.execute("UPDATE ar_pets SET level=level+1 WHERE id=?", (p["id"],))
+#|        return {"ok": True}
+#|    if a == "sell":
+#|        await zoo_collect_before(uid)
+#|        if await db.execute_rc("DELETE FROM ar_pets WHERE id=? AND user_id=?", (p["id"], uid)) != 1:
+#|            return fail("gone")
+#|        pay = int(LVL_COST[p["rarity"]] * 0.5 * p["level"])
+#|        await engage.add(uid, coins=pay)
+#|        await db.execute("UPDATE player_stats SET coins_earned=MAX(0,coins_earned-?) WHERE user_id=?", (pay, uid))
+#|        return {"ok": True, "pay": pay}
+#|    return fail("bad")
+#|
+#|
+#|async def zoo_collect_before(uid: int):
+#|    """Перед зміною складу зоопарку виплачуємо накопичене, щоб дохід не «стрибав»."""
+#|    s = await db.settings()
+#|    pets = await db.fetchall("SELECT * FROM ar_pets WHERE user_id=?", (uid,))
+#|    ts = await kv(uid, "zoo_ts", db.now())
+#|    hrs = min(fnum(s, "ar_zoo_hours", 8), (db.now() - ts) / 3600)
+#|    pend = int(sum(pet_info(p, "uk")["income"] for p in pets) * hrs)
+#|    if pend > 0:
+#|        await engage.add(uid, coins=pend)
+#|        await db.execute("UPDATE player_stats SET coins_earned=MAX(0,coins_earned-?) WHERE user_id=?", (pend, uid))
+#|    await kv_set(uid, "zoo_ts", db.now())
+#|
+#|
+#|# ───────────── БАТЛ-ПАС ─────────────
+#|def bp_free(l):
+#|    return {"coins": 30 + 10 * l, **({"tickets": 1} if l % 5 == 0 else {}), **({"energy": 3} if l % 10 == 0 else {})}
+#|
+#|
+#|def bp_prem(l):
+#|    r = {"coins": 80 + 20 * l, **({"tickets": 1} if l % 3 == 0 else {})}
+#|    if l == 10:
+#|        r["item"] = "f_neon"
+#|    if l == 20:
+#|        r["item"] = "👑"
+#|    if l == 30:
+#|        r["item"] = "f_rainbow"
+#|        r["tickets"] = 5
+#|    return r
+#|
+#|
+#|async def _bpk():
+#|    return "bp:" + (await db.setting("ar_season", "S1"))
+#|
+#|
+#|async def bp_add(uid: int, pts: int):
+#|    k = await _bpk()
+#|    st = await kv(uid, k, {"pts": 0, "prem": False, "free": [], "pr": []})
+#|    st["pts"] += pts
+#|    await kv_set(uid, k, st)
+#|
+#|
+#|async def bp_state(user) -> dict:
+#|    uid, k = user["id"], await _bpk()
+#|    st = await kv(uid, k, {"pts": 0, "prem": False, "free": [], "pr": []})
+#|    lv = min(30, st["pts"] // 100)
+#|    return {"season": k[3:], "pts": st["pts"], "level": lv, "into": st["pts"] % 100 if lv < 30 else 100, "prem": st["prem"], "price": int(fnum(await db.settings(), "ar_pass_price", 1500)),
+#|            "levels": [{"l": l, "free": bp_free(l), "prem": bp_prem(l), "got_f": l in st["free"], "got_p": l in st["pr"]} for l in range(1, 31)]}
+#|
+#|
+#|async def grant(uid: int, r: dict):
+#|    if r.get("coins") or r.get("tickets") or r.get("energy"):
+#|        await engage.player(uid)
+#|        await engage.add(uid, coins=r.get("coins", 0), tickets=r.get("tickets", 0), energy=r.get("energy", 0))
+#|        if r.get("coins"):
+#|            await db.execute("UPDATE player_stats SET coins_earned=MAX(0,coins_earned-?) WHERE user_id=?", (r["coins"], uid))
+#|    if r.get("item"):
+#|        await db.execute("INSERT OR IGNORE INTO ar_inv(user_id,item,ts) VALUES(?,?,?)", (uid, r["item"], db.now()))
+#|
+#|
+#|async def g_pass(bot, user, a, b):
+#|    uid, k = user["id"], await _bpk()
+#|    st = await kv(uid, k, {"pts": 0, "prem": False, "free": [], "pr": []})
+#|    if a == "buy":
+#|        if st["prem"]:
+#|            return fail("have")
+#|        await engage.player(uid)
+#|        if not await engage.spend(uid, coins=int(fnum(await db.settings(), "ar_pass_price", 1500))):
+#|            return fail("coins")
+#|        st["prem"] = True
+#|        await kv_set(uid, k, st)
+#|        return {"ok": True}
+#|    if a == "claim":
+#|        l, track = int(b.get("l") or 0), b.get("track")
+#|        if not 1 <= l <= 30 or st["pts"] // 100 < l:
+#|            return fail("lock")
+#|        if track == "prem":
+#|            if not st["prem"] or l in st["pr"]:
+#|                return fail("lock")
+#|            st["pr"].append(l)
+#|            r = bp_prem(l)
+#|        else:
+#|            if l in st["free"]:
+#|                return fail("lock")
+#|            st["free"].append(l)
+#|            r = bp_free(l)
+#|        await kv_set(uid, k, st)
+#|        await grant(uid, r)
+#|        return {"ok": True, "reward": r}
+#|    return fail("bad")
+#|
+#|
+#|# ───────────── КОСМЕТИКА ─────────────
+#|async def cos_state(user) -> dict:
+#|    uid = user["id"]
+#|    own = {r["item"] for r in await db.fetchall("SELECT item FROM ar_inv WHERE user_id=?", (uid,))} | {"😎", "f_none"}
+#|    eq = await kv(uid, "eq", {"avatar": "😎", "frame": "f_none"})
+#|    return {"avatars": [{"id": k, "price": v, "own": k in own} for k, v in AVATARS.items()], "frames": [{"id": k, "price": v, "own": k in own} for k, v in FRAMES.items()], "eq": eq}
+#|
+#|
+#|async def g_cos(bot, user, a, b):
+#|    uid, item = user["id"], b.get("item")
+#|    price = AVATARS.get(item, FRAMES.get(item))
+#|    if price is None:
+#|        return fail("bad")
+#|    own = (await db.fetchone("SELECT 1 x FROM ar_inv WHERE user_id=? AND item=?", (uid, item))) or price == 0
+#|    if a == "buy":
+#|        if own:
+#|            return fail("have")
+#|        await engage.player(uid)
+#|        if not await engage.spend(uid, coins=price):
+#|            return fail("coins")
+#|        await db.execute("INSERT OR IGNORE INTO ar_inv(user_id,item,ts) VALUES(?,?,?)", (uid, item, db.now()))
+#|        own = True
+#|    if a in ("buy", "equip"):
+#|        if not own:
+#|            return fail("lock")
+#|        eq = await kv(uid, "eq", {"avatar": "😎", "frame": "f_none"})
+#|        eq["avatar" if item in AVATARS else "frame"] = item
+#|        await kv_set(uid, "eq", eq)
+#|        return {"ok": True, "eq": eq}
+#|    return fail("bad")
+#|
+#|
+#|# ───────────── ЛОТЕРЕЯ ─────────────
+#|async def raffle_state(user) -> dict | None:
+#|    r = await db.fetchone("SELECT * FROM ar_raffle WHERE status='open' ORDER BY id DESC LIMIT 1")
+#|    last = await db.fetchone("SELECT r.title, r.winner, u.first_name FROM ar_raffle r LEFT JOIN users u ON u.id=r.winner WHERE r.status='done' AND r.winner>0 ORDER BY r.id DESC LIMIT 1")
+#|    out = {"last": ({"title": last["title"], "winner": (last["first_name"] or "—")[:12]} if last else None), "open": None}
+#|    if r:
+#|        p = await db.get_product(r["product_id"]) or {}
+#|        tot = (await db.fetchone("SELECT COALESCE(SUM(n),0) s, COUNT(*) c FROM ar_raffle_tix WHERE raffle_id=?", (r["id"],)))
+#|        mine = await db.fetchone("SELECT n FROM ar_raffle_tix WHERE raffle_id=? AND user_id=?", (r["id"], user["id"]))
+#|        out["open"] = {"id": r["id"], "title": r["title"], "price": r["price"], "ends": r["ends"], "tickets": tot["s"], "players": tot["c"], "mine": mine["n"] if mine else 0,
+#|                       "prize": p.get("name", "—"), "photo": p.get("photo", ""), "max": int(fnum(await db.settings(), "ar_raffle_max", 50))}
+#|    return out
+#|
+#|
+#|async def g_raffle(bot, user, a, b):
+#|    uid = user["id"]
+#|    r = await db.fetchone("SELECT * FROM ar_raffle WHERE status='open' AND ends>? ORDER BY id DESC LIMIT 1", (db.now(),))
+#|    if a != "buy" or not r:
+#|        return fail("gone")
+#|    n = max(1, min(int(b.get("n") or 1), 50))
+#|    cap = int(fnum(await db.settings(), "ar_raffle_max", 50))
+#|    have = await db.fetchone("SELECT n FROM ar_raffle_tix WHERE raffle_id=? AND user_id=?", (r["id"], uid))
+#|    if (have["n"] if have else 0) + n > cap:
+#|        return fail("max")
+#|    await engage.player(uid)
+#|    if not await engage.spend(uid, coins=r["price"] * n):
+#|        return fail("coins")
+#|    await db.execute("INSERT INTO ar_raffle_tix(raffle_id,user_id,n) VALUES(?,?,?) ON CONFLICT(raffle_id,user_id) DO UPDATE SET n=n+?", (r["id"], uid, n, n))
+#|    await bp_add(uid, 2)
+#|    return {"ok": True}
+#|
+#|
+#|async def raffle_create(title: str, product_id: int, price: int, hours: float) -> int | None:
+#|    if not await db.get_product(product_id):
+#|        return None
+#|    await db.execute("UPDATE ar_raffle SET status='cancelled' WHERE status='open'")
+#|    return await db.execute("INSERT INTO ar_raffle(title,product_id,price,ends,created) VALUES(?,?,?,?,?)",
+#|                            ((title or "Розіграш")[:60], product_id, max(1, int(price)), db.now() + int(hours * 3600), db.now()))
+#|
+#|
+#|async def raffle_draw(bot):
+#|    for r in await db.fetchall("SELECT * FROM ar_raffle WHERE status='open' AND ends<=?", (db.now(),)):
+#|        if await db.execute_rc("UPDATE ar_raffle SET status='done' WHERE id=? AND status='open'", (r["id"],)) != 1:
+#|            continue
+#|        rows = await db.fetchall("SELECT user_id, n FROM ar_raffle_tix WHERE raffle_id=?", (r["id"],))
+#|        if not rows:
+#|            continue
+#|        pick, win = rnd.uniform(0, sum(x["n"] for x in rows)), rows[-1]["user_id"]
+#|        for x in rows:
+#|            pick -= x["n"]
+#|            if pick <= 0:
+#|                win = x["user_id"]
+#|                break
+#|        await db.execute("UPDATE ar_raffle SET winner=? WHERE id=?", (win, r["id"]))
+#|        p = await db.get_product(r["product_id"])
+#|        u = await db.get_user(win) or {"lang": "uk", "id": win}
+#|        if p:
+#|            await db.inv_add(win, {**p, "value": p["price"]}, "raffle")
+#|        await engage.feed_add(win, "raffle", {"prize": p["name"] if p else r["title"]})
+#|        try:
+#|            await bot.send_message(win, L(u, f"🎉 <b>Ти виграв у лотереї!</b>\n🎁 {(p or {}).get('name', r['title'])} — вже в інвентарі (розділ «Апгрейд» → Інвентар).",
+#|                                          f"🎉 <b>Ты выиграл в лотерее!</b>\n🎁 {(p or {}).get('name', r['title'])} — уже в инвентаре (раздел «Апгрейд» → Инвентарь)."))
+#|            if config.ADMIN_ID:
+#|                await bot.send_message(config.ADMIN_ID, f"🎟 Лотерея #{r['id']} завершена. Переможець: <a href=\"tg://user?id={win}\">{win}</a>, приз: {(p or {}).get('name', '—')}")
+#|        except Exception:
+#|            pass
+#|
+#|
+#|# ───────────── ДЖЕКПОТ ─────────────
+#|async def jp_open():
+#|    return await db.fetchone("SELECT * FROM ar_jp WHERE status='open' ORDER BY id DESC LIMIT 1")
+#|
+#|
+#|async def jp_state(user) -> dict:
+#|    j = await jp_open()
+#|    if not j:
+#|        return {"open": False, "pot": 0, "players": [], "ends": 0, "mine": 0}
+#|    rows = await db.fetchall("SELECT b.user_id, SUM(b.amount) a, u.first_name FROM ar_jp_bets b LEFT JOIN users u ON u.id=b.user_id WHERE b.jp_id=? GROUP BY b.user_id ORDER BY a DESC", (j["id"],))
+#|    mine = sum(r["a"] for r in rows if r["user_id"] == user["id"])
+#|    return {"open": True, "pot": j["pot"], "ends": j["ends"], "mine": mine, "players": [{"n": (r["first_name"] or "—")[:10], "a": r["a"], "p": round(r["a"] / max(1, j["pot"]) * 100, 1)} for r in rows[:8]],
+#|            "n": len(rows), "last": await jp_last()}
+#|
+#|
+#|async def jp_last():
+#|    r = await db.fetchone("SELECT j.pot, u.first_name FROM ar_jp j LEFT JOIN users u ON u.id=j.winner WHERE j.status='done' AND j.winner>0 ORDER BY j.id DESC LIMIT 1")
+#|    return {"n": (r["first_name"] or "—")[:10], "pot": r["pot"]} if r else None
+#|
+#|
+#|async def g_jackpot(bot, user, a, b):
+#|    uid, s = user["id"], await db.settings()
+#|    if a != "bet":
+#|        return fail("bad")
+#|    lo, hi = int(fnum(s, "ar_jp_min", 10)), int(fnum(s, "ar_jp_max", 500))
+#|    try:
+#|        amt = int(float(b.get("bet")))
+#|    except (TypeError, ValueError):
+#|        return fail("bet")
+#|    if not lo <= amt <= hi:
+#|        return fail("bet")
+#|    j = await jp_open()
+#|    if j and j["ends"] <= db.now():
+#|        return fail("closing")
+#|    mine = 0
+#|    if j:
+#|        mine = (await db.fetchone("SELECT COALESCE(SUM(amount),0) s FROM ar_jp_bets WHERE jp_id=? AND user_id=?", (j["id"], uid)))["s"]
+#|    if mine + amt > hi:
+#|        return fail("max")
+#|    await engage.player(uid)
+#|    if not await engage.spend(uid, coins=amt):
+#|        return fail("coins")
+#|    if not j:
+#|        jid = await db.execute("INSERT INTO ar_jp(ends,created) VALUES(?,?)", (db.now() + int(fnum(s, "ar_jp_round", 180)), db.now()))
+#|    else:
+#|        jid = j["id"]
+#|    await db.execute("INSERT INTO ar_jp_bets(jp_id,user_id,amount) VALUES(?,?,?)", (jid, uid, amt))
+#|    await db.execute("UPDATE ar_jp SET pot=pot+? WHERE id=?", (amt, jid))
+#|    await bp_add(uid, 3)
+#|    return {"ok": True}
+#|
+#|
+#|async def jp_settle(bot):
+#|    j = await jp_open()
+#|    if not j or j["ends"] > db.now():
+#|        return
+#|    if await db.execute_rc("UPDATE ar_jp SET status='closing' WHERE id=? AND status='open'", (j["id"],)) != 1:
+#|        return
+#|    rows = await db.fetchall("SELECT user_id, SUM(amount) a FROM ar_jp_bets WHERE jp_id=? GROUP BY user_id", (j["id"],))
+#|    if len(rows) < 2:                                        # один гравець — повертаємо ставку
+#|        for r in rows:
+#|            await engage.add(r["user_id"], coins=r["a"])
+#|            await db.execute("UPDATE player_stats SET coins_earned=MAX(0,coins_earned-?) WHERE user_id=?", (r["a"], r["user_id"]))
+#|        await db.execute("UPDATE ar_jp SET status='done' WHERE id=?", (j["id"],))
+#|        return
+#|    tot = sum(r["a"] for r in rows)
+#|    pick, win = rnd.uniform(0, tot), rows[-1]["user_id"]
+#|    for r in rows:
+#|        pick -= r["a"]
+#|        if pick <= 0:
+#|            win = r["user_id"]
+#|            break
+#|    prize = int(tot * 0.95)
+#|    await engage.add(win, coins=prize)
+#|    await db.execute("UPDATE player_stats SET coins_earned=MAX(0,coins_earned-?) WHERE user_id=?", (min(prize, next(r["a"] for r in rows if r["user_id"] == win)), win))
+#|    await db.execute("UPDATE ar_jp SET status='done', winner=?, pot=? WHERE id=?", (win, tot, j["id"]))
+#|    await engage.feed_add(win, "jackpot", {"coins": prize})
+#|    for r in rows:
+#|        u = await db.get_user(r["user_id"]) or {"lang": "uk"}
+#|        try:
+#|            await bot.send_message(r["user_id"], L(u, f"🎰 Джекпот: банк {tot} 🪙. " + (f"<b>Ти виграв {prize} 🪙!</b> 🎉" if r["user_id"] == win else "Цього разу не пощастило."),
+#|                                                   f"🎰 Джекпот: банк {tot} 🪙. " + (f"<b>Ты выиграл {prize} 🪙!</b> 🎉" if r["user_id"] == win else "В этот раз не повезло.")))
+#|        except Exception:
+#|            pass
+#|
+#|
+#|# ───────────── ДУЕЛІ ─────────────
+#|async def duels_state(user) -> list[dict]:
+#|    rows = await db.fetchall("SELECT d.*, u.first_name FROM ar_duels d LEFT JOIN users u ON u.id=d.creator WHERE d.status='open' ORDER BY d.id DESC LIMIT 15")
+#|    return [{"id": r["id"], "stake": r["stake"], "by": (r["first_name"] or "—")[:10], "mine": r["creator"] == user["id"]} for r in rows]
+#|
+#|
+#|async def g_duel(bot, user, a, b):
+#|    uid = user["id"]
+#|    if a == "create":
+#|        bet, err = await bet_of(uid, b)
+#|        if err:
+#|            return fail(err)
+#|        if (await db.fetchone("SELECT COUNT(*) c FROM ar_duels WHERE creator=? AND status='open'", (uid,)))["c"] >= 2:
+#|            await engage.add(uid, coins=bet)
+#|            return fail("many")
+#|        await db.execute("INSERT INTO ar_duels(creator,stake,created) VALUES(?,?,?)", (uid, bet, db.now()))
+#|        return {"ok": True}
+#|    d = await db.fetchone("SELECT * FROM ar_duels WHERE id=?", (int(b.get("id") or 0),))
+#|    if not d:
+#|        return fail("gone")
+#|    if a == "cancel":
+#|        if d["creator"] != uid or await db.execute_rc("UPDATE ar_duels SET status='cancelled' WHERE id=? AND status='open'", (d["id"],)) != 1:
+#|            return fail("gone")
+#|        await engage.add(uid, coins=d["stake"])
+#|        await db.execute("UPDATE player_stats SET coins_earned=MAX(0,coins_earned-?) WHERE user_id=?", (d["stake"], uid))
+#|        return {"ok": True}
+#|    if a == "join":
+#|        if d["creator"] == uid:
+#|            return fail("own")
+#|        await engage.player(uid)
+#|        if not await engage.spend(uid, coins=d["stake"]):
+#|            return fail("coins")
+#|        if await db.execute_rc("UPDATE ar_duels SET status='busy', opponent=? WHERE id=? AND status='open'", (uid, d["id"])) != 1:
+#|            await engage.add(uid, coins=d["stake"])
+#|            return fail("gone")
+#|        win = d["creator"] if rnd.random() < 0.5 else uid
+#|        prize = int(d["stake"] * 1.9)
+#|        await engage.add(win, coins=prize)
+#|        await db.execute("UPDATE player_stats SET coins_earned=MAX(0,coins_earned-?) WHERE user_id=?", (d["stake"], win))
+#|        await db.execute("UPDATE ar_duels SET status='done', winner=? WHERE id=?", (win, d["id"]))
+#|        for who in (d["creator"], uid):
+#|            await after(bot, who, 1)
+#|        cu = await db.get_user(d["creator"]) or {"lang": "uk"}
+#|        try:
+#|            await bot.send_message(d["creator"], L(cu, f"⚔️ Дуель #{d['id']}: {'<b>ти переміг!</b> +' + str(prize) + ' 🪙' if win == d['creator'] else 'ти програв ' + str(d['stake']) + ' 🪙'}",
+#|                                                   f"⚔️ Дуэль #{d['id']}: {'<b>ты победил!</b> +' + str(prize) + ' 🪙' if win == d['creator'] else 'ты проиграл ' + str(d['stake']) + ' 🪙'}"))
+#|        except Exception:
+#|            pass
+#|        return {"ok": True, "win": win == uid, "prize": prize if win == uid else 0, "stake": d["stake"]}
+#|    return fail("bad")
+#|
+#|
+#|# ───────────── БОНУСИ, ПОДАРУНКИ ─────────────
+#|VIP_DAILY = {"Bronze": 0, "Silver": 40, "Gold": 120, "Diamond": 300}
+#|
+#|
+#|async def bonus_state(user) -> dict:
+#|    import vault
+#|    uid = user["id"]
+#|    h = await kv(uid, "bh", 0)
+#|    d = await day_now()
+#|    v = vault.vip_of(await vault.lifetime(uid))
+#|    amt = VIP_DAILY.get(v["name"], 0)
+#|    return {"hourly": {"ready": db.now() - h >= 3600, "left": max(0, 3600 - (db.now() - h))}, "vip": {"name": v["name"], "icon": v["icon"], "coins": amt, "ready": amt > 0 and await kv(uid, "bv", -1) != d}}
+#|
+#|
+#|async def g_bonus(bot, user, a, b):
+#|    uid = user["id"]
+#|    st = await bonus_state(user)
+#|    if a == "hourly":
+#|        if not st["hourly"]["ready"]:
+#|            return fail("wait")
+#|        await kv_set(uid, "bh", db.now())
+#|        coins, tk = rnd.randint(5, 25), (1 if rnd.random() < 0.05 else 0)
+#|        await grant(uid, {"coins": coins, "tickets": tk})
+#|        await bp_add(uid, 2)
+#|        return {"ok": True, "coins": coins, "tickets": tk}
+#|    if a == "vip":
+#|        if not st["vip"]["ready"]:
+#|            return fail("wait")
+#|        await kv_set(uid, "bv", await day_now())
+#|        await grant(uid, {"coins": st["vip"]["coins"]})
+#|        return {"ok": True, "coins": st["vip"]["coins"]}
+#|    return fail("bad")
+#|
+#|
+#|async def g_gift(bot, user, a, b):
+#|    uid, s = user["id"], await db.settings()
+#|    to = str(b.get("to") or "").strip().lstrip("@")
+#|    r = await db.fetchone("SELECT id, lang, first_name FROM users WHERE id=?", (int(to),)) if to.isdigit() else await db.fetchone("SELECT id, lang, first_name FROM users WHERE LOWER(username)=?", (to.lower(),))
+#|    try:
+#|        amt = int(float(b.get("amount")))
+#|    except (TypeError, ValueError):
+#|        return fail("bet")
+#|    if not r or r["id"] == uid:
+#|        return fail("nouser")
+#|    if not 10 <= amt <= int(fnum(s, "ar_gift_max", 500)):
+#|        return fail("bet")
+#|    d = await day_now()
+#|    g = await kv(uid, "gift", {"d": d, "n": 0})
+#|    if g["d"] != d:
+#|        g = {"d": d, "n": 0}
+#|    if g["n"] + amt > int(fnum(s, "ar_gift_max", 500)):
+#|        return fail("limit")
+#|    await engage.player(uid)
+#|    if not await engage.spend(uid, coins=amt):
+#|        return fail("coins")
+#|    g["n"] += amt
+#|    await kv_set(uid, "gift", g)
+#|    got = int(amt * 0.9)
+#|    await engage.player(r["id"])
+#|    await engage.add(r["id"], coins=got)
+#|    await db.execute("UPDATE player_stats SET coins_earned=MAX(0,coins_earned-?) WHERE user_id=?", (got, r["id"]))
+#|    try:
+#|        await bot.send_message(r["id"], L(r, f"🎁 {user.get('first_name') or 'Гравець'} подарував тобі <b>{got} 🪙</b>!", f"🎁 {user.get('first_name') or 'Игрок'} подарил тебе <b>{got} 🪙</b>!"))
+#|    except Exception:
+#|        pass
+#|    return {"ok": True, "got": got, "to": r["first_name"] or str(r["id"])}
+#|
+#|
+#|# ───────────── РЕЙТИНГИ ─────────────
+#|async def avatar_of(uid: int):
+#|    eq = await kv(uid, "eq", {"avatar": "😎", "frame": "f_none"})
+#|    return eq
+#|
+#|
+#|async def leaderboard(kind: str) -> list[dict]:
+#|    wk = engage.week_idx(await day_now())
+#|    if kind == "week":
+#|        rows = await db.fetchall("SELECT s.user_id, s.won v, u.first_name FROM ar_stats s LEFT JOIN users u ON u.id=s.user_id WHERE s.week=? AND s.won>0 ORDER BY s.won DESC LIMIT 10", (wk,))
+#|    elif kind == "level":
+#|        rows = await db.fetchall("SELECT p.user_id, p.xp v, u.first_name FROM player_stats p LEFT JOIN users u ON u.id=p.user_id ORDER BY p.xp DESC LIMIT 10")
+#|    elif kind == "streak":
+#|        rows = await db.fetchall("SELECT p.user_id, p.best_streak v, u.first_name FROM player_stats p LEFT JOIN users u ON u.id=p.user_id WHERE p.best_streak>0 ORDER BY p.best_streak DESC LIMIT 10")
+#|    elif kind == "sellers":
+#|        rows = await db.fetchall("SELECT d.seller_id user_id, COUNT(*) v, u.first_name FROM m_deals d LEFT JOIN users u ON u.id=d.seller_id WHERE d.status='done' GROUP BY d.seller_id ORDER BY v DESC LIMIT 10")
+#|    else:
+#|        rows = await db.fetchall("SELECT s.user_id, s.best v, u.first_name FROM ar_stats s LEFT JOIN users u ON u.id=s.user_id WHERE s.week=0 AND s.best>0 ORDER BY s.best DESC LIMIT 10")
+#|    return [{"n": (r["first_name"] or "—")[:12], "v": r["v"], "eq": await avatar_of(r["user_id"])} for r in rows]
+#|
+#|
+#|async def week_payout(bot):
+#|    d = await day_now()
+#|    wk = engage.week_idx(d)
+#|    last = await db.fetchone("SELECT value FROM settings WHERE key='ar_lb_paid'")
+#|    if not last:
+#|        await db.execute("INSERT INTO settings(key,value) VALUES('ar_lb_paid',?)", (str(wk),))
+#|        return
+#|    prev = int(last["value"] or wk)
+#|    if prev >= wk:
+#|        return
+#|    await db.execute("UPDATE settings SET value=? WHERE key='ar_lb_paid'", (str(wk),))
+#|    if prev == wk - 1:
+#|        prizes = [{"coins": 1000, "tickets": 3}, {"coins": 500, "tickets": 2}, {"coins": 250, "tickets": 1}]
+#|        for i, r in enumerate(await db.fetchall("SELECT user_id FROM ar_stats WHERE week=? AND won>0 ORDER BY won DESC LIMIT 3", (prev,))):
+#|            await grant(r["user_id"], prizes[i])
+#|            u = await db.get_user(r["user_id"]) or {"lang": "uk"}
+#|            try:
+#|                await bot.send_message(r["user_id"], L(u, f"🏆 Підсумки тижня: ти на {i + 1} місці! Нагорода: {prizes[i]['coins']} 🪙 + {prizes[i]['tickets']} 🎟",
+#|                                                       f"🏆 Итоги недели: ты на {i + 1} месте! Награда: {prizes[i]['coins']} 🪙 + {prizes[i]['tickets']} 🎟"))
+#|            except Exception:
+#|                pass
+#|
+#|
+#|# ───────────── загальний стан і диспетчер ─────────────
+#|async def my_stats(uid: int) -> dict:
+#|    a = await db.fetchone("SELECT games, wins, won, best FROM ar_stats WHERE user_id=? AND week=0", (uid,)) or {"games": 0, "wins": 0, "won": 0, "best": 0}
+#|    w = await db.fetchone("SELECT won FROM ar_stats WHERE user_id=? AND week=?", (uid, engage.week_idx(await day_now())))
+#|    d = await db.fetchone("SELECT won FROM ar_daily WHERE user_id=? AND day=?", (uid, await day_now()))
+#|    return {**a, "week": w["won"] if w else 0, "today": d["won"] if d else 0}
+#|
+#|
+#|async def state(user) -> dict:
+#|    s = await db.settings()
+#|    uid = user["id"]
+#|    await jp_settle_lazy()
+#|    return {"on": s.get("ar_on") == "1", "me": await me(uid), "cfg": {"min": int(fnum(s, "ar_min_bet", 10)), "max": int(fnum(s, "ar_max_bet", 300)), "cap": int(fnum(s, "ar_daily_cap", 2500)),
+#|            "jp_min": int(fnum(s, "ar_jp_min", 10)), "jp_max": int(fnum(s, "ar_jp_max", 500)), "gift_max": int(fnum(s, "ar_gift_max", 500)), "mines_mults": {m: mines_mult(m, 1) for m in (3, 5, 8, 12)}},
+#|            "stats": await my_stats(uid), "bonus": await bonus_state(user), "eq": (await cos_state(user))["eq"],
+#|            "pass": {k: v for k, v in (await bp_state(user)).items() if k != "levels"}, "jackpot": await jp_state(user), "raffle": await raffle_state(user),
+#|            "zoo": {k: v for k, v in (await zoo_state(user)).items() if k in ("pending", "rate")}}
+#|
+#|
+#|async def jp_settle_lazy():
+#|    j = await jp_open()
+#|    if j and j["ends"] <= db.now():
+#|        try:
+#|            await jp_settle(server_bot())
+#|        except Exception as e:
+#|            log.warning("lazy jackpot settle: %s", e)
+#|
+#|
+#|_BOT = {"bot": None}
+#|
+#|
+#|def server_bot():
+#|    return _BOT["bot"]
+#|
+#|
+#|GAMES = {"mines": g_mines, "crash": g_crash, "flip": g_flip, "plinko": g_plinko, "slots": g_slots, "memory": g_memory, "tap": g_tap, "trivia": g_trivia,
+#|         "zoo": g_zoo, "pass": g_pass, "cos": g_cos, "raffle": g_raffle, "jackpot": g_jackpot, "duel": g_duel, "bonus": g_bonus, "gift": g_gift}
+#|
+#|
+#|async def handle(bot, user: dict, g: str, a: str, b: dict) -> dict:
+#|    """Єдина точка входу всіх дій (POST /api/arc/do). Повертає словник з ok, результатом та актуальним me."""
+#|    uid = user["id"]
+#|    if (await db.setting("ar_on", "1")) != "1":
+#|        return fail("off")
+#|    if not engage.rl(uid, "arc", 0.35):
+#|        return fail("slow")
+#|    _BOT["bot"] = bot
+#|    if g == "chests":                       # engage сам бере ulock — тут його не тримаємо (asyncio.Lock не реентерабельний)
+#|        if a == "start":
+#|            sid, st, err = await engage.game_start(bot, user, "chests")
+#|            res = fail("energy", minutes=st.get("minutes", 0)) if err else {"ok": True, "sid": sid, "round": 0}
+#|        elif a == "pick":
+#|            res = await _wrap(await engage.chests_pick(bot, user, int(b.get("sid") or 0), int(b.get("i", -1))))
+#|        else:
+#|            res = await _wrap(await engage.game_cash(bot, user, int(b.get("sid") or 0)))
+#|    elif g == "hilo":
+#|        if a == "start":
+#|            sid, st, err = await engage.game_start(bot, user, "hilo")
+#|            res = fail("energy", minutes=st.get("minutes", 0)) if err else {"ok": True, "sid": sid, "cur": st["cur"]}
+#|        elif a == "guess":
+#|            res = await _wrap(await engage.hilo_guess(bot, user, int(b.get("sid") or 0), bool(b.get("up"))))
+#|        else:
+#|            res = await _wrap(await engage.game_cash(bot, user, int(b.get("sid") or 0)))
+#|    elif g in GAMES:
+#|        async with engage.ulock(uid):
+#|            res = await GAMES[g](bot, user, a, b)
+#|    else:
+#|        res = fail("bad")
+#|    res["me"] = await me(uid)
+#|    return res
+#|
+#|
+#|async def _wrap(pair):
+#|    r, err = pair
+#|    return {"ok": False, "error": err} if err else {"ok": True, **r}
+#|
+#|
+#|async def tick(bot):
+#|    """Фоновий цикл: розіграш лотереї, джекпот, нагороди за тиждень, авто-завершення угод маркету."""
+#|    import vault
+#|    n = 0
+#|    while True:
+#|        try:
+#|            await jp_settle(bot)
+#|            await raffle_draw(bot)
+#|            if n % 30 == 0:
+#|                await week_payout(bot)
+#|                await vault.sweep(bot)
+#|        except Exception as e:
+#|            log.warning("arcade tick: %s", e)
+#|        n += 1
+#|        await asyncio.sleep(20)
+#|@@END
+#|@@FILE shopbot/arcade_api.py
+#|"""HTTP-роути розширення: Арена (ігри), гаманець/карта, маркетплейс, швидкий викуп + адмін-API."""
+#|import logging
+#|import secrets
+#|from pathlib import Path
+#|
+#|from aiohttp import web
+#|
+#|import arcade
+#|import config
+#|import db
+#|import engage
+#|import vault
+#|
+#|log = logging.getLogger("arcade_api")
+#|
+#|
+#|def j(data, status=200):
+#|    return web.json_response(data, status=status, dumps=lambda o: __import__("json").dumps(o, ensure_ascii=False, default=str))
+#|
+#|
+#|async def body(request) -> dict:
+#|    try:
+#|        b = await request.json()
+#|        return b if isinstance(b, dict) else {}
+#|    except Exception:
+#|        return {}
+#|
+#|
+#|def to_int(v, d=0):
+#|    try:
+#|        return int(float(v))
+#|    except (TypeError, ValueError):
+#|        return d
+#|
+#|
+#|async def guard(request, key="v", secs=0.5):
+#|    if not engage.rl(request["user"]["id"], "api:" + key, secs):
+#|        return j({"ok": False, "error": "slow"}, 429)
+#|    if (await db.setting("vault_on", "1")) != "1":
+#|        return j({"ok": False, "error": "off"}, 403)
+#|    return None
+#|
+#|
+#|# ───────────── Арена ─────────────
+#|async def api_arc_state(request):
+#|    u = request["user"]
+#|    st = await arcade.state(u)
+#|    e = await engage.state(u, touch=True)
+#|    st["lvl"] = {k: e[k] for k in ("level", "title", "xp", "xp_base", "xp_need", "streak")}
+#|    return j(st)
+#|
+#|
+#|async def api_arc_do(request):
+#|    u, b = request["user"], await body(request)
+#|    return j(await arcade.handle(request.app["bot"], u, str(b.get("g") or ""), str(b.get("a") or ""), b))
+#|
+#|
+#|async def api_arc_panel(request):
+#|    u, k = request["user"], request.match_info["k"]
+#|    if k == "zoo":
+#|        return j({"ok": True, **await arcade.zoo_state(u)})
+#|    if k == "pass":
+#|        return j({"ok": True, **await arcade.bp_state(u)})
+#|    if k == "cos":
+#|        return j({"ok": True, **await arcade.cos_state(u)})
+#|    if k == "duels":
+#|        return j({"ok": True, "items": await arcade.duels_state(u), "me": await arcade.me(u["id"])})
+#|    if k == "jackpot":
+#|        await arcade.jp_settle_lazy()
+#|        return j({"ok": True, **await arcade.jp_state(u)})
+#|    if k == "raffle":
+#|        return j({"ok": True, **await arcade.raffle_state(u)})
+#|    if k == "lb":
+#|        return j({"ok": True, "items": await arcade.leaderboard(request.query.get("k", "week"))})
+#|    return j({"ok": False}, 404)
+#|
+#|
+#|# ───────────── Гаманець ─────────────
+#|async def api_vault_state(request):
+#|    u = request["user"]
+#|    s = await db.settings()
+#|    pays = [{"id": p["id"], "title": p["title"]} for p in await db.payments(True)]
+#|    pub = {k: s.get(k, "") for k in ("topup_min", "topup_max", "wd_min", "wd_fee", "tr_min", "tr_max", "tr_fee", "mk_on", "mk_fee", "mk_min_price", "mk_max_price", "qs_on",
+#|                                      "qs_rate_wallet", "qs_rate_coins", "qs_coins_per_uah", "mk_shop_nick", "mk_auto_hours", "vault_on")}
+#|    return j({"ok": True, **await vault.wallet_public(u["id"]), "topups": await vault.topups_of(u["id"]), "wds": await vault.wds_of(u["id"]),
+#|              "hist": await vault.history(u["id"], 30), "methods": pays, "cfg": pub, "cur": s.get("currency", "₴"), "name": u.get("first_name") or "",
+#|              "orders": [{"id": o["id"], "total": o["total"], "status": o["status"]} for o in await db.user_orders(u["id"], 10) if o["status"] in ("new", "checking")]})
+#|
+#|
+#|async def api_vault_do(request):
+#|    u, b = request["user"], await body(request)
+#|    bot, a = request.app["bot"], str(b.get("a") or "")
+#|    g = await guard(request, "v", 0.6)
+#|    if g:
+#|        return g
+#|    uid = u["id"]
+#|    if a == "topup":
+#|        r, err = await vault.topup_create(u, b.get("amount"), to_int(b.get("method_id")))
+#|        return j({"ok": not err, "error": err, "topup": r})
+#|    if a == "topup_paid":
+#|        ok, err = await vault.topup_paid(bot, u, to_int(b.get("id")))
+#|        return j({"ok": ok, "error": err})
+#|    if a == "wd":
+#|        r, err = await vault.wd_create(bot, u, b.get("amount"), b.get("details"))
+#|        return j({"ok": not err, "error": err, "id": r})
+#|    if a == "transfer":
+#|        ok, err = await vault.transfer(bot, u, b.get("card"), b.get("amount"), str(b.get("note") or "")[:60])
+#|        return j({"ok": ok, "error": err})
+#|    if a == "freeze":
+#|        await vault.set_frozen(uid, bool(b.get("on")))
+#|        return j({"ok": True})
+#|    if a == "theme":
+#|        return j({"ok": await vault.set_theme(uid, str(b.get("theme") or ""))})
+#|    if a == "payorder":
+#|        ok, err = await vault.pay_order(bot, u, to_int(b.get("id")))
+#|        return j({"ok": ok, "error": err})
+#|    if a == "mk_create":
+#|        r, err = await vault.mk_create(bot, u, b)
+#|        return j({"ok": not err, "error": err, "item": r})
+#|    if a == "mk_cancel":
+#|        return j({"ok": await vault.mk_cancel(u, to_int(b.get("id")))})
+#|    if a == "mk_buy":
+#|        r, err = await vault.mk_buy(bot, u, to_int(b.get("id")), str(b.get("nick") or ""))
+#|        return j({"ok": not err, "error": err, **(r or {})})
+#|    if a == "deal_sent":
+#|        return j({"ok": await vault.deal_sent(bot, u, to_int(b.get("id")))})
+#|    if a == "deal_confirm":
+#|        d = await db.fetchone("SELECT buyer_id FROM m_deals WHERE id=?", (to_int(b.get("id")),))
+#|        return j({"ok": bool(d) and d["buyer_id"] == uid and await vault.deal_complete(bot, to_int(b.get("id")))})
+#|    if a == "deal_dispute":
+#|        return j({"ok": await vault.deal_dispute(bot, u, to_int(b.get("id")))})
+#|    if a == "qs_quote":
+#|        out = {}
+#|        for pay in ("coins", "wallet"):
+#|            q = await vault.qs_offer(to_int(b.get("product_id")), pay)
+#|            if q:
+#|                out[pay] = {"offer": q["offer"] if pay == "coins" else vault.U(q["offer"]), "name": q["product"]["name"], "price": q["product"]["price"]}
+#|        return j({"ok": bool(out), "q": out})
+#|    if a == "qs_create":
+#|        r, err = await vault.qs_create(bot, u, b)
+#|        return j({"ok": not err, "error": err, "item": r})
+#|    return j({"ok": False, "error": "bad"}, 400)
+#|
+#|
+#|async def api_market_list(request):
+#|    q = request.query
+#|    items = await vault.mk_list(q.get("game", ""), q.get("q", ""), q.get("sort", "new"), 30, to_int(q.get("off")), request["user"]["id"], q.get("pmin") or 0, q.get("pmax") or 0)
+#|    return j({"ok": True, "items": items})
+#|
+#|
+#|async def api_market_item(request):
+#|    it = await vault.mk_get(to_int(request.query.get("id")), request["user"]["id"])
+#|    return j({"ok": bool(it), "item": it})
+#|
+#|
+#|async def api_market_mine(request):
+#|    uid = request["user"]["id"]
+#|    return j({"ok": True, "listings": await vault.mk_mine(uid), "deals": await vault.deals_of(uid), "quick": await vault.qs_mine(uid)})
+#|
+#|
+#|async def api_upload(request):
+#|    """Завантаження фото для оголошення (лише зображення, ліміт із config)."""
+#|    if not engage.rl(request["user"]["id"], "upload", 3):
+#|        return j({"ok": False, "error": "slow"}, 429)
+#|    reader = await request.multipart()
+#|    field = await reader.next()
+#|    if not field or field.name != "file":
+#|        return j({"ok": False, "error": "no_file"}, 400)
+#|    ext = Path(field.filename or "").suffix.lower()
+#|    if ext not in config.ALLOWED_IMG:
+#|        return j({"ok": False, "error": "bad_type"}, 400)
+#|    name = "u" + secrets.token_hex(8) + ext
+#|    path, size, limit = config.UPLOAD_DIR / name, 0, config.MAX_UPLOAD_MB * 1024 * 1024
+#|    with open(path, "wb") as f:
+#|        while True:
+#|            chunk = await field.read_chunk()
+#|            if not chunk:
+#|                break
+#|            size += len(chunk)
+#|            if size > limit:
+#|                f.close()
+#|                path.unlink(missing_ok=True)
+#|                return j({"ok": False, "error": "too_big"}, 413)
+#|            f.write(chunk)
+#|    return j({"ok": True, "url": f"/uploads/{name}"})
+#|
+#|
+#|# ───────────── адмін ─────────────
+#|async def adm_vault(request):
+#|    return j({"ok": True, "overview": await vault.admin_overview(), "queue": await vault.admin_queue()})
+#|
+#|
+#|async def adm_vault_act(request):
+#|    b, bot = await body(request), request.app["bot"]
+#|    kind, i, act = str(b.get("kind")), to_int(b.get("id")), str(b.get("act"))
+#|    ok = False
+#|    if kind == "topup":
+#|        ok = await vault.topup_resolve(bot, i, act == "ok", str(b.get("note") or "")[:200])
+#|    elif kind == "wd":
+#|        ok = await vault.wd_resolve(bot, i, act == "ok")
+#|    elif kind == "listing":
+#|        ok = await vault.mk_moderate(bot, i, act == "ok")
+#|    elif kind == "deal":
+#|        ok = await (vault.deal_complete(bot, i) if act == "done" else vault.deal_refund(bot, i))
+#|    elif kind == "quick":
+#|        ok = await vault.qs_resolve(bot, i, act)
+#|    return j({"ok": ok})
+#|
+#|
+#|async def adm_vault_adjust(request):
+#|    b = await body(request)
+#|    ok = await vault.admin_adjust(to_int(b.get("user_id")), b.get("amount"), str(b.get("note") or "")[:80])
+#|    await db.log(request["user"]["id"], "vault_adjust", f"{b.get('user_id')} {b.get('amount')}")
+#|    return j({"ok": ok})
+#|
+#|
+#|async def adm_raffle(request):
+#|    rows = await db.fetchall("SELECT r.*, p.name pname, (SELECT COALESCE(SUM(n),0) FROM ar_raffle_tix t WHERE t.raffle_id=r.id) tix FROM ar_raffle r LEFT JOIN products p ON p.id=r.product_id ORDER BY r.id DESC LIMIT 15")
+#|    return j({"ok": True, "items": rows})
+#|
+#|
+#|async def adm_raffle_save(request):
+#|    b = await body(request)
+#|    rid = await arcade.raffle_create(str(b.get("title") or ""), to_int(b.get("product_id")), to_int(b.get("price"), 50), float(b.get("hours") or 24))
+#|    return j({"ok": bool(rid), "id": rid})
+#|
+#|
+#|async def adm_raffle_cancel(request):
+#|    await db.execute("UPDATE ar_raffle SET status='cancelled' WHERE status='open'")
+#|    return j({"ok": True})
+#|
+#|
+#|def register(r):
+#|    a = "/api/admin/"
+#|    r.add_get("/api/arc/state", api_arc_state)
+#|    r.add_post("/api/arc/do", api_arc_do)
+#|    r.add_get("/api/arc/{k}", api_arc_panel)
+#|    r.add_get("/api/vault/state", api_vault_state)
+#|    r.add_post("/api/vault/do", api_vault_do)
+#|    r.add_get("/api/market/list", api_market_list)
+#|    r.add_get("/api/market/item", api_market_item)
+#|    r.add_get("/api/market/mine", api_market_mine)
+#|    r.add_post("/api/upload", api_upload)
+#|    r.add_get(a + "vault", adm_vault)
+#|    r.add_post(a + "vault/act", adm_vault_act)
+#|    r.add_post(a + "vault/adjust", adm_vault_adjust)
+#|    r.add_get(a + "arc/raffle", adm_raffle)
+#|    r.add_post(a + "arc/raffle", adm_raffle_save)
+#|    r.add_post(a + "arc/raffle/cancel", adm_raffle_cancel)
+#|@@END
+#|@@FILE shopbot/arcade_bot.py
+#|"""Telegram-частина розширення: кнопки підтвердження для адміна (поповнення, виведення, оголошення, угоди, викуп),
+#|прийом чеків від гравців, команди /wallet /market /arena та адмін-команди /addbal /vault."""
+#|import logging
+#|
+#|from aiogram import F, Router
+#|from aiogram.filters import Command, CommandObject
+#|from aiogram.fsm.context import FSMContext
+#|from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, WebAppInfo
+#|
+#|import config
+#|import db
+#|import vault
+#|from services import esc
+#|
+#|log = logging.getLogger("arcade_bot")
+#|router = Router()
+#|admin = Router()
+#|admin.message.filter(F.from_user.id == config.ADMIN_ID)
+#|admin.callback_query.filter(F.from_user.id == config.ADMIN_ID)
+#|
+#|
+#|def open_kb(label: str, frag: str):
+#|    if not config.WEBAPP_URL:
+#|        return None
+#|    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=label, web_app=WebAppInfo(url=f"{config.WEBAPP_URL}/#{frag}"))]])
+#|
+#|
+#|@router.message(Command("wallet", "card"))
+#|async def cmd_wallet(m: Message, user: dict):
+#|    w = await vault.wallet_public(user["id"])
+#|    c = w["card"]
+#|    await m.answer(f"💳 <b>RKIFY Pay</b> — картка діє лише в цьому боті\n\n<code>{c[:4]} {c[4:8]} {c[8:12]} {c[12:]}</code>\nБаланс: <b>{vault.fm(vault.K(w['balance']))}</b> · {w['vip']['icon']} {w['vip']['name']}"
+#|                   f"{' · ❄️ заморожена' if w['frozen'] else ''}", reply_markup=open_kb("💳 Відкрити гаманець", "wallet"))
+#|
+#|
+#|@router.message(Command("market"))
+#|async def cmd_market(m: Message, user: dict):
+#|    await m.answer("🏪 <b>Маркетплейс</b>\nПродавай і купуй предмети Adopt Me / MM2 за реальні гроші, а також швидко продай предмет магазину.", reply_markup=open_kb("🏪 Відкрити маркет", "market"))
+#|
+#|
+#|@router.message(Command("arena"))
+#|async def cmd_arena(m: Message, user: dict):
+#|    await m.answer("🎮 <b>Арена</b>: міні-ігри, зоопарк петів, батл-пас, джекпот, дуелі та лотерея.", reply_markup=open_kb("🎮 Відкрити арену", "arena"))
+#|
+#|
+#|# ───────────── чек для поповнення (фото/документ без активного стану FSM) ─────────────
+#|async def _waiting(m: Message, state: FSMContext, user: dict) -> bool:
+#|    if await state.get_state():
+#|        return False
+#|    return await vault.awaiting_receipt(user["id"])
+#|
+#|
+#|@router.message(F.photo | F.document, _waiting)
+#|async def msg_topup_receipt(m: Message, user: dict):
+#|    rec = ("p:" + m.photo[-1].file_id) if m.photo else ("d:" + m.document.file_id)
+#|    await vault.topup_receipt(m.bot, user, rec)
+#|
+#|
+#|# ───────────── кнопки покупця в угоді ─────────────
+#|@router.callback_query(F.data.startswith("vd:got:") | F.data.startswith("vd:bad:"))
+#|async def cb_deal_buyer(c: CallbackQuery, user: dict):
+#|    _, act, did = c.data.split(":")
+#|    d = await db.fetchone("SELECT buyer_id FROM m_deals WHERE id=?", (int(did),))
+#|    if not d or d["buyer_id"] != c.from_user.id:
+#|        return await c.answer("—", show_alert=True)
+#|    if act == "got":
+#|        ok = await vault.deal_complete(c.bot, int(did))
+#|    else:
+#|        ok = await vault.deal_dispute(c.bot, user, int(did))
+#|    await c.answer("OK" if ok else "Вже оброблено", show_alert=not ok)
+#|    if ok:
+#|        try:
+#|            await c.message.edit_reply_markup(reply_markup=None)
+#|        except Exception:
+#|            pass
+#|
+#|
+#|# ───────────── адмін: кнопки ─────────────
+#|async def _done(c: CallbackQuery, ok: bool, label: str):
+#|    await c.answer(label if ok else "Вже оброблено", show_alert=not ok)
+#|    if ok:
+#|        try:
+#|            await c.message.edit_reply_markup(reply_markup=None)
+#|            await c.message.reply(f"{label}")
+#|        except Exception:
+#|            pass
+#|
+#|
+#|@admin.callback_query(F.data.startswith("vt:"))
+#|async def adm_topup(c: CallbackQuery):
+#|    _, act, tid = c.data.split(":")
+#|    await _done(c, await vault.topup_resolve(c.bot, int(tid), act == "ok"), "✅ Зараховано" if act == "ok" else "❌ Відхилено")
+#|
+#|
+#|@admin.callback_query(F.data.startswith("vw:"))
+#|async def adm_wd(c: CallbackQuery):
+#|    _, act, wid = c.data.split(":")
+#|    await _done(c, await vault.wd_resolve(c.bot, int(wid), act == "ok"), "✅ Виплачено" if act == "ok" else "↩️ Повернено на баланс")
+#|
+#|
+#|@admin.callback_query(F.data.startswith("vm:"))
+#|async def adm_listing(c: CallbackQuery):
+#|    _, act, lid = c.data.split(":")
+#|    await _done(c, await vault.mk_moderate(c.bot, int(lid), act == "ok"), "✅ Опубліковано" if act == "ok" else "❌ Відхилено")
+#|
+#|
+#|@admin.callback_query(F.data.startswith("vd:done:") | F.data.startswith("vd:back:"))
+#|async def adm_deal(c: CallbackQuery):
+#|    _, act, did = c.data.split(":")
+#|    ok = await (vault.deal_complete(c.bot, int(did)) if act == "done" else vault.deal_refund(c.bot, int(did)))
+#|    await _done(c, ok, "✅ Угоду завершено, продавцю виплачено" if act == "done" else "↩️ Покупцю повернено кошти")
+#|
+#|
+#|@admin.callback_query(F.data.startswith("vq:"))
+#|async def adm_quick(c: CallbackQuery):
+#|    _, act, qid = c.data.split(":")
+#|    ok = await vault.qs_resolve(c.bot, int(qid), act)
+#|    await _done(c, ok, {"ok": "✅ Прийнято", "paid": "💰 Виплачено", "no": "❌ Відхилено"}.get(act, "OK"))
+#|
+#|
+#|# ───────────── адмін: команди ─────────────
+#|@admin.message(Command("addbal"))
+#|async def cmd_addbal(m: Message, command: CommandObject):
+#|    p = (command.args or "").split(maxsplit=2)
+#|    if len(p) < 2 or not p[0].lstrip("-").isdigit():
+#|        return await m.answer("/addbal <i>user_id сума [причина]</i> — додати (або відняти з мінусом) гроші на баланс")
+#|    ok = await vault.admin_adjust(int(p[0]), p[1], p[2] if len(p) > 2 else "")
+#|    await m.answer("✅ Готово" if ok else "❌ Не вдалося (сума 0 або не вистачає коштів)")
+#|
+#|
+#|@admin.message(Command("vault"))
+#|async def cmd_vault(m: Message):
+#|    o = await vault.admin_overview()
+#|    p = o["pending"]
+#|    await m.answer(f"💳 <b>Vault</b>\nГаманців: {o['wallets']} · на балансах: {vault.fm(vault.K(o['balances']))}\nПоповнень: {o['topups_n']} на {vault.fm(vault.K(o['topups_sum']))}\n"
+#|                   f"Угод: {o['deals_n']} на {vault.fm(vault.K(o['deals_sum']))} · комісія {vault.fm(vault.K(o['fees']))}\n\n"
+#|                   f"⏳ Поповнень: {p['topups']} · виведень: {p['withdrawals']} · оголошень: {p['listings']} · угод: {p['deals']} · викупів: {p['quick']}")
+#|@@END
+#|@@FILE shopbot/webapp/arcade.js
+#|/* Арена + гаманець RKIFY Pay + маркетплейс (розширення Mini App). Працює поверх app.js через window.RK / window.RKX */
+#|(() => {
+#|  let R = null;
+#|  const X = window.RKX = { tabs: {}, init(rk) { R = rk; if (window.__arBoot) window.__arBoot(); } };
+#|  const $ = (s, el = document) => el.querySelector(s), $$ = (s, el = document) => [...el.querySelectorAll(s)];
+#|  const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+#|  const Lg = (uk, ru) => R.S.lang === 'ru' ? ru : uk;
+#|  const sleep = ms => new Promise(r => setTimeout(r, ms));
+#|  const rm = () => R.reduceMotion();
+#|  const fmt = n => (Math.round(Number(n || 0) * 100) / 100).toLocaleString('uk-UA').replace(/,/g, '.');
+#|  const mny = v => `${fmt(v)} ${R.S.settings.currency || '₴'}`;
+#|  const mmss = s => `${Math.floor(Math.max(0, s) / 60)}:${String(Math.floor(Math.max(0, s) % 60)).padStart(2, '0')}`;
+#|  const ago = ts => { const d = Math.floor(Date.now() / 1000 - ts); return d < 90 ? Lg('щойно', 'только что') : d < 5400 ? `${Math.round(d / 60)} ${Lg('хв', 'мин')}` : d < 129600 ? `${Math.round(d / 3600)} ${Lg('год', 'ч')}` : `${Math.round(d / 86400)} ${Lg('дн', 'дн')}`; };
+#|  const view = html => R.setView(html);
+#|
+#|  const ERR = {
+#|    bet: ['Неправильна ставка', 'Неверная ставка'], coins: ['Не вистачає монет 🪙', 'Не хватает монет 🪙'], energy: ['Немає енергії ⚡', 'Нет энергии ⚡'], slow: ['Не так швидко 🙂', 'Не так быстро 🙂'],
+#|    active: ['Спершу заверши поточну гру', 'Сначала заверши текущую игру'], gone: ['Дію вже виконано', 'Действие уже выполнено'], off: ['Розділ вимкнено', 'Раздел выключен'], max: ['Досягнуто ліміт', 'Достигнут лимит'],
+#|    lock: ['Ще недоступно', 'Пока недоступно'], have: ['Вже є', 'Уже есть'], slots: ['Зоопарк заповнений', 'Зоопарк заполнен'], many: ['Забагато відкритих', 'Слишком много открытых'], own: ['Це твоя дуель', 'Это твоя дуэль'],
+#|    nouser: ['Гравця не знайдено', 'Игрок не найден'], limit: ['Денний ліміт', 'Дневной лимит'], wait: ['Ще рано', 'Ещё рано'], done: ['Вже виконано', 'Уже выполнено'], closing: ['Раунд завершується', 'Раунд завершается'],
+#|    no_funds: ['Недостатньо коштів на балансі', 'Недостаточно средств на балансе'], frozen: ['Картку заморожено', 'Карта заморожена'], tr_amount: ['Сума поза лімітами', 'Сумма вне лимитов'], tr_self: ['Не можна собі', 'Нельзя себе'],
+#|    tr_nocard: ['Картку не знайдено', 'Карта не найдена'], tp_amount: ['Сума поза лімітами', 'Сумма вне лимитов'], tp_many: ['Спершу заверши відкриті заявки', 'Сначала заверши открытые заявки'], no_payments: ['Спосіб оплати недоступний', 'Способ оплаты недоступен'],
+#|    wd_bad: ['Перевір суму та реквізити', 'Проверь сумму и реквизиты'], mk_off: ['Маркет вимкнено', 'Маркет выключен'], mk_bad: ['Заповни назву, гру та нік', 'Заполни название, игру и ник'], mk_price: ['Ціна поза лімітами', 'Цена вне лимитов'],
+#|    mk_limit: ['Забагато активних оголошень', 'Слишком много активных объявлений'], mk_gone: ['Лот вже недоступний', 'Лот уже недоступен'], mk_own: ['Це твій лот', 'Это твой лот'], nick_required: ['Вкажи нік у Roblox', 'Укажи ник в Roblox'],
+#|    qs_off: ['Викуп вимкнено', 'Выкуп выключен'], qs_limit: ['Забагато відкритих заявок', 'Слишком много открытых заявок'], qs_bad: ['Перевір дані', 'Проверь данные'], server: ['Помилка сервера', 'Ошибка сервера'],
+#|  };
+#|  const errText = r => { const e = ERR[r && r.error]; return e ? Lg(e[0], e[1]) : ((r && r.message) || Lg('Помилка', 'Ошибка')); };
+#|  const fail = r => { R.toast(errText(r), 'error'); return false; };
+#|
+#|  // ───────────── стан і мережа ─────────────
+#|  let ME = { coins: 0, tickets: 0, energy: 0, emax: 5 }, ST = null, W = null, BET = 50;
+#|  const setMe = m => { if (m) ME = m; $$('.ar-me').forEach(el => { el.innerHTML = chipsHTML(); }); };
+#|  const chipsHTML = () => `<span>🪙 ${fmt(ME.coins)}</span><span>🎟 ${ME.tickets}</span><span>⚡ ${ME.energy}/${ME.emax}</span>`;
+#|  const chips = () => `<div class="ar-chips ar-me">${chipsHTML()}</div>`;
+#|  async function post(g, a, b = {}) { const r = await R.api('/arc/do', { g, a, ...b }); if (r.me) setMe(r.me); return r; }
+#|  const vpost = (a, b = {}) => R.api('/vault/do', { a, ...b });
+#|  async function refreshBal() {
+#|    const r = await R.api('/vault/state'); if (!r || !r.ok) return null;
+#|    W = r; const el = $('#walBal'); if (el) el.textContent = fmt(r.balance); return r;
+#|  }
+#|  function loop(fn, ms, key) { const id = setInterval(() => { if (!$('#' + key)) { clearInterval(id); return; } fn(); }, ms); }
+#|  function rain(emoji = '🪙', n = 26) {
+#|    if (rm()) return; const d = document.createElement('div'); d.className = 'ar-rain';
+#|    d.innerHTML = Array.from({ length: n }, () => `<i style="left:${Math.random() * 100}%;animation-duration:${1.4 + Math.random() * 1.6}s;animation-delay:${Math.random() * .6}s;font-size:${18 + Math.random() * 18}px">${emoji}</i>`).join('');
+#|    document.body.appendChild(d); setTimeout(() => d.remove(), 3600);
+#|  }
+#|  const burst = (n = 50) => { try { window.Effects && Effects.burst && Effects.burst(innerWidth / 2, innerHeight * .45, { count: n, spread: 1.5 }); } catch (e) {} };
+#|  const winFx = (pay, big) => { R.hapN('success'); if (big) { rain('🪙', 34); burst(70); } else burst(24); };
+#|  const back = (to = 'arena') => `<button class="chip" data-ar="goto" data-to="${to}">←</button>`;
+#|  const head = (title, to = 'arena') => `<div class="ar-h"><div class="ar-row">${back(to)}<h2>${title}</h2></div></div>${chips()}`;
+#|  const betBox = (id = 'bet') => {
+#|    const c = ST ? ST.cfg : { min: 10, max: 300 }, opts = [c.min, 25, 50, 100, 200, c.max].filter((v, i, a) => v >= c.min && v <= c.max && a.indexOf(v) === i).slice(0, 5);
+#|    if (BET < c.min || BET > c.max) BET = Math.min(c.max, Math.max(c.min, BET));
+#|    return `<div class="ar-bets" id="${id}">${opts.map(v => `<button data-ar="bet" data-v="${v}" class="${v === BET ? 'on' : ''}">${v}</button>`).join('')}</div>`;
+#|  };
+#|  const payLine = (r, base) => r.capped ? `<div class="ar-muted">${Lg('Досягнуто денний ліміт виграшу — частину виплати обрізано', 'Достигнут дневной лимит выигрыша — часть выплаты обрезана')}</div>` : '';
+#|
+#|  // ───────────── вкладки ─────────────
+#|  function labels() { const a = $('#t_arena'), m = $('#t_market'); if (a) a.textContent = Lg('Арена', 'Арена'); if (m) m.textContent = Lg('Маркет', 'Маркет'); }
+#|  const GAMES = [
+#|    ['chests', '📦', 'Скрині', 'Сундуки', '⚡', '#f59e0b'], ['hilo', '🃏', 'Hi-Lo', 'Hi-Lo', '⚡', '#38bdf8'], ['mines', '💣', 'Міни', 'Мины', '🪙', '#ef4444'], ['crash', '🚀', 'Краш', 'Краш', '🪙', '#a78bfa'],
+#|    ['plinko', '🎯', 'Плінко', 'Плинко', '🪙', '#22d3ee'], ['slots', '🎰', 'Слоти', 'Слоты', '🪙', '#f472b6'], ['flip', '🪙', 'Монетка', 'Монетка', '🪙', '#fbbf24'], ['memory', '🧠', 'Memory', 'Memory', '🪙', '#4ade80'],
+#|    ['tap', '⚡', 'Тап-гонка', 'Тап-гонка', '⚡', '#fb923c'], ['trivia', '❓', 'Вікторина', 'Викторина', 'free', '#60a5fa'], ['zoo', '🐾', 'Зоопарк', 'Зоопарк', 'passive', '#34d399'], ['pass', '🎫', 'Батл-пас', 'Батл-пасс', '30 lvl', '#c084fc'],
+#|    ['jackpot', '💰', 'Джекпот', 'Джекпот', 'live', '#fde047'], ['duel', '⚔️', 'Дуелі', 'Дуэли', 'PvP', '#fb7185'], ['raffle', '🎟', 'Лотерея', 'Лотерея', 'prize', '#e879f9'], ['cos', '🎨', 'Стиль', 'Стиль', '', '#f9a8d4'],
+#|    ['lb', '🏆', 'Рейтинг', 'Рейтинг', 'top', '#facc15'], ['gift', '🎁', 'Подарунок', 'Подарок', '', '#86efac'], ['upg', '🎰', 'Апгрейдер', 'Апгрейдер', 'hard', '#f97316'], ['stats', '📊', 'Статистика', 'Статистика', '', '#94a3b8'],
+#|  ];
+#|  X.tabs.arena = async function renderArena() {
+#|    labels(); view(`<div class="ar-h"><h2>🎮 ${Lg('Арена', 'Арена')}</h2></div><div class="ar-stage">⏳</div>`);
+#|    const r = await R.api('/arc/state'); if (r.error || !r.on) { view(`<div class="empty"><span class="big">🔒</span>${esc(Lg('Арену вимкнено', 'Арена выключена'))}</div>`); return; }
+#|    ST = r; setMe(r.me); const l = r.lvl, pct = Math.min(100, Math.round((l.xp - l.xp_base) / Math.max(1, l.xp_need - l.xp_base) * 100)), cap = r.stats.today / Math.max(1, r.cfg.cap) * 100;
+#|    const b = r.bonus, tiles = GAMES.map((g, i) => `<button class="ar-tile" style="--c:${g[5]};--i:${i}" data-ar="open" data-g="${g[0]}"><i>${g[1]}</i><b>${Lg(g[2], g[3])}</b><small>${g[4] === 'free' ? Lg('безкоштовно', 'бесплатно') : g[4] === 'passive' ? Lg('пасивний дохід', 'пассивный доход') : g[4] === '⚡' ? Lg('за енергію', 'за энергию') : g[4] === '🪙' ? Lg('за монети', 'за монеты') : g[4]}</small>${g[0] === 'jackpot' && r.jackpot.open ? `<em>${fmt(r.jackpot.pot)}🪙</em>` : g[0] === 'zoo' && r.zoo.pending > 0 ? `<em>+${r.zoo.pending}</em>` : g[0] === 'raffle' && r.raffle.open ? '<em>LIVE</em>' : ''}</button>`).join('');
+#|    view(`<div class="ar-h"><h2>🎮 ${Lg('Арена', 'Арена')}</h2><button class="chip" data-ar="avatar">${esc(r.eq.avatar)}</button></div>${chips()}
+#|      <div class="panel"><div class="ar-row"><b>${esc(l.title)} · ${Lg('рівень', 'уровень')} ${l.level}</b><span class="ar-grow"></span><span class="ar-muted">🔥 ${l.streak}</span></div>
+#|      <div class="ar-bar" style="margin:8px 0 4px"><i style="width:${pct}%"></i></div><div class="ar-muted">${l.xp}/${l.xp_need} XP · ${Lg('сьогодні виграно', 'сегодня выиграно')} ${r.stats.today}/${r.cfg.cap} 🪙</div><div class="ar-bar" style="height:5px;margin-top:5px"><i style="width:${Math.min(100, cap)}%"></i></div></div>
+#|      <div class="ar-row" style="margin-bottom:12px"><button class="btn btn-sm ar-grow ${b.hourly.ready ? 'btn-buy' : 'btn-ghost'}" data-ar="bonus" data-k="hourly" ${b.hourly.ready ? '' : 'disabled'}>⏰ ${b.hourly.ready ? Lg('Погодинний бонус', 'Часовой бонус') : mmss(b.hourly.left)}</button>
+#|      ${b.vip.coins > 0 ? `<button class="btn btn-sm ar-grow ${b.vip.ready ? 'btn-buy' : 'btn-ghost'}" data-ar="bonus" data-k="vip" ${b.vip.ready ? '' : 'disabled'}>${b.vip.icon} VIP +${b.vip.coins}</button>` : ''}</div>
+#|      <div class="ar-grid">${tiles}</div>`);
+#|  };
+#|  X.tabs.wallet = () => window.__walletTab();
+#|  X.tabs.market = () => window.__marketTab();
+#|
+#|  const H = {};
+#|  document.addEventListener('click', async e => {
+#|    const el = e.target.closest('[data-ar]'); if (!el || !R) return;
+#|    e.preventDefault(); const f = H[el.dataset.ar]; if (!f) return;
+#|    if (el.dataset.busy) return; el.dataset.busy = '1';
+#|    try { await f(el); } catch (err) { console.warn(err); R.toast(Lg('Помилка', 'Ошибка'), 'error'); } finally { delete el.dataset.busy; }
+#|  });
+#|  H.goto = el => R.go(el.dataset.to);
+#|  H.bet = el => { BET = +el.dataset.v; $$('#bet button, .ar-bets button').forEach(b => b.classList.toggle('on', +b.dataset.v === BET)); R.hapS(); };
+#|  H.bonus = async el => {
+#|    const r = await post('bonus', el.dataset.k); if (!r.ok) return fail(r);
+#|    R.toast(`+${r.coins} 🪙${r.tickets ? ' +1 🎟' : ''}`, 'success'); rain('🪙', 14); X.tabs.arena();
+#|  };
+#|  H.open = el => { const g = el.dataset.g; R.hap('soft'); if (g === 'upg') return R.go('upg'); (SCREENS[g] || (() => {}))(); };
+#|  H.avatar = () => SCREENS.cos();
+#|  const SCREENS = {};
+#|  window.__AR = { H, SCREENS, post, vpost, setMe, chips, head, back, betBox, payLine, winFx, rain, burst, loop, fail, errText, view, refreshBal, esc, Lg, fmt, mny, mmss, ago, sleep, rm, $, $$, R: () => R, ME: () => ME, ST: () => ST, W: () => W, BET: () => BET, setW: w => { W = w; } };
+#|
+#|  // ───────────── СКРИНІ ─────────────
+#|  SCREENS.chests = () => {
+#|    let sid = 0, round = 0, prize = 0, over = false;
+#|    const draw = (msg = '') => view(`${head('📦 ' + Lg('Скрині', 'Сундуки'))}<div class="panel ar-center"><div class="ar-muted">${Lg('3 раунди · у кожному 3 скрині, одна з пасткою. Забирай приз будь-коли!', '3 раунда · в каждом 3 сундука, один с ловушкой. Забирай приз в любой момент!')}</div>
+#|      <div class="ar-stage" id="chStage">${sid ? [0, 1, 2].map(i => `<button class="ar-chest" data-ar="ch_pick" data-i="${i}">📦</button>`).join('') : '<div class="ar-egg">📦</div>'}</div>
+#|      <div class="ar-big" id="chPrize">${prize ? '+' + prize + ' 🪙' : ''}</div><div class="ar-muted" id="chMsg">${msg}</div>
+#|      ${sid ? `<button class="btn btn-block btn-dark" data-ar="ch_cash" ${prize ? '' : 'disabled'}>💰 ${Lg('Забрати', 'Забрать')}</button>` : `<button class="btn btn-block btn-buy" data-ar="ch_start">⚡ ${Lg('Грати (1 енергія)', 'Играть (1 энергия)')}</button>`}</div>`);
+#|    H.ch_start = async () => { const r = await post('chests', 'start'); if (!r.ok) return fail(r); sid = r.sid; round = 0; prize = 0; over = false; draw(Lg('Обери скриню', 'Выбери сундук')); };
+#|    H.ch_pick = async el => {
+#|      const r = await post('chests', 'pick', { sid, i: +el.dataset.i }); if (!r.ok) { sid = 0; return fail(r), draw(); }
+#|      if (r.trap) { el.classList.add('trap'); el.textContent = '💥'; R.hapN('error'); sid = 0; prize = 0; await sleep(700); draw(Lg('💥 Пастка! Спробуй ще раз', '💥 Ловушка! Попробуй ещё')); return; }
+#|      el.classList.add('open'); el.textContent = '💎'; R.hapN('success'); prize = r.prize; if (r.done) { sid = 0; winFx(prize, true); await sleep(600); draw(Lg(`🎉 Усі раунди! +${prize} 🪙`, `🎉 Все раунды! +${prize} 🪙`)); X.refresh && 0; return; }
+#|      await sleep(650); draw(Lg(`Раунд ${r.round + 1}/3 · забрати чи ризикнути?`, `Раунд ${r.round + 1}/3 · забрать или рискнуть?`));
+#|    };
+#|    H.ch_cash = async () => { const r = await post('chests', 'cash', { sid }); if (!r.ok) return fail(r); sid = 0; winFx(r.prize, r.prize >= 100); const p = r.prize; prize = 0; draw(Lg(`💰 Забрано +${p} 🪙`, `💰 Забрано +${p} 🪙`)); };
+#|    draw();
+#|  };
+#|
+#|  // ───────────── HI-LO ─────────────
+#|  SCREENS.hilo = () => {
+#|    let sid = 0, cur = 0, streak = 0, prize = 0;
+#|    const face = n => ({ 1: 'A', 11: 'J', 12: 'Q', 13: 'K' }[n] || n);
+#|    const draw = msg => view(`${head('🃏 Hi-Lo')}<div class="panel ar-center"><div class="ar-muted">${Lg('Вгадай, чи наступна карта буде вищою чи нижчою. Серія множить приз!', 'Угадай, будет ли следующая карта выше или ниже. Серия умножает приз!')}</div>
+#|      <div class="ar-stage"><div class="ar-big ${sid ? 'ar-pop' : ''}" style="font-size:72px" id="hlCard">${sid ? face(cur) : '🃏'}</div></div><div class="ar-muted" id="hlMsg">${msg || ''}</div><div class="ar-big" style="font-size:26px">${prize ? '+' + prize + ' 🪙' : ''}</div>
+#|      ${sid ? `<div class="ar-row" style="margin:10px 0"><button class="btn ar-grow" data-ar="hl" data-up="1">⬆ ${Lg('Вище', 'Выше')}</button><button class="btn btn-dark ar-grow" data-ar="hl" data-up="0">⬇ ${Lg('Нижче', 'Ниже')}</button></div><button class="btn btn-ghost btn-block" data-ar="hl_cash" ${prize ? '' : 'disabled'}>💰 ${Lg('Забрати', 'Забрать')}</button>`
+#|        : `<button class="btn btn-buy btn-block" data-ar="hl_start">⚡ ${Lg('Грати (1 енергія)', 'Играть (1 энергия)')}</button>`}</div>`);
+#|    H.hl_start = async () => { const r = await post('hilo', 'start'); if (!r.ok) return fail(r); sid = r.sid; cur = r.cur; streak = 0; prize = 0; draw(); };
+#|    H.hl = async el => {
+#|      const r = await post('hilo', 'guess', { sid, up: el.dataset.up === '1' }); if (!r.ok) { sid = 0; fail(r); return draw(); }
+#|      if (r.same) { cur = r.new; draw(Lg('Однакові — без втрат!', 'Одинаковые — без потерь!')); return; }
+#|      if (r.win === false) { sid = 0; prize = 0; R.hapN('error'); draw(Lg(`💥 Випала ${face(r.new)} — програш`, `💥 Выпала ${face(r.new)} — проигрыш`)); return; }
+#|      cur = r.new; prize = r.prize; R.hapN('success'); if (r.done) { sid = 0; winFx(prize, true); draw(Lg('🎉 Максимальна серія!', '🎉 Максимальная серия!')); return; }
+#|      draw(Lg(`🔥 Серія ${r.streak}`, `🔥 Серия ${r.streak}`));
+#|    };
+#|    H.hl_cash = async () => { const r = await post('hilo', 'cash', { sid }); if (!r.ok) return fail(r); sid = 0; winFx(r.prize, r.prize >= 100); const p = r.prize; prize = 0; draw(Lg(`💰 Забрано +${p} 🪙`, `💰 Забрано +${p} 🪙`)); };
+#|    draw();
+#|  };
+#|
+#|  // ───────────── МІНИ ─────────────
+#|  SCREENS.mines = () => {
+#|    let sid = 0, m = 3, open = [], mult = 1, next = 0, bet = 0, mines = [], over = false;
+#|    const cfgm = () => ST.cfg.mines_mults;
+#|    const grid = () => Array.from({ length: 25 }, (_, i) => { const o = open.includes(i), mn = mines.includes(i); return `<button data-ar="mn_pick" data-i="${i}" class="${o ? 'gem' : mn ? (over === i ? 'bomb' : 'bomb ghost') : ''}" ${(!sid || o || over) ? 'disabled' : ''}>${o ? '💎' : mn ? '💣' : '❔'}</button>`; }).join('');
+#|    const draw = msg => view(`${head('💣 ' + Lg('Міни', 'Мины'))}<div class="panel">${sid ? `<div class="ar-row"><div class="ar-grow"><div class="ar-muted">${Lg('Множник', 'Множитель')}</div><div class="ar-big" style="font-size:30px">×${mult}</div></div><div class="ar-grow ar-center"><div class="ar-muted">${Lg('Виграш', 'Выигрыш')}</div><b>${Math.floor(bet * mult)} 🪙</b></div><div class="ar-grow" style="text-align:right"><div class="ar-muted">${Lg('Далі', 'Дальше')}</div><b>×${next}</b></div></div>`
+#|        : `<div class="ar-muted">${Lg('Відкривай 💎, уникай 💣. Чим більше мін — тим швидше росте множник.', 'Открывай 💎, избегай 💣. Чем больше мин — тем быстрее растёт множитель.')}</div>${betBox()}
+#|      <div class="ar-seg">${[3, 5, 8, 12].map(v => `<button data-ar="mn_m" data-v="${v}" class="${v === m ? 'on' : ''}">💣 ${v} · ×${cfgm()[v]}</button>`).join('')}</div>`}
+#|      <div class="ar-mines" id="mnGrid" style="margin-top:10px">${grid()}</div><div class="ar-center ar-muted" style="min-height:20px" id="mnMsg">${msg || ''}</div>
+#|      ${sid ? `<button class="btn btn-buy btn-block" data-ar="mn_cash" ${open.length ? '' : 'disabled'}>💰 ${Lg('Забрати', 'Забрать')} ${Math.floor(bet * mult)} 🪙</button>` : `<button class="btn btn-buy btn-block" data-ar="mn_start">${Lg('Старт', 'Старт')} · ${BET} 🪙</button>`}</div>`);
+#|    H.mn_m = el => { m = +el.dataset.v; draw(); };
+#|    H.mn_start = async () => { const r = await post('mines', 'start', { bet: BET, m }); if (!r.ok) return fail(r); sid = r.sid; m = r.m; open = r.open || []; bet = r.bet; mult = r.mult; next = r.next; mines = []; over = false; draw(); };
+#|    H.mn_pick = async el => {
+#|      const i = +el.dataset.i, r = await post('mines', 'pick', { sid, i }); if (!r.ok) { fail(r); sid = 0; return draw(); }
+#|      if (r.boom) { mines = r.mines; over = i; sid = 0; R.hapN('error'); draw(Lg('💥 БУМ! Ставку втрачено', '💥 БУМ! Ставка потеряна')); return; }
+#|      if (r.cashed) { sid = 0; mines = r.mines; winFx(r.pay, true); draw(Lg(`🎉 Поле очищено! +${r.pay} 🪙`, `🎉 Поле очищено! +${r.pay} 🪙`)); return; }
+#|      open.push(i); mult = r.mult; next = r.next; R.hap('light'); draw();
+#|    };
+#|    H.mn_cash = async () => { const r = await post('mines', 'cash', { sid }); if (!r.ok) return fail(r); sid = 0; mines = r.mines; winFx(r.pay, r.pay >= 150); draw(Lg(`💰 Забрано +${r.pay} 🪙`, `💰 Забрано +${r.pay} 🪙`) + ' ' + (r.capped ? '⚠' : '')); };
+#|    draw();
+#|  };
+#|
+#|  // ───────────── МОНЕТКА ─────────────
+#|  SCREENS.flip = () => {
+#|    let sid = 0, streak = 0, prize = 0;
+#|    const draw = msg => view(`${head('🪙 ' + Lg('Монетка', 'Монетка'))}<div class="panel ar-center"><div class="ar-muted">${Lg('Кожна перемога множить виграш ×1.9. Програш — втрата ставки. Максимум 8 поспіль.', 'Каждая победа умножает выигрыш ×1.9. Проигрыш — потеря ставки. Максимум 8 подряд.')}</div>
+#|      <div class="ar-coin" id="coin">${sid ? '🦅' : '🪙'}</div><div class="ar-big" style="font-size:28px">${streak ? `🔥${streak} · ${prize} 🪙` : ''}</div><div class="ar-muted" style="min-height:20px">${msg || ''}</div>
+#|      ${sid ? `<button class="btn btn-buy btn-block" data-ar="fl_flip">🪙 ${Lg('Підкинути', 'Подбросить')}</button><button class="btn btn-ghost btn-block" style="margin-top:8px" data-ar="fl_cash" ${streak ? '' : 'disabled'}>💰 ${Lg('Забрати', 'Забрать')} ${prize}</button>` : `${betBox()}<button class="btn btn-buy btn-block" data-ar="fl_start">${Lg('Старт', 'Старт')} · ${BET} 🪙</button>`}</div>`);
+#|    H.fl_start = async () => { const r = await post('flip', 'start', { bet: BET }); if (!r.ok) return fail(r); sid = r.sid; streak = r.streak; prize = r.win; draw(r.resume ? Lg('Гру відновлено', 'Игра восстановлена') : ''); };
+#|    H.fl_flip = async () => {
+#|      const c = $('#coin'); c.classList.remove('flip'); void c.offsetWidth; if (!rm()) c.classList.add('flip'); R.hap('medium');
+#|      const [r] = await Promise.all([post('flip', 'flip', { sid }), sleep(rm() ? 0 : 950)]); if (!r.ok) { sid = 0; fail(r); return draw(); }
+#|      if (!r.win) { sid = 0; streak = 0; prize = 0; R.hapN('error'); draw(Lg('Решка... програш 😢', 'Решка... проигрыш 😢')); return; }
+#|      streak = r.streak; prize = r.prize || r.pay; R.hapN('success'); if (r.done) { sid = 0; winFx(prize, true); draw(Lg(`🎉 Максимум! +${r.pay} 🪙`, `🎉 Максимум! +${r.pay} 🪙`)); streak = 0; prize = 0; return; }
+#|      draw(Lg('Орел! Продовжуємо?', 'Орёл! Продолжаем?'));
+#|    };
+#|    H.fl_cash = async () => { const r = await post('flip', 'cash', { sid }); if (!r.ok) return fail(r); sid = 0; winFx(r.pay, r.pay >= 150); const p = r.pay; streak = 0; prize = 0; draw(Lg(`💰 Забрано +${p} 🪙`, `💰 Забрано +${p} 🪙`)); };
+#|    draw();
+#|  };
+#|
+#|  // ───────────── СЛОТИ ─────────────
+#|  SCREENS.slots = () => {
+#|    const SYM = ['🍒', '🍋', '🍇', '🔔', '⭐', '💎']; let busy = false;
+#|    view(`${head('🎰 ' + Lg('Слоти', 'Слоты'))}<div class="panel ar-center"><div class="ar-muted">${Lg('3×🍒 ×5 · 3×🍋 ×8 · 3×🍇 ×12 · 3×🔔 ×20 · 3×⭐ ×50 · 3×💎 ×200. Дрібні виграші за 🍒 та пари.', '3×🍒 ×5 · 3×🍋 ×8 · 3×🍇 ×12 · 3×🔔 ×20 · 3×⭐ ×50 · 3×💎 ×200. Мелкие выигрыши за 🍒 и пары.')}</div>
+#|      <div class="ar-slots">${[0, 1, 2].map(i => `<div class="ar-reel" id="rl${i}">❔</div>`).join('')}</div><div class="ar-big" style="font-size:26px;min-height:34px" id="slRes"></div>${betBox()}
+#|      <button class="btn btn-buy btn-block" data-ar="sl_spin">🎰 ${Lg('Крутити', 'Крутить')}</button></div>`);
+#|    H.sl_spin = async () => {
+#|      if (busy) return; busy = true; const reels = [0, 1, 2].map(i => $('#rl' + i)); $('#slRes').textContent = ''; reels.forEach(r => { r.classList.remove('hit'); r.classList.add('spin'); });
+#|      const iv = setInterval(() => reels.forEach(r => { if (r.classList.contains('spin')) r.textContent = SYM[Math.floor(Math.random() * 6)]; }), 70); R.hap('medium');
+#|      const [r] = await Promise.all([post('slots', 'spin', { bet: BET }), sleep(rm() ? 0 : 900)]);
+#|      if (!r.ok) { clearInterval(iv); reels.forEach(x => x.classList.remove('spin')); busy = false; return fail(r); }
+#|      for (let i = 0; i < 3; i++) { await sleep(rm() ? 0 : 320); reels[i].classList.remove('spin'); reels[i].textContent = r.reels[i]; R.hap('light'); }
+#|      clearInterval(iv); busy = false; const res = $('#slRes'); if (!res) return;
+#|      if (r.pay > 0) { reels.forEach(x => x.classList.add('hit')); res.className = 'ar-big ar-win'; res.textContent = `+${r.pay} 🪙 (×${r.mult})`; winFx(r.pay, r.mult >= 8); } else { res.className = 'ar-big ar-lose'; res.textContent = Lg('Не пощастило', 'Не повезло'); R.hapN('error'); }
+#|    };
+#|  };
+#|})();
+#|(() => {
+#|  const A = window.__AR, { H, SCREENS, post, head, betBox, payLine, winFx, rain, burst, loop, fail, view, esc, Lg, fmt, mmss, sleep, $, $$ } = A;
+#|  const R = () => A.R();
+#|  const GROW = 0.09;
+#|
+#|  // ───────────── КРАШ ─────────────
+#|  SCREENS.crash = () => {
+#|    let sid = 0, t0 = 0, raf = 0, bet = 0, ended = false, pts = [];
+#|    const draw = (msg, crashed) => { view(`${head('🚀 Crash')}<div class="panel"><canvas id="crC" class="ar-canvas" width="640" height="300"></canvas><div class="ar-mult ${crashed ? 'crashed' : ''}" id="crM">×1.00</div><div class="ar-center ar-muted" style="min-height:20px" id="crMsg">${msg || ''}</div>
+#|      ${sid ? `<button class="btn btn-buy btn-block" data-ar="cr_cash">💰 ${Lg('Забрати', 'Забрать')} <span id="crW">${bet}</span> 🪙</button>` : `${betBox()}<button class="btn btn-buy btn-block" data-ar="cr_start">🚀 ${Lg('Запуск', 'Запуск')} · ${A.BET()} 🪙</button>`}</div>`); paint(1); };
+#|    const paint = m => {
+#|      const c = $('#crC'); if (!c) return; const g = c.getContext('2d'), w = c.width, h = c.height; g.clearRect(0, 0, w, h);
+#|      g.strokeStyle = 'rgba(255,255,255,.07)'; for (let i = 1; i < 5; i++) { g.beginPath(); g.moveTo(0, h * i / 5); g.lineTo(w, h * i / 5); g.stroke(); }
+#|      const T = Math.max(8, Math.log(m) / GROW * 1.15), top = Math.max(2, m * 1.2); g.beginPath(); g.lineWidth = 5; g.lineCap = 'round'; g.strokeStyle = '#FFD60A';
+#|      for (let s = 0; s <= 60; s++) { const tt = T * s / 60, mm = Math.exp(GROW * tt); if (mm > m * 1.001) break; const x = tt / T * (w - 30) + 8, y = h - 14 - (mm - 1) / (top - 1) * (h - 40); s ? g.lineTo(x, y) : g.moveTo(x, y); }
+#|      g.stroke(); const x = Math.min(w - 22, Math.log(m) / GROW / T * (w - 30) + 8), y = h - 14 - (m - 1) / (top - 1) * (h - 40); g.font = '30px serif'; g.fillText('🚀', x - 14, y + 8);
+#|      const el = $('#crM'); if (el) el.textContent = '×' + m.toFixed(2); const wn = $('#crW'); if (wn) wn.textContent = Math.floor(bet * m);
+#|    };
+#|    const tick = () => { if (!sid || ended || !$('#crC')) return; paint(Math.exp(GROW * (performance.now() / 1000 - t0))); raf = requestAnimationFrame(tick); };
+#|    const poll = async () => {
+#|      if (!sid || ended) return; const r = await post('crash', 'poll', { sid }); if (!r.ok) return;
+#|      if (r.crashed) { ended = true; sid = 0; cancelAnimationFrame(raf); R().hapN('error'); draw(Lg(`💥 Крах на ×${r.cp}`, `💥 Крах на ×${r.cp}`), true); const e = $('#crM'); if (e) e.textContent = '×' + Number(r.cp).toFixed(2); return; }
+#|      t0 = performance.now() / 1000 - Math.log(r.m) / GROW;
+#|    };
+#|    H.cr_start = async () => { const r = await post('crash', 'start', { bet: A.BET() }); if (!r.ok) return fail(r); sid = r.sid; bet = r.bet; ended = false; t0 = performance.now() / 1000; draw(Lg('Забери до краху!', 'Забери до краха!')); R().hap('heavy'); tick(); loop(poll, 700, 'crC'); };
+#|    H.cr_cash = async () => { const r = await post('crash', 'cash', { sid }); if (!r.ok) return fail(r); ended = true; cancelAnimationFrame(raf); sid = 0; if (r.crashed) { draw(Lg(`💥 Крах на ×${r.cp}`, `💥 Крах на ×${r.cp}`), true); R().hapN('error'); return; } winFx(r.pay, r.m >= 3); draw(Lg(`🎉 ×${r.m} · +${r.pay} 🪙 (крах був би на ×${r.cp})`, `🎉 ×${r.m} · +${r.pay} 🪙 (крах был бы на ×${r.cp})`)); const e = $('#crM'); if (e) e.textContent = '×' + r.m.toFixed(2); };
+#|    draw();
+#|  };
+#|
+#|  // ───────────── ПЛІНКО ─────────────
+#|  SCREENS.plinko = () => {
+#|    let risk = 'low', busy = false; const TB = { low: [5, 2, 1.1, 0.9, 0.4, 0.9, 1.1, 2, 5], high: [20, 4.5, 1.2, 0.35, 0.2, 0.35, 1.2, 4.5, 20] };
+#|    const W = 640, Hh = 520, rows = 8, gx = W / 10, gy = (Hh - 110) / rows;
+#|    const pegX = (r, k) => W / 2 + (k - r / 2) * gx, pegY = r => 40 + r * gy;
+#|    const board = (ball, hi) => {
+#|      const c = $('#plC'); if (!c) return; const g = c.getContext('2d'); g.clearRect(0, 0, W, Hh); g.fillStyle = 'rgba(255,255,255,.75)';
+#|      for (let r = 0; r <= rows; r++) for (let k = 0; k <= r; k++) { g.beginPath(); g.arc(pegX(r, k), pegY(r), 6, 0, 7); g.fill(); }
+#|      TB[risk].forEach((m, i) => { const x = W / 2 + (i - 4) * gx, y = Hh - 50; g.fillStyle = hi === i ? '#FFD60A' : m >= 2 ? '#f472b6' : m >= 1 ? '#a78bfa' : '#475569'; g.beginPath(); g.roundRect(x - gx / 2 + 3, y, gx - 6, 40, 8); g.fill(); g.fillStyle = hi === i ? '#2B1B00' : '#fff'; g.font = 'bold 18px sans-serif'; g.textAlign = 'center'; g.fillText('×' + m, x, y + 26); });
+#|      if (ball) { g.fillStyle = '#FFD60A'; g.shadowColor = '#FFD60A'; g.shadowBlur = 18; g.beginPath(); g.arc(ball[0], ball[1], 11, 0, 7); g.fill(); g.shadowBlur = 0; }
+#|    };
+#|    const draw = () => { view(`${head('🎯 ' + Lg('Плінко', 'Плинко'))}<div class="panel"><canvas id="plC" class="ar-canvas" width="${W}" height="${Hh}"></canvas><div class="ar-big ar-center" style="font-size:24px;min-height:34px" id="plRes"></div>
+#|      <div class="ar-seg"><button data-ar="pl_risk" data-v="low" class="${risk === 'low' ? 'on' : ''}">🟣 ${Lg('Спокійно', 'Спокойно')}</button><button data-ar="pl_risk" data-v="high" class="${risk === 'high' ? 'on' : ''}">🔴 ${Lg('Ризик', 'Риск')}</button></div>${betBox()}<button class="btn btn-buy btn-block" data-ar="pl_drop">🎯 ${Lg('Кинути кульку', 'Бросить шарик')}</button></div>`); board(); };
+#|    H.pl_risk = el => { if (busy) return; risk = el.dataset.v; draw(); };
+#|    H.pl_drop = async () => {
+#|      if (busy) return; busy = true; const r = await post('plinko', 'spin', { bet: A.BET(), risk }); if (!r.ok) { busy = false; return fail(r); }
+#|      let col = 0, pos = [[W / 2, 20]]; r.path.forEach((p, i) => { col += p; pos.push([pegX(i + 1, col), pegY(i + 1) + (i === 7 ? 30 : 0)]); }); pos.push([W / 2 + (r.slot - 4) * gx, Hh - 62]);
+#|      for (let i = 0; i < pos.length - 1; i++) { const [a, b] = [pos[i], pos[i + 1]], n = A.rm() ? 1 : 9; for (let s = 1; s <= n; s++) { const t = s / n, bounce = Math.sin(t * Math.PI) * -10; board([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t + bounce]); await sleep(A.rm() ? 0 : 16); } R().hap('light'); }
+#|      board(null, r.slot); busy = false; const e = $('#plRes'); if (!e) return; e.className = 'ar-big ar-center ' + (r.pay > 0 && r.mult >= 1 ? 'ar-win' : ''); e.textContent = `×${r.mult} → ${r.pay} 🪙`; if (r.mult >= 1) winFx(r.pay, r.mult >= 4); else R().hapN('warning');
+#|    };
+#|    draw();
+#|  };
+#|
+#|  // ───────────── MEMORY ─────────────
+#|  SCREENS.memory = () => {
+#|    let sid = 0, up = [], done = [], lock = false, tries = 0;
+#|    const draw = msg => view(`${head('🧠 Memory')}<div class="panel ar-center"><div class="ar-muted">${Lg('Знайди 6 пар. Ставка повертається з множником залежно від кількості спроб (≤7 → ×3, ≤9 → ×2, ≤11 → ×1.3, ≤14 → ×1).', 'Найди 6 пар. Ставка возвращается с множителем в зависимости от числа попыток (≤7 → ×3, ≤9 → ×2, ≤11 → ×1.3, ≤14 → ×1).')}</div>
+#|      <div class="ar-cards">${Array.from({ length: 12 }, (_, i) => { const u = up.find(x => x[0] === i), d = done.includes(i); return `<div class="ar-card ${u || d ? 'up' : ''} ${d ? 'ok' : ''}" data-ar="mm_flip" data-i="${i}"><div><span class="f">❔</span><span class="b">${u ? u[1] : ''}</span></div></div>`; }).join('')}</div>
+#|      <div class="ar-muted" style="min-height:20px">${sid ? Lg('Спроби: ', 'Попытки: ') + tries : ''} ${msg || ''}</div>${sid ? '' : `${betBox()}<button class="btn btn-buy btn-block" data-ar="mm_start">${Lg('Старт', 'Старт')} · ${A.BET()} 🪙</button>`}</div>`);
+#|    H.mm_start = async () => { const r = await post('memory', 'start', { bet: A.BET() }); if (!r.ok) return fail(r); sid = r.sid; up = []; done = []; tries = 0; lock = false; draw(); };
+#|    H.mm_flip = async el => {
+#|      if (!sid || lock) return; const i = +el.dataset.i; if (done.includes(i) || up.find(x => x[0] === i)) return; lock = true;
+#|      const r = await post('memory', 'flip', { sid, i }); if (!r.ok) { lock = false; return fail(r); }
+#|      up.push([i, r.sym]); R().hap('light'); el.classList.add('up'); const b = $('.b', el); if (b) b.textContent = r.sym;
+#|      if (r.match === undefined) { lock = false; return; }
+#|      tries++;
+#|      if (r.match) { done.push(i, r.first); up = up.filter(x => !done.includes(x[0])); if (r.done) { sid = 0; winFx(r.pay, r.mult >= 2); draw(Lg(`🎉 Готово за ${r.tries} спроб · ×${r.mult} · +${r.pay} 🪙`, `🎉 Готово за ${r.tries} попыток · ×${r.mult} · +${r.pay} 🪙`)); lock = false; return; } R().hapN('success'); lock = false; draw(); return; }
+#|      await sleep(750); up = []; lock = false; draw();
+#|    };
+#|    draw();
+#|  };
+#|
+#|  // ───────────── ТАП-ГОНКА ─────────────
+#|  SCREENS.tap = () => {
+#|    let sid = 0, taps = 0, t0 = 0;
+#|    const draw = msg => view(`${head('⚡ ' + Lg('Тап-гонка', 'Тап-гонка'))}<div class="panel ar-center"><div class="ar-muted">${Lg('10 секунд — тапай якомога швидше! Нагорода залежить від кількості тапів.', '10 секунд — тапай как можно быстрее! Награда зависит от числа тапов.')}</div>
+#|      ${sid ? `<div class="ar-big" id="tpT">10.0</div><div class="ar-tap" data-ar="tp_tap" id="tpB">👆</div><div class="ar-big" style="font-size:26px" id="tpN">${taps}</div>` : `<div class="ar-stage"><div class="ar-egg">⚡</div></div><div class="ar-muted">${msg || ''}</div><button class="btn btn-buy btn-block" data-ar="tp_start">⚡ ${Lg('Старт (1 енергія)', 'Старт (1 энергия)')}</button>`}</div>`);
+#|    H.tp_start = async () => {
+#|      const r = await post('tap', 'start'); if (!r.ok) return fail(r); sid = r.sid; taps = 0; draw(); t0 = performance.now();
+#|      const iv = setInterval(async () => { const left = 10 - (performance.now() - t0) / 1000, e = $('#tpT'); if (e) e.textContent = Math.max(0, left).toFixed(1); if (left > 0) return; clearInterval(iv);
+#|        await sleep(300); const f = await post('tap', 'finish', { sid, taps }); sid = 0; if (!f.ok) { fail(f); draw(); return; } winFx(f.pay, f.pay >= 40); draw(Lg(`🏁 ${f.taps} тапів · +${f.pay} 🪙`, `🏁 ${f.taps} тапов · +${f.pay} 🪙`)); }, 100);
+#|    };
+#|    H.tp_tap = () => { taps++; const n = $('#tpN'); if (n) n.textContent = taps; R().hap('light'); };
+#|    draw();
+#|  };
+#|
+#|  // ───────────── ВІКТОРИНА ─────────────
+#|  SCREENS.trivia = async () => {
+#|    const show = r => {
+#|      if (r.done && !r.question) { view(`${head('❓ ' + Lg('Вікторина', 'Викторина'))}<div class="panel ar-center"><div class="ar-stage"><div><div class="ar-big">🎓</div><b>${Lg(`Сьогодні: ${r.ok_n}/3`, `Сегодня: ${r.ok_n}/3`)}</b><div class="ar-muted">${Lg('Нові питання — завтра!', 'Новые вопросы — завтра!')}</div></div></div></div>`); return; }
+#|      const q = r.question; view(`${head('❓ ' + Lg('Вікторина', 'Викторина'))}<div class="panel"><div class="ar-muted">${Lg('Питання', 'Вопрос')} ${q.i + 1}/3 · +20 🪙 ${Lg('за вірну, +40 бонус за всі', 'за верный, +40 бонус за все')}</div><h3 style="margin:10px 0">${esc(q.q)}</h3>
+#|        ${q.opts.map((o, i) => `<button class="btn btn-ghost btn-block" style="margin-bottom:8px;justify-content:flex-start" data-ar="tv_a" data-a="${i}">${esc(o)}</button>`).join('')}</div>`);
+#|    };
+#|    H.tv_a = async el => {
+#|      const r = await post('trivia', 'answer', { a: +el.dataset.a }); if (!r.ok) return fail(r); el.style.background = r.good ? 'var(--good)' : 'var(--bad)'; el.style.color = '#111'; R().hapN(r.good ? 'success' : 'error');
+#|      if (!r.good) { const ok = $$('[data-ar=tv_a]')[r.right]; if (ok) ok.style.background = 'var(--good)'; }
+#|      if (r.good) burst(14); await sleep(850); if (r.done) { if (r.bonus) rain('🎓', 22); show({ done: true, ok_n: r.ok_n }); } else show(r);
+#|    };
+#|    const r = await post('trivia', 'get'); show(r);
+#|  };
+#|
+#|  // ───────────── ЗООПАРК ─────────────
+#|  SCREENS.zoo = async () => {
+#|    const RC = { common: '#A7B0C0', rare: '#38BDF8', epic: '#A78BFA', legendary: '#FBBF24', mythic: '#FF4D6D' };
+#|    const draw = async msg => {
+#|      const z = await R().api('/arc/zoo'); if (!z.ok) return;
+#|      view(`${head('🐾 ' + Lg('Зоопарк', 'Зоопарк'))}<div class="panel"><div class="ar-row"><div class="ar-grow"><div class="ar-muted">${Lg('Дохід', 'Доход')}</div><b>${z.rate} 🪙/${Lg('год', 'ч')}</b></div><button class="btn ${z.pending ? 'btn-buy' : 'btn-ghost'}" data-ar="zoo_collect" ${z.pending ? '' : 'disabled'}>💰 +${z.pending}</button></div>
+#|        <div class="ar-muted" style="margin-top:6px">${Lg(`Копиться до ${z.max_h} год. Місць: ${z.pets.length}/${z.slots}`, `Копится до ${z.max_h} ч. Мест: ${z.pets.length}/${z.slots}`)}</div></div>
+#|        <div id="zooStage" class="ar-center">${msg || ''}</div>
+#|        <div class="ar-seg">${Object.entries(z.eggs).map(([k, p]) => `<button data-ar="zoo_hatch" data-egg="${k}">🥚 ${k} · ${p} 🪙</button>`).join('')}</div>
+#|        <div class="ar-pets">${z.pets.map(p => `<button class="ar-pet ${p.rarity}" data-ar="zoo_pet" data-id="${p.id}" data-j='${esc(JSON.stringify(p))}'><i>${p.emoji}</i><b>${esc(p.name)}</b><small>Lv${p.level} · ${p.income}/${Lg('год', 'ч')}</small></button>`).join('') || `<div class="ar-muted" style="grid-column:1/-1;text-align:center">${Lg('Висиди перше яйце!', 'Высиди первое яйцо!')}</div>`}</div>`);
+#|    };
+#|    H.zoo_collect = async () => { const r = await post('zoo', 'collect'); if (!r.ok) return fail(r); rain('🪙', 14); R().toast(`+${r.pay} 🪙`, 'success'); draw(); };
+#|    H.zoo_hatch = async el => {
+#|      const st = $('#zooStage'); if (st) st.innerHTML = '<div class="ar-egg">🥚</div>'; R().hap('medium'); const [r] = await Promise.all([post('zoo', 'hatch', { egg: el.dataset.egg }), sleep(A.rm() ? 0 : 1300)]);
+#|      if (!r.ok) { fail(r); return draw(); } const p = r.pet; R().hapN('success'); if (['legendary', 'mythic', 'epic'].includes(p.rarity)) { rain(p.emoji, 24); burst(60); }
+#|      await draw(`<div class="ar-pop panel" style="border-color:${RC[p.rarity]}"><div class="ar-big">${p.emoji}</div><b>${esc(p.name)}</b> · ${p.rarity.toUpperCase()}<div class="ar-muted">${p.income} 🪙/${Lg('год', 'ч')}</div></div>`);
+#|    };
+#|    H.zoo_pet = el => {
+#|      const p = JSON.parse(el.dataset.j); R().openSheet(`<h2>${p.emoji} ${esc(p.name)} · Lv${p.level}</h2><div class="ar-muted">${p.rarity} · ${p.income} 🪙/${Lg('год', 'ч')}</div><div class="ar-row" style="margin-top:12px">
+#|        ${p.up_cost ? `<button class="btn ar-grow" data-ar="zoo_up" data-id="${p.id}">⬆ ${p.up_cost} 🪙</button>` : `<span class="ar-stat ok ar-grow ar-center">MAX</span>`}<button class="btn btn-ghost ar-grow" data-ar="zoo_sell" data-id="${p.id}">${Lg('Продати', 'Продать')}</button></div>`);
+#|    };
+#|    H.zoo_up = async el => { const r = await post('zoo', 'up', { id: +el.dataset.id }); R().closeSheet(); if (!r.ok) return fail(r); rain('⬆️', 10); draw(); };
+#|    H.zoo_sell = async el => { const r = await post('zoo', 'sell', { id: +el.dataset.id }); R().closeSheet(); if (!r.ok) return fail(r); R().toast(`+${r.pay} 🪙`, 'success'); draw(); };
+#|    draw();
+#|  };
+#|
+#|  // ───────────── БАТЛ-ПАС ─────────────
+#|  SCREENS.pass = async () => {
+#|    const draw = async () => {
+#|      const p = await R().api('/arc/pass'); if (!p.ok) return; const rw = r => [r.coins && `${r.coins}🪙`, r.tickets && `${r.tickets}🎟`, r.energy && `${r.energy}⚡`, r.item && (r.item.startsWith('f_') ? '🖼' : r.item)].filter(Boolean).join(' ');
+#|      view(`${head('🎫 ' + Lg('Батл-пас', 'Батл-пасс') + ' ' + esc(p.season))}<div class="panel"><div class="ar-row"><b>${Lg('Рівень', 'Уровень')} ${p.level}/30</b><span class="ar-grow"></span><span class="ar-muted">${p.pts} ${Lg('очок', 'очков')}</span></div><div class="ar-bar" style="margin:8px 0"><i style="width:${p.into}%"></i></div>
+#|        <div class="ar-muted">${Lg('+5 очок за кожну гру, +100 = новий рівень', '+5 очков за каждую игру, +100 = новый уровень')}</div>${p.prem ? `<span class="ar-stat ok">👑 Premium</span>` : `<button class="btn btn-buy btn-block" style="margin-top:10px" data-ar="bp_buy">👑 ${Lg('Premium', 'Premium')} · ${p.price} 🪙</button>`}</div>
+#|        ${p.levels.map(l => `<div class="ar-lv ${l.l === p.level + 1 ? 'cur' : ''}"><span class="n">${l.l}</span><div class="t">🆓 ${rw(l.free)}<br>👑 ${rw(l.prem)}</div>
+#|        <button class="btn btn-sm ${l.got_f ? 'btn-ghost' : ''}" style="min-height:38px" data-ar="bp_claim" data-l="${l.l}" data-track="free" ${(l.got_f || p.level < l.l) ? 'disabled' : ''}>${l.got_f ? '✓' : '🆓'}</button>
+#|        <button class="btn btn-sm ${l.got_p ? 'btn-ghost' : 'btn-dark'}" style="min-height:38px" data-ar="bp_claim" data-l="${l.l}" data-track="prem" ${(l.got_p || !p.prem || p.level < l.l) ? 'disabled' : ''}>${l.got_p ? '✓' : '👑'}</button></div>`).join('')}`);
+#|    };
+#|    H.bp_buy = async () => { const r = await post('pass', 'buy'); if (!r.ok) return fail(r); rain('👑', 20); draw(); };
+#|    H.bp_claim = async el => { const r = await post('pass', 'claim', { l: +el.dataset.l, track: el.dataset.track }); if (!r.ok) return fail(r); R().toast('🎁 OK', 'success'); burst(30); draw(); };
+#|    draw();
+#|  };
+#|
+#|  // ───────────── КОСМЕТИКА ─────────────
+#|  SCREENS.cos = async () => {
+#|    const draw = async () => {
+#|      const c = await R().api('/arc/cos'); if (!c.ok) return;
+#|      view(`${head('🎨 ' + Lg('Стиль', 'Стиль'))}<div class="panel ar-center"><span class="ar-av ${c.eq.frame}" style="width:84px;height:84px;font-size:46px">${esc(c.eq.avatar)}</span><div class="ar-muted" style="margin-top:6px">${Lg('Це бачать усі в рейтингах', 'Это видят все в рейтингах')}</div></div>
+#|        <div class="panel"><h3>${Lg('Аватари', 'Аватары')}</h3><div class="ar-cos">${c.avatars.map(a => `<button class="${c.eq.avatar === a.id ? 'on' : ''}" data-ar="cos_do" data-item="${a.id}" data-own="${a.own ? 1 : 0}"><div class="ar-av">${a.id}</div>${a.own ? (c.eq.avatar === a.id ? '✓' : Lg('Обрати', 'Выбрать')) : a.price + '🪙'}</button>`).join('')}</div></div>
+#|        <div class="panel"><h3>${Lg('Рамки', 'Рамки')}</h3><div class="ar-cos">${c.frames.map(a => `<button class="${c.eq.frame === a.id ? 'on' : ''}" data-ar="cos_do" data-item="${a.id}" data-own="${a.own ? 1 : 0}"><div class="ar-av ${a.id}">😎</div>${a.own ? (c.eq.frame === a.id ? '✓' : Lg('Обрати', 'Выбрать')) : a.price + '🪙'}</button>`).join('')}</div></div>`);
+#|    };
+#|    H.cos_do = async el => { const r = await post('cos', el.dataset.own === '1' ? 'equip' : 'buy', { item: el.dataset.item }); if (!r.ok) return fail(r); R().hapN('success'); draw(); };
+#|    draw();
+#|  };
+#|
+#|  // ───────────── ЛОТЕРЕЯ ─────────────
+#|  SCREENS.raffle = async () => {
+#|    const draw = async () => {
+#|      const r = await R().api('/arc/raffle'); const o = r.open;
+#|      view(`${head('🎟 ' + Lg('Лотерея', 'Лотерея'))}${o ? `<div class="panel ar-center"><div class="ar-stage" style="min-height:90px">${o.photo ? `<img src="${esc(o.photo)}" style="max-height:110px;border-radius:16px">` : '<div class="ar-big">🎁</div>'}</div><h3>${esc(o.prize)}</h3><div class="ar-muted">${esc(o.title)}</div>
+#|        <div class="ar-big" style="font-size:26px" id="rfT">${mmss(o.ends - Date.now() / 1000)}</div><div class="ar-muted">${Lg('Квитків у грі', 'Билетов в игре')}: ${o.tickets} · ${Lg('гравців', 'игроков')}: ${o.players} · ${Lg('твоїх', 'твоих')}: <b>${o.mine}</b>/${o.max}</div>
+#|        <div class="ar-row" style="margin-top:12px"><button class="btn ar-grow" data-ar="rf_buy" data-n="1">+1 · ${o.price} 🪙</button><button class="btn btn-dark ar-grow" data-ar="rf_buy" data-n="5">+5 · ${o.price * 5} 🪙</button></div></div>` : `<div class="panel ar-center"><div class="ar-stage"><div><div class="ar-big">🎟</div>${Lg('Зараз розіграшу немає — слідкуй за новинами!', 'Сейчас розыгрыша нет — следи за новостями!')}</div></div></div>`}
+#|        ${r.last ? `<div class="ar-muted ar-center">🏆 ${Lg('Минулий переможець', 'Прошлый победитель')}: <b>${esc(r.last.winner)}</b> — ${esc(r.last.title)}</div>` : ''}`);
+#|      if (o) loop(() => { const e = $('#rfT'); if (e) e.textContent = mmss(o.ends - Date.now() / 1000); }, 1000, 'rfT');
+#|    };
+#|    H.rf_buy = async el => { const r = await post('raffle', 'buy', { n: +el.dataset.n }); if (!r.ok) return fail(r); R().hapN('success'); burst(20); draw(); };
+#|    draw();
+#|  };
+#|
+#|  // ───────────── ДЖЕКПОТ ─────────────
+#|  SCREENS.jackpot = async () => {
+#|    const draw = async () => {
+#|      const j = await R().api('/arc/jackpot'); const cfg = A.ST().cfg;
+#|      view(`${head('💰 ' + Lg('Джекпот', 'Джекпот'))}<div class="ar-jp"><div class="ar-muted">${Lg('Банк раунду', 'Банк раунда')}</div><div class="pot" id="jpPot">${fmt(j.pot)} 🪙</div>${j.open ? `<div class="ar-big" style="font-size:26px" id="jpT">${mmss(j.ends - Date.now() / 1000)}</div>` : `<div class="ar-muted">${Lg('Перша ставка запускає таймер', 'Первая ставка запускает таймер')}</div><span id="jpT"></span>`}</div>
+#|        <div class="panel" style="margin-top:12px">${(j.players || []).map(p => `<div class="ar-lb"><span class="ar-grow">${esc(p.n)}</span><b>${p.a} 🪙</b><span class="ar-muted">${p.p}%</span></div>`).join('') || `<div class="ar-muted ar-center">${Lg('Ставок ще немає', 'Ставок ещё нет')}</div>`}
+#|        <div class="ar-muted" style="margin-top:8px">${Lg('Виграє один гравець, шанс = частка ставки. Приз 95% банку. Ваша ставка:', 'Выигрывает один игрок, шанс = доля ставки. Приз 95% банка. Ваша ставка:')} <b>${j.mine || 0}</b></div>
+#|        ${j.last ? `<div class="ar-muted">🏆 ${Lg('Останній', 'Последний')}: ${esc(j.last.n)} · ${j.last.pot} 🪙</div>` : ''}</div>
+#|        <div class="ar-row"><button class="btn ar-grow" data-ar="jp_bet" data-v="${cfg.jp_min}">+${cfg.jp_min}</button><button class="btn ar-grow" data-ar="jp_bet" data-v="50">+50</button><button class="btn ar-grow" data-ar="jp_bet" data-v="100">+100</button><button class="btn btn-dark ar-grow" data-ar="jp_bet" data-v="250">+250</button></div>`);
+#|      loop(() => { const e = $('#jpT'); if (e && j.open) { const left = j.ends - Date.now() / 1000; e.textContent = left > 0 ? mmss(left) : '…'; if (left < -2) draw(); } }, 1000, 'jpT'); loop(draw, 6000, 'jpPot');
+#|    };
+#|    H.jp_bet = async el => { const r = await post('jackpot', 'bet', { bet: +el.dataset.v }); if (!r.ok) return fail(r); R().hap('medium'); draw(); };
+#|    draw();
+#|  };
+#|
+#|  // ───────────── ДУЕЛІ ─────────────
+#|  SCREENS.duel = async () => {
+#|    const draw = async () => {
+#|      const d = await R().api('/arc/duels'); if (!d.ok) return; A.setMe(d.me);
+#|      view(`${head('⚔️ ' + Lg('Дуелі', 'Дуэли'))}<div class="panel"><div class="ar-muted">${Lg('Створи виклик зі ставкою або прийми чужий. Монетка вирішує: переможець бере 1.9× від ставки.', 'Создай вызов со ставкой или прими чужой. Монетка решает: победитель берёт 1.9× от ставки.')}</div>${betBox()}<button class="btn btn-buy btn-block" data-ar="du_new">⚔️ ${Lg('Створити виклик', 'Создать вызов')} · ${A.BET()} 🪙</button></div>
+#|        <div class="panel"><h3>${Lg('Відкриті виклики', 'Открытые вызовы')}</h3>${d.items.map(x => `<div class="ar-lb"><span class="ar-grow">${esc(x.by)}</span><b>${x.stake} 🪙</b>${x.mine ? `<button class="btn btn-sm btn-ghost" style="min-height:36px" data-ar="du_cancel" data-id="${x.id}">✕</button>` : `<button class="btn btn-sm" style="min-height:36px" data-ar="du_join" data-id="${x.id}">⚔️</button>`}</div>`).join('') || `<div class="ar-muted ar-center">${Lg('Поки порожньо', 'Пока пусто')}</div>`}</div><div id="duRes"></div>`);
+#|    };
+#|    H.du_new = async () => { const r = await post('duel', 'create', { bet: A.BET() }); if (!r.ok) return fail(r); draw(); };
+#|    H.du_cancel = async el => { const r = await post('duel', 'cancel', { id: +el.dataset.id }); if (!r.ok) return fail(r); draw(); };
+#|    H.du_join = async el => {
+#|      const r = await post('duel', 'join', { id: +el.dataset.id }); if (!r.ok) { fail(r); return draw(); } await draw(); const e = $('#duRes');
+#|      if (e) e.innerHTML = `<div class="panel ar-center ar-pop"><div class="ar-big ${r.win ? 'ar-win' : 'ar-lose'}">${r.win ? '🏆 +' + r.prize + ' 🪙' : '💀 −' + r.stake + ' 🪙'}</div></div>`; if (r.win) winFx(r.prize, r.prize >= 150); else R().hapN('error');
+#|    };
+#|    draw();
+#|  };
+#|
+#|  // ───────────── РЕЙТИНГ ─────────────
+#|  SCREENS.lb = async () => {
+#|    const tabs = [['week', Lg('Тиждень', 'Неделя')], ['level', Lg('Рівень', 'Уровень')], ['best', Lg('Рекорд', 'Рекорд')], ['streak', Lg('Серія', 'Серия')], ['sellers', Lg('Продавці', 'Продавцы')]];
+#|    const draw = async k => {
+#|      const r = await R().api('/arc/lb?k=' + k); view(`${head('🏆 ' + Lg('Рейтинг', 'Рейтинг'))}<div class="ar-seg">${tabs.map(t => `<button data-ar="lb_k" data-k="${t[0]}" class="${t[0] === k ? 'on' : ''}">${t[1]}</button>`).join('')}</div>
+#|        <div class="panel">${k === 'week' ? `<div class="ar-muted" style="margin-bottom:8px">${Lg('Топ-3 тижня отримують 🪙 та 🎟 щопонеділка', 'Топ-3 недели получают 🪙 и 🎟 каждый понедельник')}</div>` : ''}${(r.items || []).map((x, i) => `<div class="ar-lb"><span class="r">${['🥇', '🥈', '🥉'][i] || i + 1}</span><span class="ar-av ${x.eq.frame}" style="width:36px;height:36px;font-size:20px">${esc(x.eq.avatar)}</span><span class="ar-grow">${esc(x.n)}</span><b>${fmt(x.v)}</b></div>`).join('') || `<div class="ar-muted ar-center">${Lg('Поки порожньо', 'Пока пусто')}</div>`}</div>`);
+#|    };
+#|    H.lb_k = el => draw(el.dataset.k); draw('week');
+#|  };
+#|
+#|  // ───────────── ПОДАРУНОК / СТАТИСТИКА ─────────────
+#|  SCREENS.gift = () => {
+#|    const c = A.ST().cfg; view(`${head('🎁 ' + Lg('Подарунок', 'Подарок'))}<div class="panel"><div class="ar-muted">${Lg(`Подаруй монети другу (комісія 10%, до ${c.gift_max} 🪙 на добу). Друг має хоч раз відкрити бота.`, `Подари монеты другу (комиссия 10%, до ${c.gift_max} 🪙 в сутки). Друг должен хоть раз открыть бота.`)}</div>
+#|      <div class="ar-field" style="margin-top:10px"><label>${Lg('ID або @username', 'ID или @username')}</label><input class="input" id="gfTo" placeholder="@username"></div><div class="ar-field"><label>${Lg('Кількість 🪙', 'Количество 🪙')}</label><input class="input" id="gfAmt" type="number" inputmode="numeric" value="50"></div>
+#|      <button class="btn btn-buy btn-block" data-ar="gf_go">🎁 ${Lg('Надіслати', 'Отправить')}</button></div>`);
+#|    H.gf_go = async () => { const r = await post('gift', 'x', { to: $('#gfTo').value, amount: $('#gfAmt').value }); if (!r.ok) return fail(r); rain('🎁', 16); R().toast(Lg(`Надіслано: ${r.got} 🪙 → ${r.to}`, `Отправлено: ${r.got} 🪙 → ${r.to}`), 'success'); };
+#|  };
+#|  SCREENS.stats = async () => {
+#|    const r = await R().api('/arc/state'); const s = r.stats; view(`${head('📊 ' + Lg('Статистика', 'Статистика'))}<div class="panel"><div class="ar-grid" style="margin:0">${[['🎮', s.games, Lg('ігор', 'игр')], ['🏅', s.wins, Lg('перемог', 'побед')], ['🪙', s.won, Lg('чисто виграно', 'чисто выиграно')], ['⭐', s.best, Lg('найкращий виграш', 'лучший выигрыш')], ['📅', s.week, Lg('за тиждень', 'за неделю')], ['☀️', s.today + '/' + r.cfg.cap, Lg('сьогодні / ліміт', 'сегодня / лимит')]].map(x => `<div class="ar-tile" style="min-height:80px"><b style="font-size:20px">${x[0]} ${fmt(x[1])}</b><small>${x[2]}</small></div>`).join('')}</div></div>`);
+#|  };
+#|})();
+#|(() => {
+#|  const A = window.__AR, { H, SCREENS, vpost, fail, view, esc, Lg, fmt, mny, ago, sleep, $, $$, rain, burst } = A;
+#|  const R = () => A.R();
+#|  const copy = async t => { try { await navigator.clipboard.writeText(t); R().toast(Lg('Скопійовано', 'Скопировано'), 'success'); } catch (e) { R().toast(t); } };
+#|  const card4 = c => c.replace(/(\d{4})(?=\d)/g, '$1 ');
+#|  const STAT = { new: ['⏳', 'warn'], checking: ['🔎', 'warn'], ok: ['✅', 'ok'], paid: ['✅', 'ok'], rejected: ['❌', 'bad'], pending: ['⏳', 'warn'], active: ['🟢', 'ok'], reserved: ['🔒', 'warn'], sold: ['✔', 'ok'], cancelled: ['✕', 'bad'],
+#|    sent: ['📦', 'warn'], done: ['✅', 'ok'], dispute: ['⚠️', 'bad'], refunded: ['↩️', 'warn'], accepted: ['👍', 'warn'] };
+#|  const stat = s => `<span class="ar-stat ${(STAT[s] || ['', ''])[1]}">${(STAT[s] || [''])[0]} ${esc(s)}</span>`;
+#|  const KIND = { topup: ['➕', 'Поповнення', 'Пополнение'], withdraw: ['📤', 'Виведення', 'Вывод'], transfer_in: ['📥', 'Переказ отримано', 'Перевод получен'], transfer_out: ['📨', 'Переказ', 'Перевод'], order: ['🛍', 'Оплата замовлення', 'Оплата заказа'],
+#|    market_buy: ['🏪', 'Покупка на маркеті', 'Покупка на маркете'], market_sell: ['💰', 'Продаж на маркеті', 'Продажа на маркете'], quick_sell: ['⚡', 'Швидкий викуп', 'Быстрый выкуп'], refund: ['↩️', 'Повернення', 'Возврат'], admin: ['🛠', 'Корекція', 'Коррекция'] };
+#|
+#|  // ───────────── ГАМАНЕЦЬ ─────────────
+#|  window.__walletTab = async function () {
+#|    view('<div class="ar-h"><h2>💳 RKIFY Pay</h2></div><div class="ar-stage">⏳</div>');
+#|    const w = await A.refreshBal(); if (!w) { view(`<div class="empty"><span class="big">🔒</span>${esc(Lg('Гаманець недоступний', 'Кошелёк недоступен'))}</div>`); return; }
+#|    const cur = w.cur, v = w.vip, nx = v.next ? Math.min(100, Math.round(w.lifetime / v.next * 100)) : 100;
+#|    view(`<div class="ar-h"><h2>💳 RKIFY Pay</h2><span class="ar-stat ok">${v.icon} ${v.name}</span></div>
+#|      <div class="ar-scene"><div class="ar-card3d ${w.frozen ? 'frozen' : ''}" id="card3d" data-ar="flipcard">
+#|        <div class="ar-face ar-th-${w.theme}"><div class="ar-row"><b style="font-size:16px;letter-spacing:1px">RKIFY PAY</b><span class="ar-grow"></span><span>${v.icon}</span></div><div class="ar-chip"></div><div class="ar-num">${card4(w.card)}</div>
+#|          <div class="ar-row"><div class="ar-grow"><div style="font-size:9px;opacity:.7">${Lg('ВЛАСНИК', 'ВЛАДЕЛЕЦ')}</div><b style="font-size:13px">${esc((w.name || 'PLAYER').toUpperCase().slice(0, 18))}</b></div><div><div style="font-size:9px;opacity:.7">VALID</div><b style="font-size:13px">${esc(w.exp)}</b></div></div></div>
+#|        <div class="ar-face back ar-th-${w.theme}"><div class="ar-strip"></div><div style="font-size:12px;line-height:1.5">${Lg('Віртуальна картка діє <b>лише в цьому боті</b>: оплата замовлень, маркет, перекази між гравцями. Це не банківська картка.', 'Виртуальная карта действует <b>только в этом боте</b>: оплата заказов, маркет, переводы между игроками. Это не банковская карта.')}</div><div class="ar-row"><b>${w.frozen ? '❄️ ' + Lg('Заморожено', 'Заморожено') : '✅ ' + Lg('Активна', 'Активна')}</b></div></div></div></div>
+#|      <div class="panel ar-center"><div class="ar-muted">${Lg('Баланс', 'Баланс')}</div><div class="ar-big" id="walBig">${fmt(w.balance)} ${esc(cur)}</div>${v.next ? `<div class="ar-bar" style="margin-top:8px"><i style="width:${nx}%"></i></div><div class="ar-muted">${Lg(`До ${v.next_name}: ${fmt(v.next - w.lifetime)} ${cur}`, `До ${v.next_name}: ${fmt(v.next - w.lifetime)} ${cur}`)}</div>` : ''}</div>
+#|      <div class="ar-grid" style="grid-template-columns:repeat(4,1fr);gap:8px">${[['wl_top', '➕', Lg('Поповнити', 'Пополнить')], ['wl_tr', '📨', Lg('Переказ', 'Перевод')], ['wl_wd', '📤', Lg('Вивести', 'Вывести')], ['wl_frz', w.frozen ? '🔥' : '❄️', w.frozen ? Lg('Розморозити', 'Разморозить') : Lg('Заморозити', 'Заморозить')]].map((x, i) => `<button class="ar-tile" style="min-height:84px;padding:10px 4px;text-align:center;--i:${i}" data-ar="${x[0]}"><i style="font-size:26px;margin-bottom:2px">${x[1]}</i><small>${x[2]}</small></button>`).join('')}</div>
+#|      <div class="ar-seg">${Object.entries(w.themes).map(([k, ok]) => `<button class="${w.theme === k ? 'on' : ''}" data-ar="wl_theme" data-k="${k}" ${ok ? '' : 'disabled style="opacity:.45"'}>${ok ? '' : '🔒 '}${k}</button>`).join('')}</div>
+#|      ${w.orders.length ? `<div class="panel"><h3>🛍 ${Lg('Неоплачені замовлення', 'Неоплаченные заказы')}</h3>${w.orders.map(o => `<div class="ar-lb"><span class="ar-grow">#${o.id} · ${mny(o.total)}</span><button class="btn btn-sm" style="min-height:38px" data-ar="payorder" data-id="${o.id}">💳 ${Lg('Оплатити', 'Оплатить')}</button></div>`).join('')}</div>` : ''}
+#|      ${(w.topups.length || w.wds.length) ? `<div class="panel"><h3>${Lg('Заявки', 'Заявки')}</h3>${w.topups.slice(0, 4).map(t => `<div class="ar-lb"><span class="ar-grow">➕ ${mny(t.amount)} <span class="ar-muted">${esc(t.method)}</span></span>${stat(t.status)}${t.status === 'new' ? `<button class="btn btn-sm" style="min-height:34px" data-ar="tp_paid" data-id="${t.id}">${Lg('Я оплатив', 'Я оплатил')}</button>` : ''}</div>`).join('')}${w.wds.slice(0, 3).map(t => `<div class="ar-lb"><span class="ar-grow">📤 ${mny(t.amount)}</span>${stat(t.status)}</div>`).join('')}</div>` : ''}
+#|      <div class="panel"><h3>${Lg('Історія', 'История')}</h3>${w.hist.map(h => { const k = KIND[h.kind] || ['•', h.kind, h.kind]; return `<div class="ar-lb"><span>${k[0]}</span><span class="ar-grow">${Lg(k[1], k[2])}<div class="ar-muted">${esc(h.note || h.ref || '')} · ${ago(h.ts)}</div></span><b class="${h.amount > 0 ? 'ar-good' : 'ar-bad'}">${h.amount > 0 ? '+' : ''}${fmt(h.amount)}</b></div>`; }).join('') || `<div class="ar-muted ar-center">${Lg('Операцій ще немає', 'Операций ещё нет')}</div>`}</div>`);
+#|  };
+#|  H.flipcard = () => { $('#card3d').classList.toggle('flip'); R().hap('light'); };
+#|  H.wl_theme = async el => { const r = await vpost('theme', { theme: el.dataset.k }); if (!r.ok) return fail(r); window.__walletTab(); };
+#|  H.wl_frz = async () => { await vpost('freeze', { on: !A.W().frozen }); R().hap('medium'); window.__walletTab(); };
+#|  H.payorder = async el => {
+#|    const r = await vpost('payorder', { id: +el.dataset.id }); if (!r.ok) { fail(r); if (r.error === 'no_funds') H.wl_top(); return; }
+#|    R().hapN('success'); rain('✅', 14); R().toast(Lg('Замовлення оплачено з балансу!', 'Заказ оплачен с баланса!'), 'success'); A.refreshBal(); if (R().S.tab === 'profile') R().renderProfile(); else window.__walletTab();
+#|  };
+#|  H.wl_top = () => {
+#|    const c = A.W().cfg, ms = A.W().methods; if (!ms.length) return R().toast(Lg('Способи оплати не налаштовані', 'Способы оплаты не настроены'), 'warn');
+#|    R().openSheet(`<h2>➕ ${Lg('Поповнення', 'Пополнение')}</h2><div class="ar-field"><label>${Lg('Сума', 'Сумма')} (${c.topup_min}–${c.topup_max})</label><input class="input" id="tpAmt" type="number" inputmode="decimal" value="100"></div>
+#|      <div class="ar-seg">${[50, 100, 200, 500, 1000].map(v => `<button data-ar="tp_q" data-v="${v}">${v}</button>`).join('')}</div><div class="ar-field"><label>${Lg('Спосіб оплати', 'Способ оплаты')}</label><select class="select" id="tpM">${ms.map(m => `<option value="${m.id}">${esc(m.title)}</option>`).join('')}</select></div>
+#|      <button class="btn btn-buy btn-block" data-ar="tp_go">${Lg('Створити заявку', 'Создать заявку')}</button>`);
+#|  };
+#|  H.tp_q = el => { $('#tpAmt').value = el.dataset.v; };
+#|  H.tp_go = async () => {
+#|    const r = await vpost('topup', { amount: $('#tpAmt').value, method_id: +$('#tpM').value }); if (!r.ok) return fail(r); const t = r.topup;
+#|    R().openSheet(`<h2>💳 ${Lg('Реквізити', 'Реквизиты')}</h2><div class="panel"><div class="ar-muted">${Lg('Переведи рівно', 'Переведи ровно')}</div><div class="ar-big" style="font-size:30px">${mny(t.amount)}</div><div class="ar-muted">${esc(t.method)}</div>
+#|      <div style="margin:10px 0;padding:12px;border-radius:14px;background:var(--glass-3);word-break:break-all;font-weight:800;white-space:pre-wrap">${esc(t.details)}</div>${t.note ? `<div class="ar-muted">${esc(t.note)}</div>` : ''}
+#|      <button class="btn btn-ghost btn-block" style="margin-top:10px" data-ar="copy" data-t="${esc(t.details)}">📋 ${Lg('Скопіювати', 'Скопировать')}</button></div>
+#|      <div class="ar-muted" style="margin-bottom:10px">${Lg('Після оплати натисни «Я оплатив» і надішли фото чека боту — гроші будуть зараховані після перевірки.', 'После оплаты нажми «Я оплатил» и отправь фото чека боту — деньги будут зачислены после проверки.')}</div>
+#|      <button class="btn btn-buy btn-block" data-ar="tp_paid" data-id="${t.id}">✅ ${Lg('Я оплатив', 'Я оплатил')}</button>`);
+#|  };
+#|  H.copy = el => copy(el.dataset.t);
+#|  H.tp_paid = async el => { const r = await vpost('topup_paid', { id: +el.dataset.id }); if (!r.ok) return fail(r); R().closeSheet(); R().toast(Lg('Надішли фото чека в чат з ботом 📸', 'Отправь фото чека в чат с ботом 📸'), 'success'); R().hapN('success'); setTimeout(() => window.__walletTab(), 400); };
+#|  H.wl_tr = () => R().openSheet(`<h2>📨 ${Lg('Переказ гравцю', 'Перевод игроку')}</h2><div class="ar-field"><label>${Lg('Номер картки отримувача', 'Номер карты получателя')}</label><input class="input" id="trC" inputmode="numeric" placeholder="7777 0000 0000 0000"></div>
+#|    <div class="ar-field"><label>${Lg('Сума', 'Сумма')} (${A.W().cfg.tr_min}–${A.W().cfg.tr_max})</label><input class="input" id="trA" type="number" inputmode="decimal"></div><div class="ar-field"><label>${Lg('Коментар', 'Комментарий')}</label><input class="input" id="trN" maxlength="60"></div>
+#|    <button class="btn btn-buy btn-block" data-ar="tr_go">${Lg('Надіслати', 'Отправить')}</button>`);
+#|  H.tr_go = async () => { const r = await vpost('transfer', { card: $('#trC').value, amount: $('#trA').value, note: $('#trN').value }); if (!r.ok) return fail(r); R().closeSheet(); R().hapN('success'); rain('💸', 14); window.__walletTab(); };
+#|  H.wl_wd = () => R().openSheet(`<h2>📤 ${Lg('Виведення коштів', 'Вывод средств')}</h2><div class="ar-muted">${Lg(`Мінімум ${A.W().cfg.wd_min}, комісія ${A.W().cfg.wd_fee}%. Адмін виплатить вручну.`, `Минимум ${A.W().cfg.wd_min}, комиссия ${A.W().cfg.wd_fee}%. Админ выплатит вручную.`)}</div>
+#|    <div class="ar-field"><label>${Lg('Сума', 'Сумма')}</label><input class="input" id="wdA" type="number" inputmode="decimal"></div><div class="ar-field"><label>${Lg('Реквізити (картка / IBAN / гаманець)', 'Реквизиты (карта / IBAN / кошелёк)')}</label><textarea class="textarea" id="wdD" style="min-height:70px"></textarea></div>
+#|    <button class="btn btn-buy btn-block" data-ar="wd_go">${Lg('Запросити', 'Запросить')}</button>`);
+#|  H.wd_go = async () => { const r = await vpost('wd', { amount: $('#wdA').value, details: $('#wdD').value }); if (!r.ok) return fail(r); R().closeSheet(); R().toast(Lg('Заявку надіслано адміну', 'Заявка отправлена админу'), 'success'); window.__walletTab(); };
+#|
+#|  // ───────────── МАРКЕТПЛЕЙС ─────────────
+#|  const MK = { sub: 'browse', game: '', q: '', sort: 'new', photo: '' };
+#|  window.__marketTab = async function () {
+#|    const tabs = [['browse', '🏪', Lg('Каталог', 'Каталог')], ['sell', '➕', Lg('Продати', 'Продать')], ['quick', '⚡', Lg('Викуп', 'Выкуп')], ['mine', '📋', Lg('Мої угоди', 'Мои сделки')]];
+#|    const w = A.W() || await A.refreshBal(); const on = w && w.cfg.mk_on === '1';
+#|    view(`<div class="ar-h"><h2>🏪 ${Lg('Маркет', 'Маркет')}</h2><button class="chip" data-go="wallet">💳 ${w ? fmt(w.balance) : ''}</button></div><div class="ar-seg">${tabs.map(t => `<button data-ar="mk_sub" data-k="${t[0]}" class="${MK.sub === t[0] ? 'on' : ''}">${t[1]} ${t[2]}</button>`).join('')}</div><div id="mkBody"><div class="ar-stage">⏳</div></div>`);
+#|    if (!on && MK.sub !== 'quick') { $('#mkBody').innerHTML = `<div class="empty"><span class="big">🔒</span>${esc(Lg('Маркет вимкнено', 'Маркет выключен'))}</div>`; return; }
+#|    ({ browse: mkBrowse, sell: mkSell, quick: mkQuick, mine: mkMine }[MK.sub])();
+#|  };
+#|  H.mk_sub = el => { MK.sub = el.dataset.k; window.__marketTab(); };
+#|
+#|  async function mkBrowse() {
+#|    const r = await R().api(`/market/list?game=${MK.game}&q=${encodeURIComponent(MK.q)}&sort=${MK.sort}`); if (!$('#mkBody')) return;
+#|    $('#mkBody').innerHTML = `<div class="ar-row" style="margin-bottom:8px"><input class="input ar-grow" id="mkQ" placeholder="🔎 ${Lg('Пошук', 'Поиск')}" value="${esc(MK.q)}"><select class="select" id="mkS" style="width:auto">${[['new', Lg('Нові', 'Новые')], ['cheap', Lg('Дешеві', 'Дешёвые')], ['exp', Lg('Дорогі', 'Дорогие')], ['hot', 'Hot']].map(o => `<option value="${o[0]}" ${MK.sort === o[0] ? 'selected' : ''}>${o[1]}</option>`).join('')}</select></div>
+#|      <div class="ar-seg">${[['', Lg('Усі', 'Все')], ['adopt', '🐾 Adopt Me'], ['mm2', '🔪 MM2']].map(g => `<button data-ar="mk_g" data-v="${g[0]}" class="${MK.game === g[0] ? 'on' : ''}">${g[1]}</button>`).join('')}</div>
+#|      <div class="ar-items">${r.items.map((it, i) => `<button class="ar-item" style="--i:${i}" data-ar="mk_open" data-id="${it.id}"><div class="ph">${it.photo ? `<img src="${esc(it.photo)}" loading="lazy" alt="">` : (it.game === 'mm2' ? '🔪' : '🐾')}</div><div class="bd"><b>${esc(it.name)}</b><span class="ar-price">${mny(it.price)}</span><div class="ar-muted">${esc(it.seller)} · ✔${it.sdeals}${it.mine ? ' · ' + Lg('твій', 'твой') : ''}</div></div></button>`).join('') || `<div class="ar-muted ar-center" style="grid-column:1/-1">${Lg('Лотів поки немає — стань першим продавцем!', 'Лотов пока нет — стань первым продавцом!')}</div>`}</div>`;
+#|    $('#mkQ').addEventListener('change', e => { MK.q = e.target.value.trim(); mkBrowse(); }); $('#mkS').addEventListener('change', e => { MK.sort = e.target.value; mkBrowse(); });
+#|  }
+#|  H.mk_g = el => { MK.game = el.dataset.v; window.__marketTab(); };
+#|  H.mk_open = async el => {
+#|    const r = await R().api('/market/item?id=' + el.dataset.id); if (!r.ok) return R().toast(Lg('Лот недоступний', 'Лот недоступен'), 'warn'); const it = r.item;
+#|    R().openSheet(`<div class="ar-item" style="animation:none"><div class="ph" style="aspect-ratio:1.6">${it.photo ? `<img src="${esc(it.photo)}" alt="">` : (it.game === 'mm2' ? '🔪' : '🐾')}</div></div><h2 style="margin-top:10px">${esc(it.name)}</h2>
+#|      <div class="ar-row" style="margin:6px 0">${stat(it.status)}<span class="ar-stat">${it.game.toUpperCase()}</span>${it.fly ? '<span class="ar-stat">F</span>' : ''}${it.ride ? '<span class="ar-stat">R</span>' : ''}${it.variant ? `<span class="ar-stat">${esc(it.variant)}</span>` : ''}</div>
+#|      <div class="ar-muted">${esc(it.descr || '')}</div><div class="ar-muted" style="margin:6px 0">${Lg('Продавець', 'Продавец')}: ${esc(it.seller)} · ✔ ${it.sdeals} ${Lg('угод', 'сделок')}</div><div class="ar-big" style="font-size:30px;color:var(--accent)">${mny(it.price)}</div>
+#|      ${it.mine ? `<button class="btn btn-ghost btn-block" data-ar="mk_cancel" data-id="${it.id}">✕ ${Lg('Зняти з продажу', 'Снять с продажи')}</button>` : it.status === 'active' ? `<div class="ar-field" style="margin-top:10px"><label>${Lg('Твій нік у Roblox (куди передати)', 'Твой ник в Roblox (куда передать)')}</label><input class="input" id="mkNick" maxlength="40" value="${esc(R().S.me.roblox_nick || '')}"></div>
+#|      <button class="btn btn-buy btn-block" data-ar="mk_buy" data-id="${it.id}">🛒 ${Lg('Купити з балансу', 'Купить с баланса')}</button><div class="ar-muted ar-center" style="margin-top:6px">🛡 ${Lg('Гроші в ескроу, поки ти не отримаєш предмет', 'Деньги в эскроу, пока ты не получишь предмет')}</div>` : ''}`);
+#|  };
+#|  H.mk_buy = async el => {
+#|    const r = await vpost('mk_buy', { id: +el.dataset.id, nick: $('#mkNick').value }); if (!r.ok) { fail(r); if (r.error === 'no_funds') { R().closeSheet(); H.wl_top(); } return; }
+#|    R().closeSheet(); R().hapN('success'); rain('🛍', 18); burst(40); R().toast(Lg('Куплено! Продавця сповіщено — чекай на предмет в Roblox', 'Куплено! Продавец уведомлён — жди предмет в Roblox'), 'success'); MK.sub = 'mine'; A.refreshBal(); window.__marketTab();
+#|  };
+#|  H.mk_cancel = async el => { const r = await vpost('mk_cancel', { id: +el.dataset.id }); R().closeSheet(); R().toast(r.ok ? '✓' : Lg('Не вдалося', 'Не удалось')); window.__marketTab(); };
+#|
+#|  function mkSell() {
+#|    const c = A.W().cfg; MK.photo = '';
+#|    $('#mkBody').innerHTML = `<div class="panel"><h3>➕ ${Lg('Нове оголошення', 'Новое объявление')}</h3><div class="ar-muted" style="margin-bottom:10px">${Lg(`Комісія ${c.mk_fee}% лише з успішного продажу. Ціна ${c.mk_min_price}–${c.mk_max_price} ${A.R().S.settings.currency || '₴'}. Оголошення перевіряє модератор.`, `Комиссия ${c.mk_fee}% только с успешной продажи. Цена ${c.mk_min_price}–${c.mk_max_price} ${A.R().S.settings.currency || '₴'}. Объявление проверяет модератор.`)}</div>
+#|      <div class="ar-seg"><button data-ar="sl_g" data-v="adopt" class="on">🐾 Adopt Me</button><button data-ar="sl_g" data-v="mm2">🔪 MM2</button></div>
+#|      <div class="ar-field"><label>${Lg('Назва предмета', 'Название предмета')}</label><input class="input" id="sName" maxlength="60" placeholder="Neon Shadow Dragon"></div>
+#|      <div class="ar-row"><div class="ar-field ar-grow"><label>${Lg('Ціна', 'Цена')}</label><input class="input" id="sPrice" type="number" inputmode="decimal"></div><div class="ar-field ar-grow"><label>${Lg('Рідкість', 'Редкость')}</label><select class="select" id="sRar"><option value="">—</option>${['common', 'uncommon', 'rare', 'ultra_rare', 'legendary', 'godly', 'ancient', 'vintage', 'chroma', 'unique'].map(x => `<option>${x}</option>`).join('')}</select></div></div>
+#|      <div class="ar-row" style="margin-bottom:10px"><label class="ar-stat"><input type="checkbox" id="sFly"> Fly</label><label class="ar-stat"><input type="checkbox" id="sRide"> Ride</label><select class="select ar-grow" id="sVar"><option value="">${Lg('Звичайний', 'Обычный')}</option><option>neon</option><option>mega</option></select></div>
+#|      <div class="ar-field"><label>${Lg('Твій нік у Roblox', 'Твой ник в Roblox')}</label><input class="input" id="sNick" maxlength="40" value="${esc(R().S.me.roblox_nick || '')}"></div><div class="ar-field"><label>${Lg('Опис', 'Описание')}</label><textarea class="textarea" id="sDesc" maxlength="300" style="min-height:64px"></textarea></div>
+#|      <div class="ar-row" style="margin-bottom:10px"><label class="btn btn-ghost btn-sm">📷 ${Lg('Фото', 'Фото')}<input type="file" accept="image/*" id="sFile" hidden></label><span class="ar-muted" id="sPh"></span></div><button class="btn btn-buy btn-block" data-ar="sl_go">${Lg('Надіслати на модерацію', 'Отправить на модерацию')}</button></div>`;
+#|    $('#sFile').onchange = async e => {
+#|      const f = e.target.files[0]; if (!f) return; const fd = new FormData(); fd.append('file', f); $('#sPh').textContent = '⏳';
+#|      const rs = await fetch('/api/upload', { method: 'POST', headers: { 'X-Init-Data': R().tg ? R().tg.initData : '' }, body: fd }).then(x => x.json()).catch(() => ({}));
+#|      if (rs.ok) { MK.photo = rs.url; $('#sPh').textContent = '✅'; } else { $('#sPh').textContent = '❌'; R().toast(Lg('Не вдалося завантажити', 'Не удалось загрузить'), 'error'); }
+#|    };
+#|  }
+#|  let SG = 'adopt'; H.sl_g = el => { SG = el.dataset.v; $$('[data-ar=sl_g]').forEach(b => b.classList.toggle('on', b === el)); };
+#|  H.sl_go = async () => {
+#|    const r = await vpost('mk_create', { game: SG, name: $('#sName').value, price: $('#sPrice').value, rarity: $('#sRar').value, fly: $('#sFly').checked, ride: $('#sRide').checked, variant: $('#sVar').value, nick: $('#sNick').value, descr: $('#sDesc').value, photo: MK.photo });
+#|    if (!r.ok) return fail(r); R().hapN('success'); burst(30); R().toast(r.item.status === 'pending' ? Lg('Надіслано на модерацію ✅', 'Отправлено на модерацию ✅') : Lg('Опубліковано! 🎉', 'Опубликовано! 🎉'), 'success'); MK.sub = 'mine'; window.__marketTab();
+#|  };
+#|
+#|  // ───────────── ШВИДКИЙ ВИКУП ─────────────
+#|  let QS = { pid: 0, q: null, payout: 'coins' };
+#|  function mkQuick() {
+#|    const c = A.W().cfg; QS = { pid: 0, q: null, payout: 'coins' };
+#|    $('#mkBody').innerHTML = c.qs_on !== '1' ? `<div class="empty"><span class="big">🔒</span>${esc(Lg('Викуп вимкнено', 'Выкуп выключен'))}</div>` : `<div class="panel"><h3>⚡ ${Lg('Швидкий викуп', 'Быстрый выкуп')}</h3><div class="ar-muted">${Lg(`Продай предмет магазину одразу: монетами 🪙 (${c.qs_rate_coins}% від ціни) або на баланс ₴ (${c.qs_rate_wallet}%). Без очікування покупця.`, `Продай предмет магазину сразу: монетами 🪙 (${c.qs_rate_coins}% от цены) или на баланс ₴ (${c.qs_rate_wallet}%). Без ожидания покупателя.`)}</div>
+#|      <div class="ar-field" style="margin-top:10px"><label>${Lg('Знайди предмет у каталозі', 'Найди предмет в каталоге')}</label><input class="input" id="qsQ" placeholder="🔎 Shadow Dragon"></div><div id="qsList"></div><div id="qsForm"></div></div>`;
+#|    const q = $('#qsQ'); if (q) q.addEventListener('input', () => { clearTimeout(mkQuick.t); mkQuick.t = setTimeout(async () => { const r = await R().api(`/products?q=${encodeURIComponent(q.value)}&limit=6`); const l = $('#qsList'); if (!l) return; l.innerHTML = (r.items || []).map(p => `<button class="btn btn-ghost btn-block" style="justify-content:space-between;margin-bottom:6px" data-ar="qs_pick" data-id="${p.id}"><span>${esc(p.name)}</span><b>${mny(p.price)}</b></button>`).join('') || `<button class="btn btn-ghost btn-block" data-ar="qs_custom">✍️ ${Lg('Немає в каталозі — вказати вручну', 'Нет в каталоге — указать вручную')}</button>`; }, 300); });
+#|  }
+#|  H.qs_pick = async el => {
+#|    QS.pid = +el.dataset.id; const r = await vpost('qs_quote', { product_id: QS.pid }); if (!r.ok) return fail(r); QS.q = r.q; $('#qsList').innerHTML = '';
+#|    const o = r.q, nm = (o.coins || o.wallet).name;
+#|    $('#qsForm').innerHTML = `<div class="panel" style="margin:8px 0"><b>${esc(nm)}</b><div class="ar-seg" style="margin-top:8px"><button data-ar="qs_pay" data-v="coins" class="on">🪙 ${o.coins.offer}</button><button data-ar="qs_pay" data-v="wallet">💳 ${mny(o.wallet.offer)}</button></div>
+#|      <div class="ar-field"><label>${Lg('Твій нік у Roblox', 'Твой ник в Roblox')}</label><input class="input" id="qsNick" value="${esc(R().S.me.roblox_nick || '')}" maxlength="40"></div><button class="btn btn-buy btn-block" data-ar="qs_go">⚡ ${Lg('Продати магазину', 'Продать магазину')}</button></div>`;
+#|  };
+#|  H.qs_pay = el => { QS.payout = el.dataset.v; $$('[data-ar=qs_pay]').forEach(b => b.classList.toggle('on', b === el)); };
+#|  H.qs_custom = () => { QS.pid = 0; $('#qsList').innerHTML = ''; $('#qsForm').innerHTML = `<div class="panel" style="margin:8px 0"><div class="ar-seg"><button data-ar="sl_g" data-v="adopt" class="on">🐾 Adopt</button><button data-ar="sl_g" data-v="mm2">🔪 MM2</button></div><div class="ar-field"><label>${Lg('Назва', 'Название')}</label><input class="input" id="qsName" maxlength="60"></div>
+#|    <div class="ar-seg"><button data-ar="qs_pay" data-v="coins" class="on">🪙 ${Lg('монети', 'монеты')}</button><button data-ar="qs_pay" data-v="wallet">💳 ₴</button></div><div class="ar-field"><label>${Lg('Бажана ціна (адмін може відхилити)', 'Желаемая цена (админ может отклонить)')}</label><input class="input" id="qsAsk" type="number"></div>
+#|    <div class="ar-field"><label>Roblox</label><input class="input" id="qsNick" value="${esc(R().S.me.roblox_nick || '')}" maxlength="40"></div><button class="btn btn-buy btn-block" data-ar="qs_go">⚡ ${Lg('Надіслати', 'Отправить')}</button></div>`; };
+#|  H.qs_go = async () => {
+#|    const b = { product_id: QS.pid, payout: QS.payout, nick: $('#qsNick').value }; if (!QS.pid) { b.name = $('#qsName').value; b.ask = $('#qsAsk').value; b.game = SG; }
+#|    const r = await vpost('qs_create', b); if (!r.ok) return fail(r); R().hapN('success'); R().toast(Lg('Заявку надіслано адміну ⚡', 'Заявка отправлена админу ⚡'), 'success'); MK.sub = 'mine'; window.__marketTab();
+#|  };
+#|
+#|  // ───────────── МОЇ УГОДИ ─────────────
+#|  async function mkMine() {
+#|    const r = await R().api('/market/mine'); if (!$('#mkBody')) return;
+#|    const act = d => d.status === 'paid' && d.role === 'seller' ? `<button class="btn btn-sm" style="min-height:36px" data-ar="dl_sent" data-id="${d.id}">📦 ${Lg('Передав', 'Передал')}</button>`
+#|      : d.status === 'sent' && d.role === 'buyer' ? `<button class="btn btn-sm" style="min-height:36px" data-ar="dl_ok" data-id="${d.id}">✅ ${Lg('Отримав', 'Получил')}</button>` : '';
+#|    const dis = d => ['paid', 'sent'].includes(d.status) ? `<button class="btn btn-sm btn-ghost" style="min-height:36px" data-ar="dl_bad" data-id="${d.id}">⚠️</button>` : '';
+#|    $('#mkBody').innerHTML = `<div class="panel"><h3>🤝 ${Lg('Угоди', 'Сделки')}</h3>${r.deals.map(d => `<div class="ar-lb"><span class="ar-grow"><b>${esc(d.name)}</b><div class="ar-muted">${d.role === 'seller' ? Lg('Ти продаєш → ', 'Ты продаёшь → ') + esc(d.buyer_nick) + ' · ' + Lg('отримаєш', 'получишь') + ' ' + mny(d.get) : Lg('Ти купуєш', 'Ты покупаешь') + ' · ' + mny(d.price)} · ${ago(d.created)}</div></span>${stat(d.status)}${act(d)}${dis(d)}</div>`).join('') || `<div class="ar-muted ar-center">${Lg('Угод ще немає', 'Сделок ещё нет')}</div>`}</div>
+#|      <div class="panel"><h3>📋 ${Lg('Мої оголошення', 'Мои объявления')}</h3>${r.listings.map(l => `<div class="ar-lb"><span class="ar-grow"><b>${esc(l.name)}</b><div class="ar-muted">${mny(l.price)} · 👁 ${l.views}</div></span>${stat(l.status)}${['pending', 'active'].includes(l.status) ? `<button class="btn btn-sm btn-ghost" style="min-height:36px" data-ar="mk_cancel" data-id="${l.id}">✕</button>` : ''}</div>`).join('') || `<div class="ar-muted ar-center">—</div>`}</div>
+#|      <div class="panel"><h3>⚡ ${Lg('Викуп', 'Выкуп')}</h3>${r.quick.map(q => `<div class="ar-lb"><span class="ar-grow"><b>${esc(q.name)}</b><div class="ar-muted">${q.payout === 'coins' ? q.offer + ' 🪙' : mny(q.offer)} · ${ago(q.created)}</div></span>${stat(q.status)}</div>`).join('') || `<div class="ar-muted ar-center">—</div>`}</div>`;
+#|  }
+#|  const dealDo = (a, ok) => async el => { const r = await vpost(a, { id: +el.dataset.id }); R().toast(r.ok ? ok : Lg('Не вдалося', 'Не удалось'), r.ok ? 'success' : 'error'); A.refreshBal(); window.__marketTab(); };
+#|  H.dl_sent = dealDo('deal_sent', Lg('Покупця сповіщено', 'Покупатель уведомлён')); H.dl_ok = dealDo('deal_confirm', Lg('Угоду завершено 🎉', 'Сделка завершена 🎉')); H.dl_bad = dealDo('deal_dispute', Lg('Спір відкрито, адмін розбереться', 'Спор открыт, админ разберётся'));
+#|
+#|  // ───────────── старт ─────────────
+#|  window.__arBoot = () => { A.refreshBal(); const l = $('#t_arena'), m = $('#t_market'); if (l) l.textContent = Lg('Арена', 'Арена'); if (m) m.textContent = Lg('Маркет', 'Маркет'); };
+#|})();
+#|@@END
+#|@@FILE shopbot/webapp/arcade.css
+#|/* Арена, гаманець, маркет — стилі розширення (префікс ar-) */
+#|.tma .chip-wal { gap: 4px; display: inline-flex; align-items: center; } .tma .chip-wal b { font-variant-numeric: tabular-nums; }
+#|.tma #cartTop { position: relative; } .tma #cartTop b { position: absolute; top: -4px; right: -2px; min-width: 18px; height: 18px; padding: 0 4px; border-radius: 9px; background: var(--bad); color: #fff; font-size: 11px; display: grid; place-items: center; }
+#|.ar-h { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 4px 0 10px; } .ar-h h2 { font-size: 18px; }
+#|.ar-chips { display: flex; flex-wrap: wrap; gap: 7px; margin-bottom: 12px; } .ar-chips span { padding: 7px 12px; border-radius: 999px; background: var(--glass-2); border: 1px solid var(--stroke); font-weight: 800; font-size: 13px; font-variant-numeric: tabular-nums; }
+#|.ar-row { display: flex; gap: 8px; align-items: center; } .ar-row > * { min-width: 0; } .ar-grow { flex: 1; }
+#|.ar-seg { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 6px; margin-bottom: 10px; scrollbar-width: none; } .ar-seg::-webkit-scrollbar { display: none; }
+#|.ar-seg button { flex: none; padding: 9px 14px; border-radius: 999px; background: var(--glass-2); border: 1px solid var(--stroke); font-weight: 800; font-size: 13px; color: var(--text); transition: transform .2s var(--spring), background .2s; }
+#|.ar-seg button.on { background: linear-gradient(135deg, var(--accent), var(--accent2)); color: var(--ink); border-color: transparent; transform: translateY(-1px); }
+#|.ar-muted { color: var(--text-2); font-size: 12.5px; } .ar-good { color: var(--good); } .ar-bad { color: var(--bad); } .ar-center { text-align: center; }
+#|.ar-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; margin-bottom: 14px; }
+#|.ar-tile { position: relative; overflow: hidden; text-align: left; padding: 14px 12px; border-radius: 22px; min-height: 104px; color: var(--text); border: 1px solid var(--stroke); background: linear-gradient(160deg, color-mix(in srgb, var(--c, var(--accent)) 34%, transparent), var(--glass));
+#|  transition: transform .25s var(--spring); animation: arIn .5s var(--spring) both; animation-delay: calc(var(--i, 0) * 45ms); }
+#|.ar-tile:active { transform: scale(.95); } .ar-tile i { font-style: normal; display: block; font-size: 34px; margin-bottom: 6px; animation: arFloat 3.2s ease-in-out infinite; animation-delay: calc(var(--i, 0) * -300ms); }
+#|.ar-tile b { display: block; font-size: 14px; } .ar-tile small { color: var(--text-2); font-size: 11.5px; } .ar-tile em { position: absolute; top: 8px; right: 8px; font-style: normal; font-size: 10px; font-weight: 800; padding: 3px 8px; border-radius: 999px; background: var(--bad); color: #fff; }
+#|.ar-tile::after { content: ""; position: absolute; inset: 0; background: linear-gradient(115deg, transparent 40%, rgba(255,255,255,.16) 50%, transparent 60%); transform: translateX(-120%); animation: arShine 5s ease-in-out infinite; animation-delay: calc(var(--i, 0) * 400ms); }
+#|@keyframes arIn { from { opacity: 0; transform: translateY(14px) scale(.94); } to { opacity: 1; transform: none; } }
+#|@keyframes arFloat { 0%, 100% { transform: translateY(0) rotate(-4deg); } 50% { transform: translateY(-5px) rotate(4deg); } }
+#|@keyframes arShine { 0%, 60% { transform: translateX(-120%); } 100% { transform: translateX(120%); } }
+#|@keyframes arPop { 0% { transform: scale(.4); opacity: 0; } 70% { transform: scale(1.15); } 100% { transform: scale(1); opacity: 1; } }
+#|@keyframes arShake { 0%, 100% { transform: none; } 20% { transform: translateX(-7px) rotate(-3deg); } 40% { transform: translateX(7px) rotate(3deg); } 60% { transform: translateX(-5px); } 80% { transform: translateX(5px); } }
+#|@keyframes arPulse { 0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 50%, transparent); } 50% { box-shadow: 0 0 0 10px transparent; } }
+#|@keyframes arSpin { to { transform: rotate(360deg); } } @keyframes arGlow { 0%, 100% { filter: brightness(1); } 50% { filter: brightness(1.35); } }
+#|.ar-pop { animation: arPop .5s var(--spring) both; } .ar-shake { animation: arShake .5s both; }
+#|.ar-bar { height: 9px; border-radius: 6px; background: var(--glass-3); overflow: hidden; } .ar-bar i { display: block; height: 100%; background: linear-gradient(90deg, var(--accent), var(--accent2)); border-radius: 6px; transition: width .6s var(--ease); }
+#|.ar-bets { display: flex; gap: 6px; margin: 10px 0; } .ar-bets button { flex: 1; min-height: 42px; border-radius: 13px; background: var(--glass-2); border: 1px solid var(--stroke); font-weight: 800; color: var(--text); } .ar-bets button.on { background: var(--accent); color: var(--ink); }
+#|.ar-stage { min-height: 120px; display: grid; place-items: center; text-align: center; padding: 10px 0; }
+#|.ar-big { font-family: var(--display); font-size: 40px; font-weight: 800; font-variant-numeric: tabular-nums; }
+#|.ar-win { animation: arPop .5s var(--spring) both; color: var(--good); } .ar-lose { color: var(--bad); animation: arShake .5s both; }
+#|/* міни */
+#|.ar-mines { display: grid; grid-template-columns: repeat(5, 1fr); gap: 7px; max-width: 340px; margin: 0 auto 10px; }
+#|.ar-mines button { aspect-ratio: 1; border-radius: 14px; font-size: 24px; background: linear-gradient(160deg, var(--glass-3), var(--glass)); border: 1px solid var(--stroke); color: var(--text); transition: transform .25s var(--spring), background .25s; }
+#|.ar-mines button:active { transform: scale(.88); } .ar-mines button.gem { background: color-mix(in srgb, var(--good) 28%, transparent); animation: arPop .4s var(--spring); } .ar-mines button.bomb { background: color-mix(in srgb, var(--bad) 35%, transparent); animation: arShake .5s; } .ar-mines button.ghost { opacity: .45; }
+#|/* краш / плінко */
+#|.ar-canvas { width: 100%; border-radius: 20px; background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 8%, #0a0714), #0a0714); border: 1px solid var(--stroke); display: block; }
+#|.ar-mult { font-family: var(--display); font-size: 44px; font-weight: 800; text-align: center; margin: 6px 0; font-variant-numeric: tabular-nums; } .ar-mult.crashed { color: var(--bad); animation: arShake .5s; }
+#|.ar-slots { display: flex; gap: 8px; justify-content: center; margin: 8px 0; } .ar-reel { width: 84px; height: 96px; border-radius: 18px; display: grid; place-items: center; font-size: 46px; background: linear-gradient(180deg, #1a1230, #0d0a1c); border: 2px solid var(--stroke-hi); overflow: hidden; }
+#|.ar-reel.spin { animation: arGlow .25s linear infinite; filter: blur(1.5px); } .ar-reel.hit { border-color: var(--accent); box-shadow: 0 0 22px color-mix(in srgb, var(--accent) 60%, transparent); }
+#|.ar-coin { width: 120px; height: 120px; margin: 6px auto; border-radius: 50%; display: grid; place-items: center; font-size: 56px; background: radial-gradient(circle at 30% 30%, #fff3a0, var(--accent) 45%, var(--accent2)); box-shadow: 0 8px 30px color-mix(in srgb, var(--accent) 50%, transparent); transform-style: preserve-3d; }
+#|.ar-coin.flip { animation: arCoin 1s var(--ease); } @keyframes arCoin { from { transform: rotateY(0) translateY(0); } 50% { transform: rotateY(900deg) translateY(-40px); } to { transform: rotateY(1800deg) translateY(0); } }
+#|.ar-chest { font-size: 56px; background: none; border: 0; transition: transform .3s var(--spring); } .ar-chest:active { transform: scale(.85); } .ar-chest.open { animation: arPop .5s var(--spring); } .ar-chest.trap { animation: arShake .5s; }
+#|.ar-cards { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; max-width: 340px; margin: 8px auto; } .ar-card { aspect-ratio: 3/4; perspective: 600px; } .ar-card > div { position: relative; width: 100%; height: 100%; transform-style: preserve-3d; transition: transform .45s var(--ease); }
+#|.ar-card.up > div { transform: rotateY(180deg); } .ar-card .f, .ar-card .b { position: absolute; inset: 0; border-radius: 14px; display: grid; place-items: center; backface-visibility: hidden; font-size: 30px; border: 1px solid var(--stroke-hi); }
+#|.ar-card .f { background: linear-gradient(145deg, var(--accent), var(--accent2)); color: var(--ink); } .ar-card .b { transform: rotateY(180deg); background: var(--glass-3); } .ar-card.ok .b { background: color-mix(in srgb, var(--good) 30%, transparent); }
+#|.ar-tap { width: 170px; height: 170px; border-radius: 50%; margin: 10px auto; display: grid; place-items: center; font-size: 62px; background: radial-gradient(circle at 30% 30%, #fff, var(--accent) 40%, var(--accent2)); color: var(--ink); box-shadow: 0 10px 40px color-mix(in srgb, var(--accent) 55%, transparent); touch-action: manipulation; user-select: none; animation: arPulse 1.2s infinite; } .ar-tap:active { transform: scale(.9); }
+#|/* зоопарк, пас, косметика */
+#|.ar-pets { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; } .ar-pet { padding: 10px 6px; border-radius: 18px; text-align: center; border: 1px solid var(--stroke); background: linear-gradient(160deg, color-mix(in srgb, var(--rc, #A7B0C0) 24%, transparent), var(--glass)); }
+#|.ar-pet i { font-style: normal; display: block; font-size: 34px; animation: arFloat 3s ease-in-out infinite; } .ar-pet b { font-size: 12px; display: block; } .ar-pet small { font-size: 10.5px; color: var(--text-2); }
+#|.ar-pet.common { --rc: #A7B0C0; } .ar-pet.rare { --rc: #38BDF8; } .ar-pet.epic { --rc: #A78BFA; } .ar-pet.legendary { --rc: #FBBF24; } .ar-pet.mythic { --rc: #FF4D6D; animation: arGlow 2s infinite; }
+#|.ar-egg { font-size: 64px; animation: arShake .6s infinite; display: inline-block; }
+#|.ar-lv { display: flex; align-items: center; gap: 10px; padding: 9px 10px; border-radius: 16px; margin-bottom: 6px; background: var(--glass-2); border: 1px solid var(--stroke); } .ar-lv.cur { border-color: var(--accent); animation: arPulse 2s infinite; } .ar-lv .n { width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; font-weight: 800; background: var(--glass-3); } .ar-lv .t { flex: 1; font-size: 12.5px; }
+#|.ar-av { width: 44px; height: 44px; border-radius: 50%; display: inline-grid; place-items: center; font-size: 24px; background: var(--glass-3); border: 3px solid transparent; flex: none; }
+#|.f_gold { border-color: #FBBF24; box-shadow: 0 0 14px #FBBF2488; } .f_neon { border-color: #22D3EE; box-shadow: 0 0 16px #22D3EE; animation: arGlow 1.6s infinite; } .f_fire { border-color: #FB7185; box-shadow: 0 0 16px #FF7A00; animation: arGlow 1s infinite; }
+#|.f_ice { border-color: #BAE6FD; box-shadow: 0 0 16px #7DD3FC; } .f_rainbow { border-color: transparent; background: linear-gradient(var(--scene-1), var(--scene-1)) padding-box, conic-gradient(red, orange, yellow, lime, cyan, blue, magenta, red) border-box; animation: arSpin 4s linear infinite; }
+#|.ar-cos { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; } .ar-cos button { padding: 8px 2px; border-radius: 14px; background: var(--glass-2); border: 1px solid var(--stroke); color: var(--text); font-size: 11px; font-weight: 800; } .ar-cos button.on { border-color: var(--accent); } .ar-cos .ar-av { margin-bottom: 3px; }
+#|.ar-lb { display: flex; align-items: center; gap: 10px; padding: 8px 4px; border-bottom: 1px solid var(--stroke); } .ar-lb .r { width: 26px; text-align: center; font-weight: 800; } .ar-lb:nth-child(1) .r { font-size: 20px; }
+#|/* картка RKIFY Pay */
+#|.ar-scene { perspective: 1000px; margin: 4px auto 14px; max-width: 360px; } .ar-card3d { position: relative; aspect-ratio: 1.586; transform-style: preserve-3d; transition: transform .8s var(--ease); cursor: pointer; } .ar-card3d.flip { transform: rotateY(180deg); }
+#|.ar-face { position: absolute; inset: 0; border-radius: 22px; padding: 18px; backface-visibility: hidden; color: #fff; overflow: hidden; display: flex; flex-direction: column; justify-content: space-between; box-shadow: 0 24px 50px -22px rgba(0,0,0,.9); }
+#|.ar-face::after { content: ""; position: absolute; inset: 0; background: linear-gradient(115deg, transparent 35%, rgba(255,255,255,.28) 50%, transparent 65%); transform: translateX(-130%); animation: arShine 4.5s ease-in-out infinite; pointer-events: none; }
+#|.ar-face.back { transform: rotateY(180deg); } .ar-th-gold { background: linear-gradient(135deg, #f7c948, #b8860b 60%, #ffdf70); color: #3b2800; } .ar-th-night { background: linear-gradient(135deg, #1b1740, #3a2c8a 60%, #0c0a24); }
+#|.ar-th-ocean { background: linear-gradient(135deg, #0ea5e9, #1e3a8a 70%, #22d3ee); } .ar-th-rose { background: linear-gradient(135deg, #f472b6, #9d174d 65%, #fb7185); } .ar-th-obsidian { background: linear-gradient(135deg, #111, #444 55%, #0a0a0a); box-shadow: 0 0 0 1px #FBBF2477, 0 24px 50px -22px #000; }
+#|.ar-card3d.frozen .ar-face { filter: grayscale(.8) brightness(.8); } .ar-num { font-family: ui-monospace, Menlo, monospace; font-size: 19px; letter-spacing: 2px; font-weight: 700; } .ar-chip { width: 42px; height: 30px; border-radius: 7px; background: linear-gradient(135deg, #e5e7eb, #9ca3af); opacity: .9; }
+#|.ar-bal { font-family: var(--display); font-size: 26px; font-weight: 800; } .ar-strip { height: 38px; background: #111; margin: 12px -18px; } .ar-th-gold .ar-strip { background: #3b2800; }
+#|/* маркет */
+#|.ar-items { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; } .ar-item { border-radius: 20px; overflow: hidden; text-align: left; border: 1px solid var(--stroke); background: linear-gradient(180deg, var(--glass-3), var(--glass)); color: var(--text); animation: arIn .45s var(--spring) both; animation-delay: calc(var(--i, 0) * 40ms); transition: transform .2s var(--spring); } .ar-item:active { transform: scale(.96); }
+#|.ar-item .ph { aspect-ratio: 1; display: grid; place-items: center; font-size: 50px; background: color-mix(in srgb, var(--accent) 10%, transparent); } .ar-item .ph img { width: 100%; height: 100%; object-fit: cover; } .ar-item .bd { padding: 9px 10px 11px; } .ar-item b { font-size: 13px; display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .ar-price { font-family: var(--display); font-weight: 800; color: var(--accent); font-size: 15px; }
+#|.ar-stat { display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 11.5px; font-weight: 800; background: var(--glass-2); border: 1px solid var(--stroke); } .ar-stat.ok { color: var(--good); } .ar-stat.warn { color: var(--warn); } .ar-stat.bad { color: var(--bad); }
+#|.ar-field { margin-bottom: 10px; } .ar-field label { display: block; font-size: 12px; font-weight: 800; color: var(--text-2); margin-bottom: 5px; }
+#|.ar-jp { text-align: center; padding: 14px; border-radius: 24px; background: radial-gradient(circle at 50% 0%, color-mix(in srgb, var(--accent) 35%, transparent), var(--glass)); border: 1px solid var(--stroke-hi); } .ar-jp .pot { font-family: var(--display); font-size: 38px; font-weight: 800; animation: arGlow 2s infinite; }
+#|.ar-rain { position: fixed; inset: 0; pointer-events: none; z-index: 90; overflow: hidden; } .ar-rain i { position: absolute; top: -40px; font-style: normal; font-size: 24px; animation: arFall linear forwards; } @keyframes arFall { to { transform: translateY(110vh) rotate(540deg); } }
+#|@media (prefers-reduced-motion: reduce) { .ar-tile, .ar-tile i, .ar-tile::after, .ar-item, .ar-pet i, .ar-face::after, .ar-egg { animation: none !important; } }
 #|@@END
