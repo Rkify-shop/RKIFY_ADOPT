@@ -15,7 +15,7 @@ import shutil
 import sys
 from pathlib import Path
 
-VERSION = "2026-12-13.2"
+VERSION = "2026-12-14.1"
 ROOT = Path(__file__).resolve().parent
 APP = ROOT / "shopbot"
 P = "#|"
@@ -251,6 +251,8 @@ if __name__ == "__main__":
 #|    await _db.executescript(SCHEMA)
 #|    await _db.commit()
 #|    await _migrate()
+#|    import engage            # ігровий шар: власні таблиці та колонки промокодів (безпечні міграції)
+#|    await engage.migrate()
 #|    await _seed()
 #|
 #|
@@ -666,6 +668,15 @@ if __name__ == "__main__":
 #|        " min_total=excluded.min_total, active=excluded.active",
 #|        (code, float(d.get("percent") or 0), float(d.get("fixed") or 0), int(d.get("uses_left", -1)),
 #|         float(d.get("min_total") or 0), int(d.get("active", 1)), now()))
+#|    # розширені поля (термін дії, лише перше замовлення, категорія, нагорода в ігрових ресурсах) — лише якщо передані
+#|    ext = {k: d[k] for k in ("expires", "first_only", "category", "reward_kind", "reward_value") if k in d}
+#|    if ext:
+#|        sets = ", ".join(f"{k}=?" for k in ext)
+#|        await execute(f"UPDATE promos SET {sets} WHERE code=?", (*ext.values(), code))
+#|
+#|
+#|async def has_active_orders(uid) -> bool:
+#|    return bool(await fetchone("SELECT 1 FROM orders WHERE user_id=? AND status NOT IN ('rejected','cancelled') LIMIT 1", (uid,)))
 #|
 #|
 #|async def delete_promo(code):
@@ -924,7 +935,7 @@ if __name__ == "__main__":
 #|import time
 #|
 #|from aiogram import Bot
-#|from aiogram.exceptions import TelegramRetryAfter
+#|from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 #|from aiogram.types import FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup
 #|
 #|import config
@@ -997,10 +1008,18 @@ if __name__ == "__main__":
 #|    promo_disc, promo, promo_ok = 0.0, None, False
 #|    if promo_code:
 #|        promo = await db.get_promo(promo_code)
-#|        if promo and promo["uses_left"] != 0 and subtotal >= float(promo["min_total"] or 0):
-#|            promo_ok = True
-#|            promo_disc = subtotal * float(promo["percent"] or 0) / 100 + float(promo["fixed"] or 0)
-#|            promo_disc = round(min(promo_disc, subtotal), 2)
+#|        if promo and promo["uses_left"] != 0 and subtotal >= float(promo["min_total"] or 0) and not promo.get("reward_kind"):
+#|            exp = int(promo.get("expires") or 0)
+#|            cat = (promo.get("category") or "").strip()
+#|            base = subtotal if not cat else sum(float(r["price"]) * int(r["qty"]) for r in rows if cat in (r.get("category"), r.get("game")))
+#|            if exp and exp < db.now():
+#|                promo_ok = False                                  # термін дії минув
+#|            elif promo.get("first_only") and (not user or int(user.get("orders_count") or 0) > 0 or await db.has_active_orders(user["id"])):
+#|                promo_ok = False                                  # лише для першого замовлення
+#|            elif base > 0:
+#|                promo_ok = True
+#|                promo_disc = base * float(promo["percent"] or 0) / 100 + float(promo["fixed"] or 0)
+#|                promo_disc = round(min(promo_disc, base), 2)
 #|    vip = vip_info(await db.settings(), user)
 #|    vip_pct = vip["percent"] if vip["is_vip"] else 0.0
 #|    vip_disc = round(subtotal * vip_pct / 100, 2)
@@ -1258,6 +1277,11 @@ if __name__ == "__main__":
 #|        if order["promo"]:
 #|            await db.refund_promo(order["promo"])
 #|        if old in paid_states:
+#|            try:
+#|                import engage
+#|                await engage.revoke_order(oid)          # зняти монети/XP, видані за це замовлення
+#|            except Exception as e:
+#|                log.warning("revoke_order failed: %s", e)
 #|            for it in order["items"]:
 #|                await db.execute("UPDATE products SET sold=MAX(0,sold-?) WHERE id=?", (it["qty"], it["id"]))
 #|            await db.execute("UPDATE users SET orders_count=MAX(0,orders_count-1), spent=MAX(0,spent-?) WHERE id=?",
@@ -1306,6 +1330,11 @@ if __name__ == "__main__":
 #|            log.warning("notify user failed: %s", e)
 #|    if new in paid_states and old not in paid_states:
 #|        await ref_reward(bot, order["user_id"])
+#|        try:
+#|            import engage
+#|            await engage.on_order_paid(bot, order)      # монети + XP + прогрес квестів/ачівок
+#|        except Exception as e:
+#|            log.warning("engage.on_order_paid failed: %s", e)
 #|    return order, None
 #|
 #|
@@ -1422,7 +1451,7 @@ if __name__ == "__main__":
 #|    якщо заданий). Фото: URL, file_id або локальний /uploads/... (після першої відправки береться file_id)."""
 #|    users = await db.all_users_langs(only_lang)
 #|    media = photo_input(photo)
-#|    ok = fail = 0
+#|    ok = fail = blocked = 0
 #|    for u in users:
 #|        text = text_ru if (u["lang"] == "ru" and text_ru) else text_uk
 #|        for _ in range(3):
@@ -1441,13 +1470,19 @@ if __name__ == "__main__":
 #|                break
 #|            except TelegramRetryAfter as e:
 #|                await asyncio.sleep(float(e.retry_after) + 0.5)
+#|            except TelegramForbiddenError:          # користувач заблокував бота
+#|                blocked += 1
+#|                break
+#|            except TelegramBadRequest:
+#|                fail += 1
+#|                break
 #|            except Exception:
 #|                fail += 1
 #|                break
 #|        else:
 #|            fail += 1
 #|        await asyncio.sleep(0.05)
-#|    result = {"ok": ok, "fail": fail, "total": len(users), "ts": db.now()}
+#|    result = {"ok": ok, "fail": fail, "blocked": blocked, "total": len(users), "ts": db.now()}
 #|    await db.set_settings({"last_broadcast": json.dumps(result)})
 #|    return result
 #|
@@ -1557,6 +1592,7 @@ if __name__ == "__main__":
 #|Шанс = ставка / ціна цілі × (1 − комісія). Показаний шанс дорівнює реальному; результат перевіряється (provably fair)."""
 #|import hashlib
 #|import hmac
+#|import logging
 #|import secrets
 #|import time
 #|
@@ -1567,6 +1603,7 @@ if __name__ == "__main__":
 #|import db
 #|import services
 #|
+#|log = logging.getLogger("upgrader")
 #|_pending: dict[int, str] = {}   # uid -> server_seed (хеш показано гравцеві до гри)
 #|
 #|
@@ -1664,6 +1701,11 @@ if __name__ == "__main__":
 #|                                   f"{q['stake']:g} → <b>{services.esc(target['name'])}</b> ({target['price']:g}) · шанс {q['chance']}%")
 #|        except Exception:
 #|            pass
+#|    try:
+#|        import engage
+#|        await engage.on_upgrade(bot, user, bool(win), target["name"])      # XP, квести, ачівки, стрічка дропів
+#|    except Exception as e:
+#|        log.warning("engage.on_upgrade failed: %s", e)
 #|    nxt = await prepare_seed(uid)
 #|    return {"win": win, "roll": roll, "chance": q["chance"], "mult": q["mult"], "stake": q["stake"], "target": target["name"],
 #|            "reward": reward, "server_seed": seed, "seed_hash": seed_hash(seed), "client_seed": client_seed, "nonce": nonce,
@@ -2191,12 +2233,2040 @@ if __name__ == "__main__":
 #|    "bot_wd_sent": ("bot", "📤 Запит на виведення «{name}» створено. Очікуй передачу в грі.", "📤 Запрос на вывод «{name}» создан. Жди передачу в игре."),
 #|}
 #|
+#|import seed_engage  # noqa: F401  (налаштування й тексти ігрового шару)
+#|
 #|seed.DEFAULT_SETTINGS.update(SETTINGS)
 #|for _k in PUBLIC:
 #|    if _k not in seed.PUBLIC_SETTINGS:
 #|        seed.PUBLIC_SETTINGS.append(_k)
 #|for _k, _v in TEXTS.items():
 #|    seed.TEXTS.setdefault(_k, _v)
+#|@@END
+#|@@FILE shopbot/seed_engage.py
+#|"""Налаштування та тексти (UA/RU) ігрового шару: лут-бокс, міні-ігри, серії, рівні, квести, ачівки, тікети.
+#|Підмішується в seed через seed_extra (імпортується з db.py). Усі значення редагуються в адмінці (вкладка «🎮 Ігри» / «Тексти»)."""
+#|import seed
+#|
+#|SETTINGS = {
+#|    "eng_on": "1",
+#|    "eng_tz": "2",                     # зсув доби від UTC (години): серії/квести оновлюються опівночі за цим зсувом
+#|    # економіка (усе в внутрішній валюті: монети 🪙, квитки 🎟, енергія ⚡, XP)
+#|    "eng_coin_mult": "1",              # множник усіх монетних нагород (швидкий важіль балансу)
+#|    "eng_xp_mult": "1",                # базовий множник XP
+#|    "eng_spin_cd_h": "24",             # безкоштовна крутка раз на N годин
+#|    "eng_spin_ticket_cost": "1",       # ціна додаткової крутки у квитках
+#|    "eng_loot_weights": '{"common":55,"rare":26,"epic":12,"legendary":6,"mythic":1}',
+#|    "eng_energy_max": "5",
+#|    "eng_energy_regen_min": "30",      # 1 енергія за N хвилин
+#|    "eng_game_base": "15",             # базова ставка нагороди міні-ігор (монети)
+#|    "eng_game_daily_cap": "300",       # денний ліміт монет, які можна отримати з міні-ігор
+#|    "eng_checkin_coins": "10",
+#|    "eng_shield_cost": "80",           # ціна «захисту серії» у монетах
+#|    "eng_shield_max": "3",
+#|    "eng_order_coin_rate": "1",        # монет за 1 одиницю валюти в оплаченому замовленні
+#|    "eng_order_xp": "40",
+#|    "eng_ref_xp": "30",
+#|    "eng_promo_percent": "3",          # мікро-знижка з лутбокса, %
+#|    "eng_promo_days": "7",
+#|    "eng_coin_promo_cost": "300",      # конверсія: скільки монет коштує промокод-знижка
+#|    "eng_coin_promo_percent": "5",
+#|    "eng_feed_on": "1",
+#|    "eng_feed_names": "mask",          # mask (І***) / show / hide
+#|    "eng_feed_min_coins": "100",       # мінімальний виграш для стрічки
+#|    # івент / щасливі години
+#|    "eng_event_on": "0",
+#|    "eng_event_name": "",
+#|    "eng_event_xp": "1.5",
+#|    "eng_event_luck": "0.5",           # +50% до ваги рідкісних дропів
+#|    "eng_event_until": "0",            # unix-час завершення (0 = без обмеження)
+#|    "eng_lucky_from": "0",             # щасливі години: від (година 0–23)
+#|    "eng_lucky_to": "0",               # до (рівні значення = вимкнено)
+#|}
+#|PUBLIC = ["eng_on", "eng_event_on", "eng_event_name", "eng_spin_cd_h"]
+#|
+#|TEXTS = {
+#|    # ── меню та хаб
+#|    "eng_menu": ("eng", "🎮 Ігри та бонуси", "🎮 Игры и бонусы"),
+#|    "eng_off": ("eng", "Ігровий розділ тимчасово вимкнено.", "Игровой раздел временно отключён."),
+#|    "eng_slow": ("eng", "Не так швидко 🙂", "Не так быстро 🙂"),
+#|    "eng_hub": ("eng", "🎮 <b>Ігровий центр</b>\n\n{title} · рівень <b>{lvl}</b>\n{bar} {xp}/{need} XP\n\n🪙 {coins}   🎟 {tickets}   ⚡ {energy}/{emax}\n🔥 Серія: <b>{streak}</b> дн. · 🛡 щитів: {shields}{event}",
+#|                      "🎮 <b>Игровой центр</b>\n\n{title} · уровень <b>{lvl}</b>\n{bar} {xp}/{need} XP\n\n🪙 {coins}   🎟 {tickets}   ⚡ {energy}/{emax}\n🔥 Серия: <b>{streak}</b> дн. · 🛡 щитов: {shields}{event}"),
+#|    "eng_event_line": ("eng", "\n\n🎉 <b>{name}</b>: XP ×{xp}, удача +{luck}%", "\n\n🎉 <b>{name}</b>: XP ×{xp}, удача +{luck}%"),
+#|    "eng_btn_spin": ("eng", "🎁 Лут-бокс", "🎁 Лут-бокс"),
+#|    "eng_btn_games": ("eng", "🕹 Міні-ігри", "🕹 Мини-игры"),
+#|    "eng_btn_checkin": ("eng", "✅ Відмітитись", "✅ Отметиться"),
+#|    "eng_btn_quests": ("eng", "📋 Квести", "📋 Квесты"),
+#|    "eng_btn_ach": ("eng", "🏆 Ачівки", "🏆 Ачивки"),
+#|    "eng_btn_coll": ("eng", "🗂 Колекції", "🗂 Коллекции"),
+#|    "eng_btn_feed": ("eng", "📺 Стрічка дропів", "📺 Лента дропов"),
+#|    "eng_btn_shop": ("eng", "🛒 Обмін монет", "🛒 Обмен монет"),
+#|    "eng_btn_promo": ("eng", "🏷 Промокод", "🏷 Промокод"),
+#|    "eng_btn_ticket": ("eng", "🎫 Тікет у підтримку", "🎫 Тикет в поддержку"),
+#|    "eng_back": ("eng", "◀️ До ігор", "◀️ К играм"),
+#|    # ── лут-бокс
+#|    "eng_spin_open": ("eng", "🎁 Відкриваємо лут-бокс…", "🎁 Открываем лут-бокс…"),
+#|    "eng_spin_wait": ("eng", "⏳ Безкоштовна крутка через {h} год {m} хв.\nАбо за {cost} 🎟 (у тебе {t}).", "⏳ Бесплатная крутка через {h} ч {m} мин.\nИли за {cost} 🎟 (у тебя {t})."),
+#|    "eng_btn_spin_paid": ("eng", "🎟 Крутити за {cost}", "🎟 Крутить за {cost}"),
+#|    "eng_btn_spin_free": ("eng", "🎁 Відкрити безкоштовно", "🎁 Открыть бесплатно"),
+#|    "eng_spin_ready": ("eng", "🎁 <b>Лут-бокс</b>\nБезкоштовна крутка доступна!", "🎁 <b>Лут-бокс</b>\nБесплатная крутка доступна!"),
+#|    "eng_spin_result": ("eng", "{emoji} <b>{rarity}</b>\n\n{lines}", "{emoji} <b>{rarity}</b>\n\n{lines}"),
+#|    "eng_spin_again": ("eng", "🔁 Ще раз", "🔁 Ещё раз"),
+#|    "eng_no_tickets": ("eng", "Недостатньо квитків 🎟", "Недостаточно билетов 🎟"),
+#|    "eng_drop_coll": ("eng", "🗂 Колекційний предмет: <b>{name}</b> ({have}/{total})", "🗂 Коллекционный предмет: <b>{name}</b> ({have}/{total})"),
+#|    "eng_drop_promo": ("eng", "🏷 Мікро-знижка {p}%: <code>{code}</code> (діє {d} дн., одноразовий)", "🏷 Микро-скидка {p}%: <code>{code}</code> (действует {d} дн., одноразовый)"),
+#|    "eng_drop_boost": ("eng", "⚡ Буст XP ×1.5 на 1 годину", "⚡ Буст XP ×1.5 на 1 час"),
+#|    # ── серія
+#|    "eng_checkin_ok": ("eng", "✅ Відмічено! Серія: <b>{streak}</b> дн.\n{lines}", "✅ Отмечено! Серия: <b>{streak}</b> дн.\n{lines}"),
+#|    "eng_checkin_done": ("eng", "Ти вже відмітився сьогодні. Повертайся завтра! 🔥", "Ты уже отметился сегодня. Возвращайся завтра! 🔥"),
+#|    "eng_streak_saved": ("eng", "🛡 Щит врятував серію (використано: {n})", "🛡 Щит спас серию (использовано: {n})"),
+#|    "eng_streak_lost": ("eng", "💔 Серію було скинуто. Починаємо спочатку!", "💔 Серия была сброшена. Начинаем сначала!"),
+#|    "eng_streak_milestone": ("eng", "🏅 Серія {n} днів — бонус!", "🏅 Серия {n} дней — бонус!"),
+#|    "eng_shield_buy": ("eng", "🛡 Купити щит ({cost} 🪙)", "🛡 Купить щит ({cost} 🪙)"),
+#|    "eng_shield_ok": ("eng", "🛡 Щит куплено! Усього: {n}", "🛡 Щит куплен! Всего: {n}"),
+#|    "eng_shield_max": ("eng", "Максимум щитів: {n}", "Максимум щитов: {n}"),
+#|    "eng_no_coins": ("eng", "Недостатньо монет 🪙", "Недостаточно монет 🪙"),
+#|    # ── міні-ігри
+#|    "eng_games_menu": ("eng", "🕹 <b>Міні-ігри</b>\n⚡ Енергія: {energy}/{emax} (+1 за {reg} хв)\nКожен раунд коштує 1 ⚡.", "🕹 <b>Мини-игры</b>\n⚡ Энергия: {energy}/{emax} (+1 за {reg} мин)\nКаждый раунд стоит 1 ⚡."),
+#|    "eng_game_chests": ("eng", "🔐 Скрині", "🔐 Сундуки"),
+#|    "eng_game_hilo": ("eng", "🃏 Вище / Нижче", "🃏 Выше / Ниже"),
+#|    "eng_no_energy": ("eng", "⚡ Немає енергії. Наступна через {m} хв.", "⚡ Нет энергии. Следующая через {m} мин."),
+#|    "eng_chests_ask": ("eng", "🔐 <b>Скрині</b> · раунд {r}/3\nУ двох — приз, в одній — пастка. Поточний приз: <b>{prize}</b> 🪙\nОбирай скриню:", "🔐 <b>Сундуки</b> · раунд {r}/3\nВ двух — приз, в одном — ловушка. Текущий приз: <b>{prize}</b> 🪙\nВыбирай сундук:"),
+#|    "eng_chests_safe": ("eng", "✅ Пусто від пастки! Приз зростає до <b>{prize}</b> 🪙", "✅ Пастки нет! Приз растёт до <b>{prize}</b> 🪙"),
+#|    "eng_chests_trap": ("eng", "💥 Пастка! Приз втрачено.", "💥 Ловушка! Приз потерян."),
+#|    "eng_chests_cash": ("eng", "💰 Забрати {prize} 🪙", "💰 Забрать {prize} 🪙"),
+#|    "eng_chests_risk": ("eng", "🎲 Ризикнути далі", "🎲 Рискнуть дальше"),
+#|    "eng_chest_btn": ("eng", "Скриня {n}", "Сундук {n}"),
+#|    "eng_hilo_ask": ("eng", "🃏 <b>Вище / Нижче</b>\nКарта: <b>{card}</b> (1–13)\nСерія перемог: {s} · приз: <b>{prize}</b> 🪙\nЯка буде наступна?", "🃏 <b>Выше / Ниже</b>\nКарта: <b>{card}</b> (1–13)\nСерия побед: {s} · приз: <b>{prize}</b> 🪙\nКакая будет следующая?"),
+#|    "eng_hilo_up": ("eng", "⬆️ Вище", "⬆️ Выше"),
+#|    "eng_hilo_down": ("eng", "⬇️ Нижче", "⬇️ Ниже"),
+#|    "eng_hilo_win": ("eng", "✅ Випала <b>{new}</b> — вгадав(-ла)!", "✅ Выпала <b>{new}</b> — угадал(-а)!"),
+#|    "eng_hilo_lose": ("eng", "❌ Випала <b>{new}</b>. Не вгадав(-ла).", "❌ Выпала <b>{new}</b>. Не угадал(-а)."),
+#|    "eng_hilo_same": ("eng", "🔁 Випала така ж карта <b>{new}</b> — перекидаємо.", "🔁 Выпала такая же карта <b>{new}</b> — перебрасываем."),
+#|    "eng_game_cash_done": ("eng", "💰 Забрано: <b>+{coins}</b> 🪙{capnote}", "💰 Забрано: <b>+{coins}</b> 🪙{capnote}"),
+#|    "eng_cap_note": ("eng", "\n(денний ліміт нагород з ігор: {cap} 🪙)", "\n(дневной лимит наград из игр: {cap} 🪙)"),
+#|    "eng_game_over": ("eng", "Гру завершено.", "Игра завершена."),
+#|    "eng_game_expired": ("eng", "Ця гра вже завершена.", "Эта игра уже завершена."),
+#|    # ── рівні, нагороди
+#|    "eng_levelup": ("eng", "⬆️ <b>Новий рівень {lvl}!</b> {title}\nБонус: +{coins} 🪙{extra}", "⬆️ <b>Новый уровень {lvl}!</b> {title}\nБонус: +{coins} 🪙{extra}"),
+#|    "eng_gain": ("eng", "+{coins} 🪙", "+{coins} 🪙"),
+#|    # ── квести
+#|    "eng_quests_title": ("eng", "📋 <b>Квести</b>\n", "📋 <b>Квесты</b>\n"),
+#|    "eng_quests_daily": ("eng", "\n<b>Щоденні</b> (оновлення о 00:00)", "\n<b>Ежедневные</b> (обновление в 00:00)"),
+#|    "eng_quests_weekly": ("eng", "\n<b>Тижневі</b>", "\n<b>Недельные</b>"),
+#|    "eng_quest_claim": ("eng", "🎁 Забрати: {name}", "🎁 Забрать: {name}"),
+#|    "eng_quest_done": ("eng", "Нагороду отримано: {lines}", "Награда получена: {lines}"),
+#|    "eng_quest_na": ("eng", "Квест ще не виконано або нагороду вже отримано", "Квест ещё не выполнен или награда уже получена"),
+#|    # ── ачівки, колекції, стрічка
+#|    "eng_ach_title": ("eng", "🏆 <b>Ачівки</b> ({n}/{total})\n", "🏆 <b>Ачивки</b> ({n}/{total})\n"),
+#|    "eng_ach_unlocked": ("eng", "🏆 <b>Ачівка розблокована!</b>\n{name}\n{desc}\nНагорода: {lines}", "🏆 <b>Ачивка разблокирована!</b>\n{name}\n{desc}\nНаграда: {lines}"),
+#|    "eng_coll_title": ("eng", "🗂 <b>Колекції</b>\nВипадають з лут-боксу. Повний сет дає бонус.\n", "🗂 <b>Коллекции</b>\nВыпадают из лут-бокса. Полный сет даёт бонус.\n"),
+#|    "eng_coll_done": ("eng", "🎉 Колекцію «{name}» зібрано! Бонус: {lines}", "🎉 Коллекция «{name}» собрана! Бонус: {lines}"),
+#|    "eng_feed_title": ("eng", "📺 <b>Стрічка дропів</b>\n", "📺 <b>Лента дропов</b>\n"),
+#|    "eng_feed_empty": ("eng", "Поки що тихо. Стань першим!", "Пока тихо. Стань первым!"),
+#|    "eng_feed_drop": ("eng", "{name} вибив(-ла) {emoji} {rarity} (+{coins} 🪙)", "{name} выбил(-а) {emoji} {rarity} (+{coins} 🪙)"),
+#|    "eng_feed_game": ("eng", "{name} виграв(-ла) у міні-грі +{coins} 🪙", "{name} выиграл(-а) в мини-игре +{coins} 🪙"),
+#|    "eng_feed_upg": ("eng", "{name} виграв(-ла) апгрейд: {item}", "{name} выиграл(-а) апгрейд: {item}"),
+#|    "eng_feed_ago": ("eng", "{n} хв тому", "{n} мин назад"),
+#|    "eng_anon": ("eng", "Гравець", "Игрок"),
+#|    # ── обмін монет
+#|    "eng_shop": ("eng", "🛒 <b>Обмін монет</b>\nУ тебе: {coins} 🪙\n\n• Промокод на знижку {p}% — {cost} 🪙\n• 🛡 Захист серії — {shield} 🪙", "🛒 <b>Обмен монет</b>\nУ тебя: {coins} 🪙\n\n• Промокод на скидку {p}% — {cost} 🪙\n• 🛡 Защита серии — {shield} 🪙"),
+#|    "eng_shop_promo": ("eng", "🏷 Промокод {p}% за {cost} 🪙", "🏷 Промокод {p}% за {cost} 🪙"),
+#|    "eng_shop_promo_ok": ("eng", "🏷 Готово! Промокод <code>{code}</code> на {p}% (діє {d} дн., одноразовий). Застосуй при оформленні.", "🏷 Готово! Промокод <code>{code}</code> на {p}% (действует {d} дн., одноразовый). Примени при оформлении."),
+#|    # ── промокоди-нагороди
+#|    "eng_promo_ask": ("eng", "Введи промокод:", "Введи промокод:"),
+#|    "eng_promo_bad": ("eng", "Промокод недійсний, прострочений або вичерпаний", "Промокод недействителен, просрочен или исчерпан"),
+#|    "eng_promo_used": ("eng", "Ти вже активував цей промокод", "Ты уже активировал этот промокод"),
+#|    "eng_promo_discount": ("eng", "Це промокод на знижку — введи його під час оформлення замовлення 🛒", "Это промокод на скидку — введи его при оформлении заказа 🛒"),
+#|    "eng_promo_ok": ("eng", "✅ Промокод активовано: {lines}", "✅ Промокод активирован: {lines}"),
+#|    # ── повторити замовлення
+#|    "eng_repeat": ("eng", "🔁 Повторити замовлення", "🔁 Повторить заказ"),
+#|    "eng_repeat_res": ("eng", "🔁 Додано в кошик: {ok}.{skipped}{changed}", "🔁 Добавлено в корзину: {ok}.{skipped}{changed}"),
+#|    "eng_repeat_skip": ("eng", "\n⚠️ Недоступно: {names}", "\n⚠️ Недоступно: {names}"),
+#|    "eng_repeat_price": ("eng", "\n💱 Нова ціна: {names}", "\n💱 Новая цена: {names}"),
+#|    "eng_copy_id": ("eng", "ID замовлення: <code>{id}</code> · Нік: <code>{nick}</code>", "ID заказа: <code>{id}</code> · Ник: <code>{nick}</code>"),
+#|    # ── тікети
+#|    "tk_title": ("tk", "🎫 <b>Підтримка</b>\nОбери тему звернення:", "🎫 <b>Поддержка</b>\nВыбери тему обращения:"),
+#|    "tk_subj_order": ("tk", "📦 Замовлення", "📦 Заказ"),
+#|    "tk_subj_pay": ("tk", "💳 Оплата", "💳 Оплата"),
+#|    "tk_subj_withdraw": ("tk", "📤 Вивід предмета", "📤 Вывод предмета"),
+#|    "tk_subj_other": ("tk", "💬 Інше", "💬 Другое"),
+#|    "tk_ask": ("tk", "Опиши проблему одним повідомленням. Ми вже підставили дані профілю й останнього замовлення.", "Опиши проблему одним сообщением. Мы уже подставили данные профиля и последнего заказа."),
+#|    "tk_created": ("tk", "✅ Тікет №{id} створено. Ми відповімо тут, у боті.", "✅ Тикет №{id} создан. Мы ответим здесь, в боте."),
+#|    "tk_reply_admin": ("tk", "💬 <b>Відповідь по тікету №{id}</b>\n\n{text}", "💬 <b>Ответ по тикету №{id}</b>\n\n{text}"),
+#|    "tk_btn_reply": ("tk", "✍️ Відповісти", "✍️ Ответить"),
+#|    "tk_ask_reply": ("tk", "Напиши відповідь по тікету №{id}:", "Напиши ответ по тикету №{id}:"),
+#|    "tk_sent": ("tk", "✅ Надіслано.", "✅ Отправлено."),
+#|    "tk_closed_user": ("tk", "✅ Тікет №{id} закрито. Дякуємо!", "✅ Тикет №{id} закрыт. Спасибо!"),
+#|    "tk_list": ("tk", "🎫 <b>Мої тікети</b>", "🎫 <b>Мои тикеты</b>"),
+#|    "tk_none": ("tk", "Звернень поки немає.", "Обращений пока нет."),
+#|    "tk_btn_list": ("tk", "📂 Мої тікети", "📂 Мои тикеты"),
+#|    "tk_status_open": ("tk", "🟡 відкрито", "🟡 открыт"),
+#|    "tk_status_answered": ("tk", "🟢 є відповідь", "🟢 есть ответ"),
+#|    "tk_status_closed": ("tk", "⚫ закрито", "⚫ закрыт"),
+#|    "tk_limit": ("tk", "Забагато відкритих тікетів. Дочекайся відповіді.", "Слишком много открытых тикетов. Дождись ответа."),
+#|}
+#|
+#|seed.DEFAULT_SETTINGS.update(SETTINGS)
+#|for _k in PUBLIC:
+#|    if _k not in seed.PUBLIC_SETTINGS:
+#|        seed.PUBLIC_SETTINGS.append(_k)
+#|for _k, _v in TEXTS.items():
+#|    seed.TEXTS.setdefault(_k, _v)
+#|@@END
+#|@@FILE shopbot/engage.py
+#|"""Ігровий шар (retention): внутрішня валюта, лут-бокс, міні-ігри, серії, рівні/XP, квести, ачівки, колекції,
+#|стрічка дропів, тікети підтримки та адмін-інструменти.
+#|
+#|Економіка ізольована від реальних грошей: монети 🪙, квитки 🎟, енергія ⚡ та XP. Єдина «точка виходу» в магазин —
+#|контрольовані промокоди-знижки (eng_coin_promo_* / eng_promo_percent) та предмети колекцій. Усі параметри — в налаштуваннях (eng_*).
+#|Мутації ресурсів — атомарні SQL-запити з умовами (CAS) + per-user asyncio.Lock проти подвійних кліків."""
+#|import asyncio
+#|import json
+#|import logging
+#|import math
+#|import random
+#|import string
+#|import time
+#|
+#|from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
+#|
+#|import config
+#|import db
+#|
+#|log = logging.getLogger("engage")
+#|rnd = random.SystemRandom()
+#|
+#|SCHEMA = """
+#|CREATE TABLE IF NOT EXISTS player_stats (
+#|    user_id INTEGER PRIMARY KEY, coins INTEGER DEFAULT 0, tickets INTEGER DEFAULT 0, energy INTEGER DEFAULT -1, energy_ts INTEGER DEFAULT 0,
+#|    xp INTEGER DEFAULT 0, level INTEGER DEFAULT 1, streak INTEGER DEFAULT 0, best_streak INTEGER DEFAULT 0, last_day INTEGER DEFAULT -1,
+#|    shields INTEGER DEFAULT 0, spin_ts INTEGER DEFAULT 0, spins_total INTEGER DEFAULT 0, games_played INTEGER DEFAULT 0,
+#|    rare_drops INTEGER DEFAULT 0, coins_earned INTEGER DEFAULT 0, boost_until INTEGER DEFAULT 0, gc_day INTEGER DEFAULT -1,
+#|    gc_coins INTEGER DEFAULT 0, created INTEGER
+#|);
+#|CREATE TABLE IF NOT EXISTS achievements (user_id INTEGER, key TEXT, ts INTEGER, PRIMARY KEY (user_id, key));
+#|CREATE TABLE IF NOT EXISTS quests (user_id INTEGER, key TEXT, period INTEGER, progress INTEGER DEFAULT 0, claimed INTEGER DEFAULT 0,
+#|    PRIMARY KEY (user_id, key, period));
+#|CREATE TABLE IF NOT EXISTS game_sessions (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, kind TEXT, state TEXT,
+#|    status TEXT DEFAULT 'active', ts INTEGER);
+#|CREATE TABLE IF NOT EXISTS feed (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, user_id INTEGER, kind TEXT, payload TEXT);
+#|CREATE TABLE IF NOT EXISTS collection_items (user_id INTEGER, item TEXT, qty INTEGER DEFAULT 0, PRIMARY KEY (user_id, item));
+#|CREATE TABLE IF NOT EXISTS collection_claims (user_id INTEGER, set_key TEXT, ts INTEGER, PRIMARY KEY (user_id, set_key));
+#|CREATE TABLE IF NOT EXISTS promo_redeems (user_id INTEGER, code TEXT, ts INTEGER, PRIMARY KEY (user_id, code));
+#|CREATE TABLE IF NOT EXISTS order_rewards (order_id INTEGER PRIMARY KEY, user_id INTEGER, coins INTEGER, xp INTEGER, revoked INTEGER DEFAULT 0);
+#|CREATE TABLE IF NOT EXISTS support_tickets (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, subject TEXT, order_id INTEGER DEFAULT 0,
+#|    status TEXT DEFAULT 'open', created INTEGER, updated INTEGER);
+#|CREATE TABLE IF NOT EXISTS ticket_msgs (id INTEGER PRIMARY KEY AUTOINCREMENT, ticket_id INTEGER, from_admin INTEGER, text TEXT, ts INTEGER);
+#|CREATE TABLE IF NOT EXISTS audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, admin_id INTEGER, action TEXT, target TEXT, details TEXT);
+#|CREATE INDEX IF NOT EXISTS idx_feed_id ON feed(id);
+#|CREATE INDEX IF NOT EXISTS idx_tickets_user ON support_tickets(user_id, status);
+#|"""
+#|
+#|
+#|async def migrate():
+#|    """Безпечні міграції: нові таблиці — CREATE IF NOT EXISTS, нові колонки — через PRAGMA table_info + ALTER TABLE."""
+#|    await db._db.executescript(SCHEMA)
+#|    await db._db.commit()
+#|    for table, col, ddl in (("promos", "expires", "INTEGER DEFAULT 0"), ("promos", "first_only", "INTEGER DEFAULT 0"),
+#|                            ("promos", "category", "TEXT DEFAULT ''"), ("promos", "reward_kind", "TEXT DEFAULT ''"),
+#|                            ("promos", "reward_value", "REAL DEFAULT 0")):
+#|        cols = {r["name"] for r in await db.fetchall(f"PRAGMA table_info({table})")}
+#|        if col not in cols:
+#|            await db._db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+#|    await db._db.commit()
+#|
+#|
+#|# ───────────── утиліти ─────────────
+#|def L(lang, uk, ru):
+#|    return ru if lang == "ru" else uk
+#|
+#|
+#|def num(s: dict, key: str, default: float = 0.0) -> float:
+#|    try:
+#|        return float(s.get(key, default))
+#|    except (TypeError, ValueError):
+#|        return float(default)
+#|
+#|
+#|def bar(cur, tgt, n=8) -> str:
+#|    k = 0 if tgt <= 0 else max(0, min(n, int(n * cur / tgt)))
+#|    return "▰" * k + "▱" * (n - k)
+#|
+#|
+#|_locks: dict[int, asyncio.Lock] = {}
+#|_rl: dict[tuple, float] = {}
+#|
+#|
+#|def ulock(uid: int) -> asyncio.Lock:
+#|    return _locks.setdefault(uid, asyncio.Lock())
+#|
+#|
+#|def rl(uid: int, key: str, secs: float = 0.8) -> bool:
+#|    """Антиспам: True, якщо дію можна виконати (з моменту попередньої минуло ≥ secs)."""
+#|    t = time.monotonic()
+#|    if len(_rl) > 5000:
+#|        for k in [k for k, v in _rl.items() if t - v > 60]:
+#|            _rl.pop(k, None)
+#|    if t - _rl.get((uid, key), 0) < secs:
+#|        return False
+#|    _rl[(uid, key)] = t
+#|    return True
+#|
+#|
+#|async def safe_send(bot, uid: int, text: str, **kw) -> str:
+#|    """Відправка з обробкою Forbidden / BadRequest / RetryAfter. Повертає ok | blocked | error."""
+#|    for _ in range(2):
+#|        try:
+#|            await bot.send_message(uid, text, **kw)
+#|            return "ok"
+#|        except TelegramRetryAfter as e:
+#|            await asyncio.sleep(float(e.retry_after) + 0.5)
+#|        except TelegramForbiddenError:
+#|            return "blocked"
+#|        except TelegramBadRequest as e:
+#|            log.warning("safe_send BadRequest %s: %s", uid, e)
+#|            return "error"
+#|        except Exception as e:
+#|            log.warning("safe_send error %s: %s", uid, e)
+#|            return "error"
+#|    return "error"
+#|
+#|
+#|def day_idx(tz: float, ts: float | None = None) -> int:
+#|    return int(((ts if ts is not None else time.time()) + tz * 3600) // 86400)
+#|
+#|
+#|def week_idx(d: int) -> int:
+#|    return (d + 3) // 7          # тиждень починається з понеділка (1970-01-01 — четвер)
+#|
+#|
+#|async def audit(admin_id, action, target="", details=""):
+#|    await db.execute("INSERT INTO audit_log(ts,admin_id,action,target,details) VALUES(?,?,?,?,?)",
+#|                     (db.now(), admin_id, action, str(target), str(details)[:400]))
+#|
+#|
+#|# ───────────── рівні, звання, івенти ─────────────
+#|TITLES = [(1, "Новачок", "Новичок"), (3, "Шукач", "Искатель"), (6, "Колекціонер", "Коллекционер"),
+#|          (10, "Майстер", "Мастер"), (15, "Легенда", "Легенда")]
+#|
+#|
+#|def level_for(xp: int) -> int:
+#|    return int(math.sqrt(max(0, xp) / 50.0)) + 1
+#|
+#|
+#|def xp_for(level: int) -> int:
+#|    return 50 * (level - 1) ** 2
+#|
+#|
+#|def title_for(level: int, lang: str) -> str:
+#|    t = TITLES[0]
+#|    for row in TITLES:
+#|        if level >= row[0]:
+#|            t = row
+#|    return L(lang, t[1], t[2])
+#|
+#|
+#|def event_info(s: dict, ts: float | None = None) -> dict | None:
+#|    """Активний івент або «щасливі години»: множник XP та бонус удачі. None — немає."""
+#|    ts = ts if ts is not None else time.time()
+#|    until = int(num(s, "eng_event_until", 0))
+#|    ev_on = s.get("eng_event_on") == "1" and (until == 0 or ts < until)
+#|    f, t = int(num(s, "eng_lucky_from", 0)) % 24, int(num(s, "eng_lucky_to", 0)) % 24
+#|    hour = int(((ts + num(s, "eng_tz", 2) * 3600) // 3600) % 24)
+#|    lucky = f != t and ((f < t and f <= hour < t) or (f > t and (hour >= f or hour < t)))
+#|    if not (ev_on or lucky):
+#|        return None
+#|    return {"name": (s.get("eng_event_name") or "").strip() if ev_on else "", "lucky": lucky and not ev_on,
+#|            "xp": max(1.0, num(s, "eng_event_xp", 1.5)), "luck": max(0.0, num(s, "eng_event_luck", 0.5))}
+#|
+#|
+#|def event_name(ev: dict, lang: str) -> str:
+#|    return ev["name"] or ("🍀 " + L(lang, "Щасливі години", "Счастливые часы"))
+#|
+#|
+#|# ───────────── гравець та ресурси ─────────────
+#|async def player(uid: int) -> dict:
+#|    p = await db.fetchone("SELECT * FROM player_stats WHERE user_id=?", (uid,))
+#|    if not p:
+#|        await db.execute("INSERT OR IGNORE INTO player_stats(user_id, created, energy_ts) VALUES(?,?,?)", (uid, db.now(), db.now()))
+#|        p = await db.fetchone("SELECT * FROM player_stats WHERE user_id=?", (uid,))
+#|    s = await db.settings()
+#|    emax = max(1, int(num(s, "eng_energy_max", 5)))
+#|    t = db.now()
+#|    if p["energy"] < 0:
+#|        await db.execute("UPDATE player_stats SET energy=?, energy_ts=? WHERE user_id=? AND energy<0", (emax, t, uid))
+#|        p["energy"], p["energy_ts"] = emax, t
+#|    reg = max(60, int(num(s, "eng_energy_regen_min", 30)) * 60)
+#|    if p["energy"] < emax:
+#|        gained = (t - p["energy_ts"]) // reg
+#|        if gained > 0:
+#|            ne = min(emax, p["energy"] + gained)
+#|            nts = t if ne >= emax else p["energy_ts"] + gained * reg
+#|            if await db.execute_rc("UPDATE player_stats SET energy=?, energy_ts=? WHERE user_id=? AND energy=?",
+#|                                   (ne, nts, uid, p["energy"])) == 1:
+#|                p["energy"], p["energy_ts"] = ne, nts
+#|    p["emax"] = emax
+#|    p["energy_next_min"] = 0 if p["energy"] >= emax else max(1, int((reg - (t - p["energy_ts"]) % reg) // 60) + 1)
+#|    return p
+#|
+#|
+#|async def add(uid: int, coins=0, tickets=0, energy=0):
+#|    """Нарахування ресурсів (атомарно). Енергія не перевищує максимум."""
+#|    s = await db.settings()
+#|    emax = max(1, int(num(s, "eng_energy_max", 5)))
+#|    await db.execute(
+#|        "UPDATE player_stats SET coins=coins+?, tickets=tickets+?, energy=MIN(energy+?, MAX(energy, ?)), "
+#|        "coins_earned=coins_earned+? WHERE user_id=?", (coins, tickets, energy, emax, max(0, coins), uid))
+#|
+#|
+#|async def spend(uid: int, coins=0, tickets=0, energy=0) -> bool:
+#|    """Списання лише якщо вистачає ВСІХ ресурсів — одним атомарним запитом."""
+#|    s = await db.settings()
+#|    emax = max(1, int(num(s, "eng_energy_max", 5)))
+#|    await player(uid)
+#|    n = await db.execute_rc(
+#|        "UPDATE player_stats SET coins=coins-?, tickets=tickets-?, energy=energy-?, "
+#|        "energy_ts=CASE WHEN energy>=? THEN ? ELSE energy_ts END "
+#|        "WHERE user_id=? AND coins>=? AND tickets>=? AND energy>=?",
+#|        (coins, tickets, energy, emax, db.now(), uid, coins, tickets, energy))
+#|    return n == 1
+#|
+#|
+#|def fmt_rewards(lang: str, r: dict) -> str:
+#|    parts = []
+#|    if r.get("coins"):
+#|        parts.append(f"+{r['coins']} 🪙")
+#|    if r.get("tickets"):
+#|        parts.append(f"+{r['tickets']} 🎟")
+#|    if r.get("energy"):
+#|        parts.append(f"+{r['energy']} ⚡")
+#|    if r.get("xp"):
+#|        parts.append(f"+{r['xp']} XP")
+#|    return " · ".join(parts) or "—"
+#|
+#|
+#|async def give(bot, uid: int, r: dict, source: str = "") -> dict:
+#|    """Видати набір нагород {coins,tickets,energy,xp}. XP множиться на бусти/івент, тому повертається фактичне значення."""
+#|    out = dict(r)
+#|    if r.get("coins") or r.get("tickets") or r.get("energy"):
+#|        await player(uid)
+#|        await add(uid, coins=int(r.get("coins", 0)), tickets=int(r.get("tickets", 0)), energy=int(r.get("energy", 0)))
+#|    if r.get("xp"):
+#|        out["xp"] = await grant_xp(bot, uid, int(r["xp"]))
+#|    return out
+#|
+#|
+#|async def grant_xp(bot, uid: int, amount: int) -> int:
+#|    """Нараховує XP з урахуванням eng_xp_mult, івенту та буста; піднімає рівень і видає бонус за рівень."""
+#|    s = await db.settings()
+#|    p = await player(uid)
+#|    mult = max(0.0, num(s, "eng_xp_mult", 1))
+#|    ev = event_info(s)
+#|    if ev:
+#|        mult *= ev["xp"]
+#|    if p["boost_until"] > db.now():
+#|        mult *= 1.5
+#|    gain = max(1, int(round(amount * mult)))
+#|    await db.execute("UPDATE player_stats SET xp=xp+? WHERE user_id=?", (gain, uid))
+#|    p = await db.fetchone("SELECT xp, level FROM player_stats WHERE user_id=?", (uid,))
+#|    new_lvl = level_for(p["xp"])
+#|    if new_lvl > p["level"] and await db.execute_rc("UPDATE player_stats SET level=? WHERE user_id=? AND level<?", (new_lvl, uid, new_lvl)) == 1:
+#|        for lvl in range(p["level"] + 1, new_lvl + 1):
+#|            bonus_c = 25 * lvl
+#|            extra_t = 1 if lvl % 5 == 0 else 0
+#|            await add(uid, coins=bonus_c, tickets=extra_t)
+#|            if bot:
+#|                u = await db.get_user(uid) or {}
+#|                lang = u.get("lang", "uk")
+#|                await safe_send(bot, uid, await db.t("eng_levelup", lang, lvl=lvl, title=title_for(lvl, lang), coins=bonus_c,
+#|                                                     extra=f" · +{extra_t} 🎟" if extra_t else ""))
+#|    return gain
+#|
+#|
+#|# ───────────── лут-бокс ─────────────
+#|RARITIES = ["common", "rare", "epic", "legendary", "mythic"]
+#|R_EMOJI = {"common": "⚪", "rare": "🔵", "epic": "🟣", "legendary": "🟡", "mythic": "🔴"}
+#|R_NAME = {"common": ("Common", "Common"), "rare": ("Rare", "Rare"), "epic": ("Epic", "Epic"),
+#|          "legendary": ("Legendary", "Legendary"), "mythic": ("Mythic", "Mythic")}
+#|LOOT = {
+#|    "common": dict(coins=(5, 15), xp=5),
+#|    "rare": dict(coins=(20, 40), xp=12, energy=1),
+#|    "epic": dict(coins=(50, 90), xp=25, tickets=1),
+#|    "legendary": dict(coins=(120, 200), xp=50, tickets=2, promo=0.35),
+#|    "mythic": dict(coins=(300, 500), xp=100, tickets=3, promo=1.0),
+#|}
+#|DEFAULT_WEIGHTS = {"common": 55, "rare": 26, "epic": 12, "legendary": 6, "mythic": 1}
+#|COLLECTIONS = {
+#|    "adopt": {"name": ("Adopt Me", "Adopt Me"), "bonus": dict(coins=200, tickets=3),
+#|              "items": [("egg", "🥚", "Яйце", "Яйцо"), ("cat", "🐱", "Кіт", "Кот"), ("dog", "🐶", "Пес", "Пёс"),
+#|                        ("unicorn", "🦄", "Єдиноріг", "Единорог"), ("dragon", "🐉", "Дракон", "Дракон")]},
+#|    "mm2": {"name": ("MM2", "MM2"), "bonus": dict(coins=200, tickets=3),
+#|            "items": [("knife", "🔪", "Ніж", "Нож"), ("gun", "🔫", "Пістолет", "Пистолет"), ("blade", "🗡", "Клинок", "Клинок"),
+#|                      ("skull", "💀", "Череп", "Череп"), ("pumpkin", "🎃", "Гарбуз", "Тыква")]},
+#|}
+#|_POOL = {"common": (0, 1), "rare": (1, 2), "epic": (2, 3), "legendary": (3, 4), "mythic": (4,)}
+#|
+#|
+#|def weights(s: dict, luck: float = 0.0) -> list[float]:
+#|    try:
+#|        w = json.loads(s.get("eng_loot_weights") or "{}")
+#|        if not isinstance(w, dict):
+#|            raise ValueError
+#|    except ValueError:
+#|        w = {}
+#|    out = []
+#|    for r in RARITIES:
+#|        v = max(0.0, float(w.get(r, DEFAULT_WEIGHTS[r]) or 0))
+#|        if r in ("epic", "legendary", "mythic"):
+#|            v *= 1 + luck
+#|        out.append(v)
+#|    return out if sum(out) > 0 else [DEFAULT_WEIGHTS[r] for r in RARITIES]
+#|
+#|
+#|async def spin_status(uid: int) -> dict:
+#|    s = await db.settings()
+#|    p = await player(uid)
+#|    cd = int(max(0.0, num(s, "eng_spin_cd_h", 24)) * 3600)
+#|    left = max(0, p["spin_ts"] + cd - db.now())
+#|    return {"ready": left == 0, "left": left, "cost": max(1, int(num(s, "eng_spin_ticket_cost", 1))), "tickets": p["tickets"]}
+#|
+#|
+#|async def create_promo(percent: float, days: float, kind: str = "", value: float = 0, uses: int = 1, prefix: str = "LUCK",
+#|                       first_only: int = 0, category: str = "") -> str:
+#|    code = prefix + "".join(rnd.choices(string.ascii_uppercase + string.digits, k=6))
+#|    await db.save_promo({"code": code, "percent": percent, "fixed": 0, "uses_left": uses, "min_total": 0, "active": 1,
+#|                         "expires": int(db.now() + days * 86400) if days else 0, "reward_kind": kind, "reward_value": value,
+#|                         "first_only": first_only, "category": category})
+#|    return code
+#|
+#|
+#|async def spin(bot, user: dict, paid: bool = False):
+#|    """Крутка лут-боксу. Безкоштовна — раз на eng_spin_cd_h годин (CAS по spin_ts), платна — за квитки.
+#|    Повертає (результат, None) або (дані, ключ_помилки): wait | tickets."""
+#|    uid = user["id"]
+#|    async with ulock(uid):
+#|        s = await db.settings()
+#|        await player(uid)
+#|        t = db.now()
+#|        if paid:
+#|            cost = max(1, int(num(s, "eng_spin_ticket_cost", 1)))
+#|            if not await spend(uid, tickets=cost):
+#|                return None, "tickets"
+#|        else:
+#|            cd = int(max(0.0, num(s, "eng_spin_cd_h", 24)) * 3600)
+#|            if await db.execute_rc("UPDATE player_stats SET spin_ts=? WHERE user_id=? AND spin_ts<=?", (t, uid, t - cd)) != 1:
+#|                return await spin_status(uid), "wait"
+#|        ev = event_info(s)
+#|        luck = ev["luck"] if ev else 0.0
+#|        rar = rnd.choices(RARITIES, weights=weights(s, luck))[0]
+#|        cfg = LOOT[rar]
+#|        coins = int(round(rnd.randint(*cfg["coins"]) * max(0.0, num(s, "eng_coin_mult", 1))))
+#|        res = {"rarity": rar, "coins": coins, "tickets": cfg.get("tickets", 0), "energy": cfg.get("energy", 0),
+#|               "xp": 0, "promo": None, "boost": False, "coll": None, "set_done": None}
+#|        await add(uid, coins=coins, tickets=res["tickets"], energy=res["energy"])
+#|        await db.execute("UPDATE player_stats SET spins_total=spins_total+1, rare_drops=rare_drops+? WHERE user_id=?",
+#|                         (1 if rar in ("legendary", "mythic") else 0, uid))
+#|        if cfg.get("promo") and rnd.random() < cfg["promo"]:
+#|            pct, days = num(s, "eng_promo_percent", 3), num(s, "eng_promo_days", 7)
+#|            if pct > 0:
+#|                res["promo"] = {"code": await create_promo(pct, days), "percent": pct, "days": int(days)}
+#|        if rar in ("epic", "legendary", "mythic") and rnd.random() < 0.3:
+#|            await db.execute("UPDATE player_stats SET boost_until=MAX(boost_until, ?)+3600 WHERE user_id=?", (t, uid))
+#|            res["boost"] = True
+#|        if rnd.random() < 0.3:
+#|            res["coll"], res["set_done"] = await _collect(bot, uid, rar)
+#|        res["xp"] = await grant_xp(bot, uid, cfg["xp"])
+#|    await progress(uid, "spin")
+#|    if rar in ("epic", "legendary", "mythic"):
+#|        await feed_add(uid, "drop", {"rarity": rar, "coins": coins})
+#|    await check_achievements(bot, uid)
+#|    return res, None
+#|
+#|
+#|async def _collect(bot, uid: int, rar: str):
+#|    set_key = rnd.choice(list(COLLECTIONS))
+#|    items = COLLECTIONS[set_key]["items"]
+#|    idx = rnd.choice(_POOL[rar])
+#|    item = items[idx]
+#|    key = f"{set_key}:{item[0]}"
+#|    await db.execute("INSERT INTO collection_items(user_id,item,qty) VALUES(?,?,1) ON CONFLICT(user_id,item) DO UPDATE SET qty=qty+1", (uid, key))
+#|    have = await db.fetchone("SELECT COUNT(*) n FROM collection_items WHERE user_id=? AND item LIKE ? AND qty>0", (uid, set_key + ":%"))
+#|    info = {"set": set_key, "emoji": item[1], "name_uk": item[2], "name_ru": item[3], "have": have["n"], "total": len(items)}
+#|    done = None
+#|    if have["n"] >= len(items) and await db.execute_rc("INSERT OR IGNORE INTO collection_claims(user_id,set_key,ts) VALUES(?,?,?)",
+#|                                                       (uid, set_key, db.now())) == 1:
+#|        bonus = COLLECTIONS[set_key]["bonus"]
+#|        await add(uid, coins=bonus.get("coins", 0), tickets=bonus.get("tickets", 0))
+#|        done = {"set": set_key, "bonus": bonus}
+#|    return info, done
+#|
+#|
+#|async def collections(uid: int) -> list[dict]:
+#|    rows = {r["item"]: r["qty"] for r in await db.fetchall("SELECT item, qty FROM collection_items WHERE user_id=?", (uid,))}
+#|    claimed = {r["set_key"] for r in await db.fetchall("SELECT set_key FROM collection_claims WHERE user_id=?", (uid,))}
+#|    out = []
+#|    for key, c in COLLECTIONS.items():
+#|        items = [{"emoji": i[1], "name_uk": i[2], "name_ru": i[3], "qty": rows.get(f"{key}:{i[0]}", 0)} for i in c["items"]]
+#|        out.append({"key": key, "name": c["name"], "items": items, "have": sum(1 for i in items if i["qty"] > 0),
+#|                    "total": len(items), "claimed": key in claimed, "bonus": c["bonus"]})
+#|    return out
+#|
+#|
+#|# ───────────── серія візитів ─────────────
+#|MILESTONES = {7: dict(coins=100, tickets=2), 14: dict(coins=250, tickets=3, energy=5), 30: dict(coins=600, tickets=5)}
+#|
+#|
+#|async def checkin(bot, user: dict):
+#|    """Щоденна відмітка: серія, автозахист щитами, великі нагороди на 7/14/30-й день. Повертає (результат, помилка)."""
+#|    uid = user["id"]
+#|    async with ulock(uid):
+#|        s = await db.settings()
+#|        tz = num(s, "eng_tz", 2)
+#|        today = day_idx(tz)
+#|        p = await player(uid)
+#|        last = p["last_day"]
+#|        if last == today:
+#|            return None, "done"
+#|        saved = 0
+#|        lost = False
+#|        if last < 0 or last == today - 1:
+#|            streak = p["streak"] + 1 if last >= 0 else 1
+#|        else:
+#|            gap = today - last - 1
+#|            if gap <= p["shields"]:
+#|                saved, streak = gap, p["streak"] + 1
+#|            else:
+#|                streak, lost = 1, p["streak"] > 1
+#|        if await db.execute_rc(
+#|                "UPDATE player_stats SET last_day=?, streak=?, best_streak=MAX(best_streak,?), shields=shields-? "
+#|                "WHERE user_id=? AND last_day<?", (today, streak, streak, saved, uid, today)) != 1:
+#|            return None, "done"
+#|        base = int(round((num(s, "eng_checkin_coins", 10) + min(streak, 10) * 2) * max(0.0, num(s, "eng_coin_mult", 1))))
+#|        reward = {"coins": base, "xp": 10}
+#|        key = streak if streak in MILESTONES else (30 if streak > 30 and streak % 30 == 0 else None)
+#|        milestone = None
+#|        if key:
+#|            milestone = key
+#|            for k, v in MILESTONES[key].items():
+#|                reward[k] = reward.get(k, 0) + v
+#|        reward = await give(bot, uid, reward)
+#|    await progress(uid, "checkin")
+#|    await check_achievements(bot, uid)
+#|    return {"streak": streak, "reward": reward, "saved": saved, "lost": lost, "milestone": milestone}, None
+#|
+#|
+#|async def buy_shield(uid: int):
+#|    s = await db.settings()
+#|    cost, mx = int(num(s, "eng_shield_cost", 80)), int(num(s, "eng_shield_max", 3))
+#|    await player(uid)
+#|    n = await db.execute_rc("UPDATE player_stats SET coins=coins-?, shields=shields+1 WHERE user_id=? AND coins>=? AND shields<?",
+#|                            (cost, uid, cost, mx))
+#|    if n == 1:
+#|        p = await db.fetchone("SELECT shields FROM player_stats WHERE user_id=?", (uid,))
+#|        return {"shields": p["shields"], "cost": cost}, None
+#|    p = await db.fetchone("SELECT shields FROM player_stats WHERE user_id=?", (uid,))
+#|    return {"max": mx, "cost": cost}, ("max" if p["shields"] >= mx else "coins")
+#|
+#|
+#|async def buy_promo(uid: int):
+#|    """Конверсія монет у реальну знижку (контрольований вихід: вартість і % задає власник)."""
+#|    s = await db.settings()
+#|    cost, pct, days = int(num(s, "eng_coin_promo_cost", 300)), num(s, "eng_coin_promo_percent", 5), num(s, "eng_promo_days", 7)
+#|    if pct <= 0 or not await spend(uid, coins=cost):
+#|        return None, "coins"
+#|    code = await create_promo(pct, days, prefix="CN")
+#|    return {"code": code, "percent": pct, "days": int(days), "cost": cost}, None
+#|
+#|
+#|# ───────────── квести ─────────────
+#|QUESTS = [
+#|    dict(key="d_visit", period="d", kind="visit", target=1, r=dict(coins=5, xp=5), uk="Зайти в ігровий центр", ru="Зайти в игровой центр"),
+#|    dict(key="d_checkin", period="d", kind="checkin", target=1, r=dict(coins=8, xp=5), uk="Відмітитися сьогодні", ru="Отметиться сегодня"),
+#|    dict(key="d_spin", period="d", kind="spin", target=1, r=dict(coins=10, xp=10), uk="Відкрити лут-бокс", ru="Открыть лут-бокс"),
+#|    dict(key="d_games", period="d", kind="game", target=2, r=dict(coins=15, energy=1, xp=10), uk="Зіграти 2 раунди міні-ігор", ru="Сыграть 2 раунда мини-игр"),
+#|    dict(key="w_checkin", period="w", kind="checkin", target=5, r=dict(coins=60, tickets=1, xp=30), uk="Відмітитися 5 днів цього тижня", ru="Отметиться 5 дней на этой неделе"),
+#|    dict(key="w_games", period="w", kind="game", target=10, r=dict(coins=80, tickets=1, xp=40), uk="Зіграти 10 раундів за тиждень", ru="Сыграть 10 раундов за неделю"),
+#|    dict(key="w_spin", period="w", kind="spin", target=5, r=dict(coins=60, tickets=1, xp=30), uk="Відкрити 5 лут-боксів", ru="Открыть 5 лут-боксов"),
+#|    dict(key="w_promo", period="w", kind="promo", target=1, r=dict(coins=40, xp=20), uk="Активувати промокод", ru="Активировать промокод"),
+#|    dict(key="w_order", period="w", kind="order", target=1, r=dict(coins=120, tickets=2, xp=60), uk="Оформити замовлення", ru="Оформить заказ"),
+#|    dict(key="w_upgrade", period="w", kind="upgrade", target=1, r=dict(coins=100, tickets=1, xp=50), uk="Зробити апгрейд", ru="Сделать апгрейд"),
+#|    dict(key="w_invite", period="w", kind="invite", target=1, r=dict(coins=100, tickets=1, xp=40), uk="Запросити друга", ru="Пригласить друга"),
+#|]
+#|QUEST_BY_KEY = {q["key"]: q for q in QUESTS}
+#|
+#|
+#|async def _period(q: dict) -> int:
+#|    tz = num(await db.settings(), "eng_tz", 2)
+#|    d = day_idx(tz)
+#|    return d if q["period"] == "d" else week_idx(d)
+#|
+#|
+#|async def progress(uid: int, kind: str, n: int = 1):
+#|    """Прогрес квестів за подією (visit/checkin/spin/game/promo/order/upgrade/invite). Не перевищує target."""
+#|    try:
+#|        for q in QUESTS:
+#|            if q["kind"] != kind:
+#|                continue
+#|            per = await _period(q)
+#|            await db.execute(
+#|                "INSERT INTO quests(user_id,key,period,progress) VALUES(?,?,?,?) "
+#|                "ON CONFLICT(user_id,key,period) DO UPDATE SET progress=MIN(?, progress+?) WHERE claimed=0",
+#|                (uid, q["key"], per, min(n, q["target"]), q["target"], n))
+#|    except Exception as e:
+#|        log.warning("progress failed: %s", e)
+#|
+#|
+#|async def quests_state(uid: int, lang: str) -> list[dict]:
+#|    out = []
+#|    for q in QUESTS:
+#|        per = await _period(q)
+#|        r = await db.fetchone("SELECT progress, claimed FROM quests WHERE user_id=? AND key=? AND period=?", (uid, q["key"], per))
+#|        out.append({"key": q["key"], "period": q["period"], "name": L(lang, q["uk"], q["ru"]), "target": q["target"],
+#|                    "progress": min(q["target"], (r or {}).get("progress", 0)), "claimed": bool((r or {}).get("claimed", 0)),
+#|                    "reward": fmt_rewards(lang, q["r"])})
+#|    return out
+#|
+#|
+#|async def claim_quest(bot, uid: int, key: str):
+#|    q = QUEST_BY_KEY.get(key)
+#|    if not q:
+#|        return None, "na"
+#|    per = await _period(q)
+#|    async with ulock(uid):
+#|        n = await db.execute_rc("UPDATE quests SET claimed=1 WHERE user_id=? AND key=? AND period=? AND claimed=0 AND progress>=?",
+#|                                (uid, key, per, q["target"]))
+#|        if n != 1:
+#|            return None, "na"
+#|        rew = dict(q["r"])
+#|        rew["coins"] = int(round(rew.get("coins", 0) * max(0.0, num(await db.settings(), "eng_coin_mult", 1))))
+#|        rew = await give(bot, uid, rew)
+#|    await check_achievements(bot, uid)
+#|    return rew, None
+#|
+#|
+#|# ───────────── ачівки ─────────────
+#|ACHS = [
+#|    dict(key="first_spin", m="spins", t=1, r=dict(coins=20), uk=("Перший крок", "Відкрий перший лут-бокс"), ru=("Первый шаг", "Открой первый лут-бокс")),
+#|    dict(key="buyer", m="orders", t=1, r=dict(coins=50, tickets=1), uk=("Перша покупка", "Оформи першу покупку"), ru=("Первая покупка", "Оформи первую покупку")),
+#|    dict(key="streak7", m="best_streak", t=7, r=dict(coins=50, tickets=2), uk=("7 днів у грі", "Серія візитів 7 днів"), ru=("7 дней в игре", "Серия визитов 7 дней")),
+#|    dict(key="streak30", m="best_streak", t=30, r=dict(coins=300, tickets=5), uk=("Незламний", "Серія візитів 30 днів"), ru=("Несокрушимый", "Серия визитов 30 дней")),
+#|    dict(key="rare_hunter", m="rare_drops", t=3, r=dict(coins=100, tickets=2), uk=("Мисливець за рідкістю", "Вибий 3 Legendary/Mythic"), ru=("Охотник за редкостью", "Выбей 3 Legendary/Mythic")),
+#|    dict(key="gamer", m="games", t=25, r=dict(coins=80, energy=2), uk=("Ігроман", "Зіграй 25 раундів міні-ігор"), ru=("Игроман", "Сыграй 25 раундов мини-игр")),
+#|    dict(key="upg_master", m="upgrades", t=5, r=dict(coins=120, tickets=2), uk=("Майстер апгрейдів", "Зроби 5 апгрейдів"), ru=("Мастер апгрейдов", "Сделай 5 апгрейдов")),
+#|    dict(key="upg_win", m="upg_wins", t=1, r=dict(coins=60, tickets=1), uk=("Щасливчик", "Виграй апгрейд"), ru=("Счастливчик", "Выиграй апгрейд")),
+#|    dict(key="ambassador", m="ref_buyers", t=3, r=dict(coins=200, tickets=3), uk=("Амбасадор", "3 друзі зробили покупку"), ru=("Амбассадор", "3 друга сделали покупку")),
+#|    dict(key="collector", m="coll", t=5, r=dict(coins=100, tickets=2), uk=("Колекціонер", "Збери 5 різних предметів колекцій"), ru=("Коллекционер", "Собери 5 разных предметов коллекций")),
+#|    dict(key="tycoon", m="coins_earned", t=2000, r=dict(coins=150, tickets=2), uk=("Багатій", "Заробіть 2000 монет"), ru=("Богач", "Заработай 2000 монет")),
+#|    dict(key="level5", m="level", t=5, r=dict(coins=100, tickets=2), uk=("Рівень 5", "Досягни 5 рівня"), ru=("Уровень 5", "Достигни 5 уровня")),
+#|]
+#|
+#|
+#|async def metrics(uid: int) -> dict:
+#|    p = await player(uid)
+#|    u = await db.get_user(uid) or {}
+#|    up = await db.fetchone("SELECT COUNT(*) n, COALESCE(SUM(win),0) w FROM upgrades WHERE user_id=?", (uid,)) or {"n": 0, "w": 0}
+#|    rb = await db.fetchone("SELECT COUNT(*) n FROM users WHERE ref_by=? AND COALESCE(ref_rewarded,0)=1", (uid,))
+#|    cl = await db.fetchone("SELECT COUNT(*) n FROM collection_items WHERE user_id=? AND qty>0", (uid,))
+#|    return {"spins": p["spins_total"], "orders": int(u.get("orders_count") or 0), "best_streak": p["best_streak"], "rare_drops": p["rare_drops"],
+#|            "games": p["games_played"], "upgrades": up["n"], "upg_wins": int(up["w"]), "ref_buyers": rb["n"], "coll": cl["n"],
+#|            "coins_earned": p["coins_earned"], "level": p["level"]}
+#|
+#|
+#|async def check_achievements(bot, uid: int) -> list[str]:
+#|    """Розблоковує виконані ачівки (атомарно, один раз), видає нагороду й надсилає сповіщення."""
+#|    got = []
+#|    try:
+#|        m = await metrics(uid)
+#|        have = {r["key"] for r in await db.fetchall("SELECT key FROM achievements WHERE user_id=?", (uid,))}
+#|        for a in ACHS:
+#|            if a["key"] in have or m.get(a["m"], 0) < a["t"]:
+#|                continue
+#|            if await db.execute_rc("INSERT OR IGNORE INTO achievements(user_id,key,ts) VALUES(?,?,?)", (uid, a["key"], db.now())) != 1:
+#|                continue
+#|            got.append(a["key"])
+#|            await add(uid, coins=a["r"].get("coins", 0), tickets=a["r"].get("tickets", 0), energy=a["r"].get("energy", 0))
+#|            if bot:
+#|                u = await db.get_user(uid) or {}
+#|                lang = u.get("lang", "uk")
+#|                nm, ds = a[lang if lang == "ru" else "uk"]
+#|                await safe_send(bot, uid, await db.t("eng_ach_unlocked", lang, name=f"<b>{nm}</b>", desc=ds, lines=fmt_rewards(lang, a["r"])))
+#|    except Exception as e:
+#|        log.warning("check_achievements failed: %s", e)
+#|    return got
+#|
+#|
+#|async def achievements_state(uid: int, lang: str) -> list[dict]:
+#|    m = await metrics(uid)
+#|    have = {r["key"] for r in await db.fetchall("SELECT key FROM achievements WHERE user_id=?", (uid,))}
+#|    out = []
+#|    for a in ACHS:
+#|        nm, ds = a["ru"] if lang == "ru" else a["uk"]
+#|        out.append({"key": a["key"], "name": nm, "desc": ds, "progress": min(a["t"], m.get(a["m"], 0)), "target": a["t"],
+#|                    "done": a["key"] in have, "reward": fmt_rewards(lang, a["r"])})
+#|    return out
+#|
+#|
+#|# ───────────── стрічка дропів ─────────────
+#|async def feed_add(uid: int, kind: str, payload: dict):
+#|    s = await db.settings()
+#|    if s.get("eng_feed_on") != "1":
+#|        return
+#|    await db.execute("INSERT INTO feed(ts,user_id,kind,payload) VALUES(?,?,?,?)", (db.now(), uid, kind, json.dumps(payload, ensure_ascii=False)))
+#|    await db.execute("DELETE FROM feed WHERE id < (SELECT MAX(id) FROM feed) - 300")
+#|
+#|
+#|async def feed_list(lang: str, limit: int = 8) -> list[str]:
+#|    s = await db.settings()
+#|    if s.get("eng_feed_on") != "1":
+#|        return []
+#|    mode = s.get("eng_feed_names", "mask")
+#|    rows = await db.fetchall("SELECT f.ts, f.kind, f.payload, u.first_name FROM feed f LEFT JOIN users u ON u.id=f.user_id ORDER BY f.id DESC LIMIT ?", (limit,))
+#|    out = []
+#|    for r in rows:
+#|        try:
+#|            pl = json.loads(r["payload"] or "{}")
+#|        except ValueError:
+#|            pl = {}
+#|        nm = (r["first_name"] or "").strip()
+#|        name = await db.t("eng_anon", lang) if (mode == "hide" or not nm) else (nm if mode == "show" else nm[:1] + "***")
+#|        ago = max(1, (db.now() - r["ts"]) // 60)
+#|        if r["kind"] == "drop":
+#|            rr = pl.get("rarity", "epic")
+#|            line = await db.t("eng_feed_drop", lang, name=name, emoji=R_EMOJI.get(rr, "🟣"), rarity=R_NAME.get(rr, ("", ""))[0], coins=pl.get("coins", 0))
+#|        elif r["kind"] == "game":
+#|            line = await db.t("eng_feed_game", lang, name=name, coins=pl.get("coins", 0))
+#|        else:
+#|            line = await db.t("eng_feed_upg", lang, name=name, item=pl.get("item", "?"))
+#|        out.append(f"{line} · {await db.t('eng_feed_ago', lang, n=ago)}")
+#|    return out
+#|
+#|
+#|# ───────────── міні-ігри ─────────────
+#|CHEST_LADDER = [2, 4, 8]
+#|HILO_LADDER = [1.6, 2.8, 4.5, 7, 11]
+#|
+#|
+#|async def _base(s: dict) -> int:
+#|    return max(1, int(round(num(s, "eng_game_base", 15) * max(0.0, num(s, "eng_coin_mult", 1)))))
+#|
+#|
+#|async def game_start(bot, user: dict, kind: str):
+#|    """Старт раунду: списує 1 енергію (атомарно) і створює серверну сесію з чесним результатом, який гравцю не видно."""
+#|    uid = user["id"]
+#|    async with ulock(uid):
+#|        if await db.fetchone("SELECT id FROM game_sessions WHERE user_id=? AND status='active' AND ts>?", (uid, db.now() - 600)):
+#|            await db.execute("UPDATE game_sessions SET status='abandoned' WHERE user_id=? AND status='active'", (uid,))
+#|        if not await spend(uid, energy=1):
+#|            p = await player(uid)
+#|            return None, {"minutes": p["energy_next_min"]}, "energy"
+#|        if kind == "chests":
+#|            state = {"round": 0, "traps": [rnd.randrange(3) for _ in range(3)], "prize": 0}
+#|        else:
+#|            state = {"cur": rnd.randint(1, 13), "streak": 0, "prize": 0}
+#|        sid = await db.execute("INSERT INTO game_sessions(user_id,kind,state,ts) VALUES(?,?,?,?)", (uid, kind, json.dumps(state), db.now()))
+#|    return sid, state, None
+#|
+#|
+#|async def _load(uid: int, sid: int):
+#|    r = await db.fetchone("SELECT * FROM game_sessions WHERE id=? AND user_id=? AND status='active'", (sid, uid))
+#|    if not r:
+#|        return None
+#|    r["state"] = json.loads(r["state"])
+#|    return r
+#|
+#|
+#|async def _finish(bot, uid: int, sess: dict, prize: int, rounds_won: int):
+#|    """Фіксує завершення раунду (CAS по статусу) і видає нагороду з урахуванням денного ліміту."""
+#|    if await db.execute_rc("UPDATE game_sessions SET status='done' WHERE id=? AND status='active'", (sess["id"],)) != 1:
+#|        return None
+#|    s = await db.settings()
+#|    paid, capped = 0, False
+#|    if prize > 0:
+#|        tz = num(s, "eng_tz", 2)
+#|        today = day_idx(tz)
+#|        p = await db.fetchone("SELECT gc_day, gc_coins FROM player_stats WHERE user_id=?", (uid,))
+#|        used = p["gc_coins"] if p["gc_day"] == today else 0
+#|        cap = int(num(s, "eng_game_daily_cap", 300))
+#|        paid = max(0, min(prize, cap - used))
+#|        capped = paid < prize
+#|        await db.execute("UPDATE player_stats SET gc_day=?, gc_coins=? WHERE user_id=?", (today, used + paid, uid))
+#|        if paid:
+#|            await add(uid, coins=paid)
+#|    await db.execute("UPDATE player_stats SET games_played=games_played+1 WHERE user_id=?", (uid,))
+#|    xp = await grant_xp(bot, uid, 5 + 4 * rounds_won)
+#|    await progress(uid, "game")
+#|    if paid >= int(num(s, "eng_feed_min_coins", 100)):
+#|        await feed_add(uid, "game", {"coins": paid})
+#|    await check_achievements(bot, uid)
+#|    return {"paid": paid, "capped": capped, "cap": int(num(s, "eng_game_daily_cap", 300)), "xp": xp}
+#|
+#|
+#|async def chests_pick(bot, user: dict, sid: int, idx: int):
+#|    uid = user["id"]
+#|    async with ulock(uid):
+#|        sess = await _load(uid, sid)
+#|        if not sess or sess["kind"] != "chests" or not 0 <= idx <= 2:
+#|            return None, "gone"
+#|        st = sess["state"]
+#|        r = st["round"]
+#|        base = await _base(await db.settings())
+#|        if idx == st["traps"][r]:
+#|            fin = await _finish(bot, uid, sess, 0, r)
+#|            return {"trap": True, "round": r + 1, "prize": 0, "fin": fin, "traps": st["traps"]}, None
+#|        st["round"] = r + 1
+#|        st["prize"] = base * CHEST_LADDER[r]
+#|        if st["round"] >= 3:
+#|            fin = await _finish(bot, uid, sess, st["prize"], 3)
+#|            return {"trap": False, "round": 3, "prize": st["prize"], "done": True, "fin": fin}, None
+#|        await db.execute("UPDATE game_sessions SET state=? WHERE id=?", (json.dumps(st), sid))
+#|        return {"trap": False, "round": st["round"], "prize": st["prize"], "done": False}, None
+#|
+#|
+#|async def hilo_guess(bot, user: dict, sid: int, up: bool):
+#|    uid = user["id"]
+#|    async with ulock(uid):
+#|        sess = await _load(uid, sid)
+#|        if not sess or sess["kind"] != "hilo":
+#|            return None, "gone"
+#|        st = sess["state"]
+#|        new = rnd.randint(1, 13)
+#|        cur = st["cur"]
+#|        if new == cur:                                   # нічия: картка змінюється, нічого не втрачаємо
+#|            st["cur"] = new
+#|            await db.execute("UPDATE game_sessions SET state=? WHERE id=?", (json.dumps(st), sid))
+#|            return {"same": True, "new": new, "cur": new, "streak": st["streak"], "prize": st["prize"]}, None
+#|        ok = new > cur if up else new < cur
+#|        if not ok:
+#|            fin = await _finish(bot, uid, sess, 0, st["streak"])
+#|            return {"win": False, "new": new, "fin": fin}, None
+#|        base = await _base(await db.settings())
+#|        st["streak"] += 1
+#|        st["prize"] = int(round(base * HILO_LADDER[st["streak"] - 1]))
+#|        st["cur"] = new
+#|        if st["streak"] >= len(HILO_LADDER):
+#|            fin = await _finish(bot, uid, sess, st["prize"], st["streak"])
+#|            return {"win": True, "new": new, "done": True, "prize": st["prize"], "fin": fin}, None
+#|        await db.execute("UPDATE game_sessions SET state=? WHERE id=?", (json.dumps(st), sid))
+#|        return {"win": True, "new": new, "done": False, "cur": new, "streak": st["streak"], "prize": st["prize"]}, None
+#|
+#|
+#|async def game_cash(bot, user: dict, sid: int):
+#|    uid = user["id"]
+#|    async with ulock(uid):
+#|        sess = await _load(uid, sid)
+#|        if not sess:
+#|            return None, "gone"
+#|        st = sess["state"]
+#|        if st.get("prize", 0) <= 0:
+#|            return None, "gone"
+#|        fin = await _finish(bot, uid, sess, st["prize"], st.get("round", st.get("streak", 0)))
+#|        return {"prize": st["prize"], "fin": fin}, None
+#|
+#|
+#|# ───────────── замовлення, апгрейди, запрошення ─────────────
+#|async def on_order_paid(bot, order: dict):
+#|    """Нагорода за оплачене замовлення (монети + XP). Повторна оплата після скасування відновлює скасовану нагороду."""
+#|    s = await db.settings()
+#|    if s.get("eng_on") != "1":
+#|        return
+#|    uid = order["user_id"]
+#|    coins = int(order["total"] * max(0.0, num(s, "eng_order_coin_rate", 1)))
+#|    xp = int(num(s, "eng_order_xp", 40))
+#|    async with ulock(uid):
+#|        await player(uid)
+#|        fresh = await db.execute_rc("INSERT OR IGNORE INTO order_rewards(order_id,user_id,coins,xp) VALUES(?,?,?,?)", (order["id"], uid, coins, xp))
+#|        if fresh != 1 and await db.execute_rc("UPDATE order_rewards SET revoked=0 WHERE order_id=? AND revoked=1", (order["id"],)) != 1:
+#|            return
+#|        await add(uid, coins=coins)
+#|        await grant_xp(bot, uid, xp)
+#|    await progress(uid, "order")
+#|    await check_achievements(bot, uid)
+#|
+#|
+#|async def revoke_order(order_id: int):
+#|    """Скасування/відхилення оплаченого замовлення: повертає (знімає) видані за нього монети та XP."""
+#|    r = await db.fetchone("SELECT * FROM order_rewards WHERE order_id=?", (order_id,))
+#|    if not r or await db.execute_rc("UPDATE order_rewards SET revoked=1 WHERE order_id=? AND revoked=0", (order_id,)) != 1:
+#|        return
+#|    await db.execute("UPDATE player_stats SET coins=MAX(0, coins-?), xp=MAX(0, xp-?) WHERE user_id=?", (r["coins"], r["xp"], r["user_id"]))
+#|    p = await db.fetchone("SELECT xp FROM player_stats WHERE user_id=?", (r["user_id"],))
+#|    if p:
+#|        await db.execute("UPDATE player_stats SET level=? WHERE user_id=?", (level_for(p["xp"]), r["user_id"]))
+#|    await audit(0, "order_reward_revoked", r["user_id"], f"#{order_id} -{r['coins']}🪙 -{r['xp']}XP")
+#|
+#|
+#|async def on_upgrade(bot, user: dict, win: bool, target_name: str):
+#|    s = await db.settings()
+#|    if s.get("eng_on") != "1":
+#|        return
+#|    uid = user["id"]
+#|    await player(uid)
+#|    await grant_xp(bot, uid, 30 if win else 12)
+#|    await progress(uid, "upgrade")
+#|    if win:
+#|        await feed_add(uid, "upg", {"item": target_name})
+#|    await check_achievements(bot, uid)
+#|
+#|
+#|async def on_invite(bot, ref_id: int):
+#|    s = await db.settings()
+#|    if s.get("eng_on") != "1":
+#|        return
+#|    await player(ref_id)
+#|    await grant_xp(bot, ref_id, int(num(s, "eng_ref_xp", 30)))
+#|    await progress(ref_id, "invite")
+#|
+#|
+#|# ───────────── промокоди-нагороди ─────────────
+#|async def redeem_promo(bot, user: dict, code: str):
+#|    """Активація промокоду з нагородою (coins/tickets/energy/xp). Один користувач — один раз; ліміт активацій — атомарно."""
+#|    code = (code or "").strip()[:40]
+#|    if not code:
+#|        return None, "bad"
+#|    p = await db.fetchone("SELECT * FROM promos WHERE code=? COLLATE NOCASE", (code,))
+#|    if not p or not p["active"] or p["uses_left"] == 0 or (p.get("expires") and p["expires"] < db.now()):
+#|        return None, "bad"
+#|    if not p.get("reward_kind"):
+#|        return None, "discount"
+#|    uid = user["id"]
+#|    if p.get("first_only") and (int(user.get("orders_count") or 0) > 0 or await db.has_active_orders(uid)):
+#|        return None, "bad"
+#|    if await db.execute_rc("INSERT OR IGNORE INTO promo_redeems(user_id,code,ts) VALUES(?,?,?)", (uid, p["code"].upper(), db.now())) != 1:
+#|        return None, "used"
+#|    if not await db.consume_promo(p["code"]):
+#|        await db.execute("DELETE FROM promo_redeems WHERE user_id=? AND code=?", (uid, p["code"].upper()))
+#|        return None, "bad"
+#|    val = int(p.get("reward_value") or 0)
+#|    rew = {p["reward_kind"]: val} if p["reward_kind"] in ("coins", "tickets", "energy", "xp") else {}
+#|    await player(uid)
+#|    rew = await give(bot, uid, rew)
+#|    await progress(uid, "promo")
+#|    await check_achievements(bot, uid)
+#|    return rew, None
+#|
+#|
+#|# ───────────── стан для хабу / Mini App ─────────────
+#|async def state(user: dict, touch: bool = False) -> dict:
+#|    """Повний стан гравця для бота й Mini App. touch=True зараховує візит (квест «зайти в ігровий центр»)."""
+#|    uid, lang = user["id"], user.get("lang", "uk")
+#|    s = await db.settings()
+#|    if touch:
+#|        await progress(uid, "visit")
+#|    p = await player(uid)
+#|    today = day_idx(num(s, "eng_tz", 2))
+#|    lvl = level_for(p["xp"])
+#|    ev = event_info(s)
+#|    sp = await spin_status(uid)
+#|    return {
+#|        "enabled": s.get("eng_on") == "1", "level": lvl, "title": title_for(lvl, lang), "xp": p["xp"], "xp_base": xp_for(lvl), "xp_need": xp_for(lvl + 1),
+#|        "coins": p["coins"], "tickets": p["tickets"], "energy": p["energy"], "energy_max": p["emax"], "energy_next_min": p["energy_next_min"],
+#|        "streak": p["streak"] if p["last_day"] >= today - 1 else 0, "best_streak": p["best_streak"], "shields": p["shields"],
+#|        "checkin_ready": p["last_day"] != today, "spin": sp, "boost": p["boost_until"] > db.now(),
+#|        "event": ({"name": event_name(ev, lang), "xp": ev["xp"], "luck": int(ev["luck"] * 100)} if ev else None),
+#|        "shield_cost": int(num(s, "eng_shield_cost", 80)), "coin_promo": {"cost": int(num(s, "eng_coin_promo_cost", 300)), "percent": num(s, "eng_coin_promo_percent", 5)},
+#|    }
+#|
+#|
+#|async def hub_text(user: dict, st: dict | None = None) -> str:
+#|    lang = user.get("lang", "uk")
+#|    st = st or await state(user)
+#|    ev = ""
+#|    if st["event"]:
+#|        ev = await db.t("eng_event_line", lang, name=st["event"]["name"], xp=f"{st['event']['xp']:g}", luck=st["event"]["luck"])
+#|    return await db.t("eng_hub", lang, title=st["title"], lvl=st["level"], bar=bar(st["xp"] - st["xp_base"], st["xp_need"] - st["xp_base"], 10),
+#|                      xp=st["xp"], need=st["xp_need"], coins=st["coins"], tickets=st["tickets"], energy=st["energy"], emax=st["energy_max"],
+#|                      streak=st["streak"], shields=st["shields"], event=ev)
+#|
+#|
+#|# ───────────── тікети підтримки ─────────────
+#|SUBJECTS = {"order": "tk_subj_order", "pay": "tk_subj_pay", "withdraw": "tk_subj_withdraw", "other": "tk_subj_other"}
+#|
+#|
+#|async def ticket_create(user: dict, subject: str, text: str):
+#|    uid = user["id"]
+#|    n = await db.fetchone("SELECT COUNT(*) n FROM support_tickets WHERE user_id=? AND status!='closed'", (uid,))
+#|    if n["n"] >= 3:
+#|        return None, "limit"
+#|    last = await db.fetchone("SELECT id FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 1", (uid,))
+#|    tid = await db.execute("INSERT INTO support_tickets(user_id,subject,order_id,created,updated) VALUES(?,?,?,?,?)",
+#|                           (uid, subject if subject in SUBJECTS else "other", (last or {}).get("id", 0), db.now(), db.now()))
+#|    await db.execute("INSERT INTO ticket_msgs(ticket_id,from_admin,text,ts) VALUES(?,?,?,?)", (tid, 0, text[:1500], db.now()))
+#|    return tid, None
+#|
+#|
+#|async def ticket_add_msg(tid: int, from_admin: bool, text: str):
+#|    await db.execute("INSERT INTO ticket_msgs(ticket_id,from_admin,text,ts) VALUES(?,?,?,?)", (tid, 1 if from_admin else 0, text[:1500], db.now()))
+#|    await db.execute("UPDATE support_tickets SET status=?, updated=? WHERE id=? AND status!='closed'",
+#|                     ("answered" if from_admin else "open", db.now(), tid))
+#|
+#|
+#|async def ticket_get(tid: int):
+#|    return await db.fetchone("SELECT * FROM support_tickets WHERE id=?", (tid,))
+#|
+#|
+#|async def ticket_close(tid: int) -> bool:
+#|    return await db.execute_rc("UPDATE support_tickets SET status='closed', updated=? WHERE id=? AND status!='closed'", (db.now(), tid)) == 1
+#|
+#|
+#|async def tickets_of(uid: int, limit=10):
+#|    return await db.fetchall("SELECT * FROM support_tickets WHERE user_id=? ORDER BY id DESC LIMIT ?", (uid, limit))
+#|
+#|
+#|async def tickets_open(limit=20):
+#|    return await db.fetchall("SELECT t.*, u.first_name, u.username FROM support_tickets t LEFT JOIN users u ON u.id=t.user_id "
+#|                             "WHERE t.status!='closed' ORDER BY t.updated DESC LIMIT ?", (limit,))
+#|
+#|
+#|# ───────────── адмін-інструменти ─────────────
+#|async def find_users(q: str, limit=8) -> list[dict]:
+#|    q = (q or "").strip().lstrip("@")
+#|    if not q:
+#|        return []
+#|    if q.isdigit():
+#|        r = await db.fetchall("SELECT * FROM users WHERE id=? OR id IN (SELECT user_id FROM orders WHERE id=?) LIMIT ?", (int(q), int(q), limit))
+#|        if r:
+#|            return r
+#|    like = f"%{q}%"
+#|    return await db.fetchall("SELECT * FROM users WHERE username LIKE ? OR roblox_nick LIKE ? OR first_name LIKE ? ORDER BY last_seen DESC LIMIT ?",
+#|                             (like, like, like, limit))
+#|
+#|
+#|async def find_orders(q: str, limit=8) -> list[dict]:
+#|    q = (q or "").strip().lstrip("@")
+#|    if q.isdigit():
+#|        r = await db.fetchall("SELECT * FROM orders WHERE id=? OR user_id=? ORDER BY id DESC LIMIT ?", (int(q), int(q), limit))
+#|        if r:
+#|            return r
+#|    return await db.fetchall("SELECT * FROM orders WHERE roblox_nick LIKE ? ORDER BY id DESC LIMIT ?", (f"%{q}%", limit))
+#|
+#|
+#|async def adjust(admin_id: int, uid: int, kind: str, amount: int, reason: str = "") -> dict | None:
+#|    """Нарахування/списання coins|tickets|energy|xp з причиною та записом в audit_log. Баланс не йде нижче нуля."""
+#|    if kind not in ("coins", "tickets", "energy", "xp") or not await db.get_user(uid):
+#|        return None
+#|    await player(uid)
+#|    if kind == "xp":
+#|        await db.execute("UPDATE player_stats SET xp=MAX(0, xp+?) WHERE user_id=?", (amount, uid))
+#|        p = await db.fetchone("SELECT xp FROM player_stats WHERE user_id=?", (uid,))
+#|        await db.execute("UPDATE player_stats SET level=? WHERE user_id=?", (level_for(p["xp"]), uid))
+#|    else:
+#|        await db.execute(f"UPDATE player_stats SET {kind}=MAX(0, {kind}+?) WHERE user_id=?", (amount, uid))
+#|    await audit(admin_id, f"adjust_{kind}", uid, f"{amount:+d} · {reason}")
+#|    return await db.fetchone("SELECT coins, tickets, energy, xp, level FROM player_stats WHERE user_id=?", (uid,))
+#|
+#|
+#|async def analytics() -> dict:
+#|    t = db.now()
+#|    day0 = t - 86400
+#|    q = db.fetchone
+#|    out = {
+#|        "users": (await q("SELECT COUNT(*) n FROM users"))["n"],
+#|        "dau": (await q("SELECT COUNT(*) n FROM users WHERE last_seen>=?", (day0,)))["n"],
+#|        "spins_today": (await q("SELECT COUNT(*) n FROM player_stats WHERE spin_ts>=?", (day0,)))["n"],
+#|        "games_total": (await q("SELECT COALESCE(SUM(games_played),0) n FROM player_stats"))["n"],
+#|        "games_today": (await q("SELECT COUNT(*) n FROM game_sessions WHERE ts>=? AND status='done'", (day0,)))["n"],
+#|        "tickets_open": (await q("SELECT COUNT(*) n FROM support_tickets WHERE status!='closed'"))["n"],
+#|        "orders": {r["status"]: r["n"] for r in await db.fetchall("SELECT status, COUNT(*) n FROM orders GROUP BY status")},
+#|        "restock": await db.fetchall("SELECT p.name, COUNT(*) n FROM restock_subs s JOIN products p ON p.id=s.product_id GROUP BY s.product_id ORDER BY n DESC LIMIT 5"),
+#|        "coins_in_circ": (await q("SELECT COALESCE(SUM(coins),0) n FROM player_stats"))["n"],
+#|    }
+#|    return out
+#|@@END
+#|@@FILE shopbot/engage_bot.py
+#|"""Хендлери ігрового шару для бота: хаб, лут-бокс, міні-ігри, квести, ачівки, колекції, стрічка, обмін монет,
+#|промокоди-нагороди, повтор замовлення, тікети підтримки та адмін-інструменти (пошук, баланс, івент, промокоди, аналітика).
+#|Callback-префікси: eg: (гравець), tk: (тікети гравця), ea: (адмін). Існуючі колбеки бота не змінюються."""
+#|import asyncio
+#|import logging
+#|
+#|from aiogram import F, Router
+#|from aiogram.exceptions import TelegramBadRequest
+#|from aiogram.filters import Command, CommandObject
+#|from aiogram.fsm.context import FSMContext
+#|from aiogram.fsm.state import State, StatesGroup
+#|from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+#|
+#|import config
+#|import db
+#|import engage
+#|import services
+#|from engage import L, R_EMOJI, R_NAME, rl
+#|from services import esc
+#|
+#|log = logging.getLogger("engage_bot")
+#|router = Router()
+#|admin = Router()
+#|admin.message.filter(F.from_user.id == config.ADMIN_ID)
+#|admin.callback_query.filter(F.from_user.id == config.ADMIN_ID)
+#|
+#|
+#|class PromoEntry(StatesGroup):
+#|    code = State()
+#|
+#|
+#|class Ticket(StatesGroup):
+#|    text = State()
+#|    reply = State()
+#|
+#|
+#|class AdminEng(StatesGroup):
+#|    search = State()
+#|    adjust = State()
+#|    ticket_reply = State()
+#|
+#|
+#|def btn(text, cb=None, url=None):
+#|    return InlineKeyboardButton(text=text, url=url) if url else InlineKeyboardButton(text=text, callback_data=cb)
+#|
+#|
+#|def kb(rows):
+#|    return InlineKeyboardMarkup(inline_keyboard=rows)
+#|
+#|
+#|async def show(ev, text, markup=None):
+#|    """Редагує повідомлення (callback) або надсилає нове; не падає на «message is not modified»."""
+#|    if isinstance(ev, CallbackQuery):
+#|        try:
+#|            if ev.message.photo or ev.message.document:
+#|                await ev.message.delete()
+#|                await ev.message.answer(text, reply_markup=markup)
+#|            else:
+#|                await ev.message.edit_text(text, reply_markup=markup)
+#|        except TelegramBadRequest as e:
+#|            if "not modified" not in str(e):
+#|                await ev.message.answer(text, reply_markup=markup)
+#|        await ev.answer()
+#|    else:
+#|        await ev.answer(text, reply_markup=markup)
+#|
+#|
+#|async def gate(c, user) -> bool:
+#|    """Ігровий розділ вимкнено? Антиспам 0.6 c на кнопку."""
+#|    if (await db.setting("eng_on", "1")) != "1":
+#|        await (c.answer(await db.t("eng_off", user["lang"]), show_alert=True) if isinstance(c, CallbackQuery) else c.answer(await db.t("eng_off", user["lang"])))
+#|        return False
+#|    if isinstance(c, CallbackQuery) and not rl(user["id"], "cb", 0.6):
+#|        await c.answer(await db.t("eng_slow", user["lang"]))
+#|        return False
+#|    return True
+#|
+#|
+#|# ───────────── хаб ─────────────
+#|async def hub_kb(lang):
+#|    t = lambda k: db.t(k, lang)
+#|    return kb([
+#|        [btn(await t("eng_btn_spin"), "eg:spin"), btn(await t("eng_btn_games"), "eg:games")],
+#|        [btn(await t("eng_btn_checkin"), "eg:ci"), btn(await t("eng_btn_quests"), "eg:quests")],
+#|        [btn(await t("eng_btn_ach"), "eg:ach"), btn(await t("eng_btn_coll"), "eg:coll")],
+#|        [btn(await t("eng_btn_feed"), "eg:feed"), btn(await t("eng_btn_shop"), "eg:shop")],
+#|        [btn(await t("eng_btn_promo"), "eg:promo"), btn(await t("eng_btn_ticket"), "tk:new")],
+#|        [btn(await t("bot_menu"), "menu")],
+#|    ])
+#|
+#|
+#|async def back_kb(lang, *extra):
+#|    return kb([*extra, [btn(await db.t("eng_back", lang), "eg:hub")]])
+#|
+#|
+#|@router.callback_query(F.data == "eg:hub")
+#|async def cb_hub(c: CallbackQuery, user: dict, state: FSMContext):
+#|    if not await gate(c, user):
+#|        return
+#|    await state.clear()
+#|    st = await engage.state(user, touch=True)
+#|    await show(c, await engage.hub_text(user, st), await hub_kb(user["lang"]))
+#|
+#|
+#|@router.message(Command("games"))
+#|async def cmd_games(m: Message, user: dict, state: FSMContext):
+#|    if not await gate(m, user):
+#|        return
+#|    await state.clear()
+#|    st = await engage.state(user, touch=True)
+#|    await m.answer(await engage.hub_text(user, st), reply_markup=await hub_kb(user["lang"]))
+#|
+#|
+#|# ───────────── лут-бокс ─────────────
+#|async def spin_screen(c, user):
+#|    lang = user["lang"]
+#|    sp = await engage.spin_status(user["id"])
+#|    rows = []
+#|    if sp["ready"]:
+#|        text = await db.t("eng_spin_ready", lang)
+#|        rows.append([btn(await db.t("eng_btn_spin_free", lang), "eg:sp:free")])
+#|    else:
+#|        text = await db.t("eng_spin_wait", lang, h=sp["left"] // 3600, m=(sp["left"] % 3600) // 60, cost=sp["cost"], t=sp["tickets"])
+#|    if sp["tickets"] >= sp["cost"]:
+#|        rows.append([btn(await db.t("eng_btn_spin_paid", lang, cost=sp["cost"]), "eg:sp:paid")])
+#|    await show(c, text, await back_kb(lang, *rows))
+#|
+#|
+#|@router.callback_query(F.data == "eg:spin")
+#|async def cb_spin(c: CallbackQuery, user: dict):
+#|    if await gate(c, user):
+#|        await spin_screen(c, user)
+#|
+#|
+#|async def spin_text(lang: str, res: dict) -> str:
+#|    lines = [engage.fmt_rewards(lang, {k: res.get(k, 0) for k in ("coins", "tickets", "energy", "xp")})]
+#|    if res.get("promo"):
+#|        lines.append(await db.t("eng_drop_promo", lang, p=f"{res['promo']['percent']:g}", code=res["promo"]["code"], d=res["promo"]["days"]))
+#|    if res.get("boost"):
+#|        lines.append(await db.t("eng_drop_boost", lang))
+#|    co = res.get("coll")
+#|    if co:
+#|        lines.append(await db.t("eng_drop_coll", lang, name=f"{co['emoji']} {co['name_ru' if lang == 'ru' else 'name_uk']}", have=co["have"], total=co["total"]))
+#|    sd = res.get("set_done")
+#|    if sd:
+#|        nm = engage.COLLECTIONS[sd["set"]]["name"][0]
+#|        lines.append(await db.t("eng_coll_done", lang, name=nm, lines=engage.fmt_rewards(lang, sd["bonus"])))
+#|    r = res["rarity"]
+#|    return await db.t("eng_spin_result", lang, emoji=R_EMOJI[r], rarity=R_NAME[r][0], lines="\n".join(lines))
+#|
+#|
+#|@router.callback_query(F.data.in_({"eg:sp:free", "eg:sp:paid"}))
+#|async def cb_spin_go(c: CallbackQuery, user: dict):
+#|    if not await gate(c, user):
+#|        return
+#|    lang = user["lang"]
+#|    if not rl(user["id"], "spin", 2.0):
+#|        await c.answer(await db.t("eng_slow", lang))
+#|        return
+#|    paid = c.data.endswith("paid")
+#|    res, err = await engage.spin(c.bot, user, paid=paid)
+#|    if err == "tickets":
+#|        await c.answer(await db.t("eng_no_tickets", lang), show_alert=True)
+#|        return
+#|    if err == "wait":
+#|        await c.answer()
+#|        await spin_screen(c, user)
+#|        return
+#|    await c.answer()
+#|    for frame in ("🎁 ⬜⬜⬜", "🎁 ⬜🟦⬜", "🎁 🟦🟪🟨"):       # покрокове «розкриття»
+#|        try:
+#|            await c.message.edit_text(f"{await db.t('eng_spin_open', lang)}\n\n{frame}")
+#|        except TelegramBadRequest:
+#|            pass
+#|        await asyncio.sleep(0.55)
+#|    sp = await engage.spin_status(user["id"])
+#|    again = []
+#|    if sp["tickets"] >= sp["cost"]:
+#|        again.append([btn(await db.t("eng_spin_again", lang) + f" ({sp['cost']} 🎟)", "eg:sp:paid")])
+#|    await show(c, await spin_text(lang, res), await back_kb(lang, *again))
+#|
+#|
+#|# ───────────── серія ─────────────
+#|@router.callback_query(F.data == "eg:ci")
+#|async def cb_checkin(c: CallbackQuery, user: dict):
+#|    if not await gate(c, user):
+#|        return
+#|    lang = user["lang"]
+#|    res, err = await engage.checkin(c.bot, user)
+#|    st = await engage.state(user)
+#|    shield = [[btn(await db.t("eng_shield_buy", lang, cost=st["shield_cost"]), "eg:shield")]]
+#|    if err:
+#|        await show(c, f"{await db.t('eng_checkin_done', lang)}\n\n🔥 {st['streak']} · 🛡 {st['shields']}", await back_kb(lang, *shield))
+#|        return
+#|    lines = [engage.fmt_rewards(lang, res["reward"])]
+#|    if res["saved"]:
+#|        lines.append(await db.t("eng_streak_saved", lang, n=res["saved"]))
+#|    if res["lost"]:
+#|        lines.append(await db.t("eng_streak_lost", lang))
+#|    if res["milestone"]:
+#|        lines.append(await db.t("eng_streak_milestone", lang, n=res["milestone"]))
+#|    await show(c, await db.t("eng_checkin_ok", lang, streak=res["streak"], lines="\n".join(lines)), await back_kb(lang, *shield))
+#|
+#|
+#|@router.callback_query(F.data == "eg:shield")
+#|async def cb_shield(c: CallbackQuery, user: dict):
+#|    if not await gate(c, user):
+#|        return
+#|    lang = user["lang"]
+#|    res, err = await engage.buy_shield(user["id"])
+#|    if err == "max":
+#|        await c.answer(await db.t("eng_shield_max", lang, n=res["max"]), show_alert=True)
+#|    elif err:
+#|        await c.answer(await db.t("eng_no_coins", lang), show_alert=True)
+#|    else:
+#|        await c.answer(await db.t("eng_shield_ok", lang, n=res["shields"]), show_alert=True)
+#|
+#|
+#|# ───────────── міні-ігри ─────────────
+#|async def games_menu(c, user):
+#|    lang = user["lang"]
+#|    p = await engage.player(user["id"])
+#|    s = await db.settings()
+#|    text = await db.t("eng_games_menu", lang, energy=p["energy"], emax=p["emax"], reg=int(engage.num(s, "eng_energy_regen_min", 30)))
+#|    await show(c, text, await back_kb(lang, [btn(await db.t("eng_game_chests", lang), "eg:g:chests")],
+#|                                        [btn(await db.t("eng_game_hilo", lang), "eg:g:hilo")]))
+#|
+#|
+#|@router.callback_query(F.data == "eg:games")
+#|async def cb_games(c: CallbackQuery, user: dict):
+#|    if await gate(c, user):
+#|        await games_menu(c, user)
+#|
+#|
+#|def chests_kb(lang_texts: dict, sid: int, prize: int):
+#|    rows = []
+#|    if prize > 0:
+#|        rows.append([btn(lang_texts["cash"].format(prize=prize), f"eg:cash:{sid}")])
+#|    rows.append([btn(lang_texts["chest"].format(n=i + 1), f"eg:cp:{sid}:{i}") for i in range(3)])
+#|    return rows
+#|
+#|
+#|async def chest_texts(lang):
+#|    return {"cash": await db.t("eng_chests_cash", lang, prize="{prize}"), "chest": await db.t("eng_chest_btn", lang, n="{n}")}
+#|
+#|
+#|async def end_kb(lang, kind):
+#|    return await back_kb(lang, [btn("🔁", f"eg:g:{kind}"), btn(await db.t("eng_btn_games", lang), "eg:games")])
+#|
+#|
+#|async def fin_text(lang, fin):
+#|    if not fin:
+#|        return ""
+#|    note = await db.t("eng_cap_note", lang, cap=fin["cap"]) if fin["capped"] else ""
+#|    return await db.t("eng_game_cash_done", lang, coins=fin["paid"], capnote=note) + f" · +{fin['xp']} XP"
+#|
+#|
+#|@router.callback_query(F.data.in_({"eg:g:chests", "eg:g:hilo"}))
+#|async def cb_game_start(c: CallbackQuery, user: dict):
+#|    if not await gate(c, user):
+#|        return
+#|    lang, kind = user["lang"], c.data.split(":")[2]
+#|    sid, st, err = await engage.game_start(c.bot, user, kind)
+#|    if err:
+#|        await c.answer(await db.t("eng_no_energy", lang, m=st["minutes"]), show_alert=True)
+#|        return
+#|    if kind == "chests":
+#|        base = await engage._base(await db.settings())
+#|        text = await db.t("eng_chests_ask", lang, r=1, prize=base * engage.CHEST_LADDER[0])
+#|        await show(c, text, kb(chests_kb(await chest_texts(lang), sid, 0)))
+#|    else:
+#|        base = await engage._base(await db.settings())
+#|        text = await db.t("eng_hilo_ask", lang, card=st["cur"], s=0, prize=int(round(base * engage.HILO_LADDER[0])))
+#|        await show(c, text, kb([[btn(await db.t("eng_hilo_up", lang), f"eg:hl:{sid}:u"), btn(await db.t("eng_hilo_down", lang), f"eg:hl:{sid}:d")]]))
+#|
+#|
+#|@router.callback_query(F.data.startswith("eg:cp:"))
+#|async def cb_chest(c: CallbackQuery, user: dict):
+#|    if not await gate(c, user):
+#|        return
+#|    lang = user["lang"]
+#|    _, _, sid, idx = c.data.split(":")
+#|    res, err = await engage.chests_pick(c.bot, user, int(sid), int(idx))
+#|    if err:
+#|        await c.answer(await db.t("eng_game_expired", lang), show_alert=True)
+#|        return
+#|    if res["trap"]:
+#|        await show(c, f"{await db.t('eng_chests_trap', lang)}\n\n{await db.t('eng_game_over', lang)}", await end_kb(lang, "chests"))
+#|        return
+#|    if res.get("done"):
+#|        await show(c, f"{await db.t('eng_chests_safe', lang, prize=res['prize'])}\n\n{await fin_text(lang, res['fin'])}", await end_kb(lang, "chests"))
+#|        return
+#|    nxt = f"{await db.t('eng_chests_safe', lang, prize=res['prize'])}\n\n{await db.t('eng_chests_ask', lang, r=res['round'] + 1, prize=res['prize'])}"
+#|    await show(c, nxt, kb(chests_kb(await chest_texts(lang), int(sid), res["prize"])))
+#|
+#|
+#|@router.callback_query(F.data.startswith("eg:hl:"))
+#|async def cb_hilo(c: CallbackQuery, user: dict):
+#|    if not await gate(c, user):
+#|        return
+#|    lang = user["lang"]
+#|    _, _, sid, d = c.data.split(":")
+#|    res, err = await engage.hilo_guess(c.bot, user, int(sid), d == "u")
+#|    if err:
+#|        await c.answer(await db.t("eng_game_expired", lang), show_alert=True)
+#|        return
+#|    sid = int(sid)
+#|    up_dn = [btn(await db.t("eng_hilo_up", lang), f"eg:hl:{sid}:u"), btn(await db.t("eng_hilo_down", lang), f"eg:hl:{sid}:d")]
+#|    if res.get("same"):
+#|        txt = f"{await db.t('eng_hilo_same', lang, new=res['new'])}\n\n{await db.t('eng_hilo_ask', lang, card=res['cur'], s=res['streak'], prize=res['prize'])}"
+#|        rows = [up_dn] + ([[btn(await db.t("eng_chests_cash", lang, prize=res["prize"]), f"eg:cash:{sid}")]] if res["prize"] else [])
+#|        await show(c, txt, kb(rows))
+#|    elif not res["win"]:
+#|        await show(c, f"{await db.t('eng_hilo_lose', lang, new=res['new'])}\n\n{await db.t('eng_game_over', lang)}", await end_kb(lang, "hilo"))
+#|    elif res.get("done"):
+#|        await show(c, f"{await db.t('eng_hilo_win', lang, new=res['new'])}\n\n{await fin_text(lang, res['fin'])}", await end_kb(lang, "hilo"))
+#|    else:
+#|        txt = f"{await db.t('eng_hilo_win', lang, new=res['new'])}\n\n{await db.t('eng_hilo_ask', lang, card=res['cur'], s=res['streak'], prize=res['prize'])}"
+#|        await show(c, txt, kb([up_dn, [btn(await db.t("eng_chests_cash", lang, prize=res["prize"]), f"eg:cash:{sid}")]]))
+#|
+#|
+#|@router.callback_query(F.data.startswith("eg:cash:"))
+#|async def cb_cash(c: CallbackQuery, user: dict):
+#|    if not await gate(c, user):
+#|        return
+#|    lang = user["lang"]
+#|    sid = int(c.data.split(":")[2])
+#|    sess = await db.fetchone("SELECT kind FROM game_sessions WHERE id=? AND user_id=?", (sid, user["id"]))
+#|    res, err = await engage.game_cash(c.bot, user, sid)
+#|    if err:
+#|        await c.answer(await db.t("eng_game_expired", lang), show_alert=True)
+#|        return
+#|    await show(c, await fin_text(lang, res["fin"]), await end_kb(lang, (sess or {}).get("kind", "chests")))
+#|
+#|
+#|# ───────────── квести, ачівки, колекції, стрічка ─────────────
+#|@router.callback_query(F.data == "eg:quests")
+#|async def cb_quests(c: CallbackQuery, user: dict):
+#|    if not await gate(c, user):
+#|        return
+#|    lang = user["lang"]
+#|    qs = await engage.quests_state(user["id"], lang)
+#|    lines, rows = [await db.t("eng_quests_title", lang)], []
+#|    for per, head in (("d", "eng_quests_daily"), ("w", "eng_quests_weekly")):
+#|        lines.append(await db.t(head, lang))
+#|        for q in (x for x in qs if x["period"] == per):
+#|            mark = "✅" if q["claimed"] else ("🎁" if q["progress"] >= q["target"] else "▫️")
+#|            lines.append(f"{mark} {q['name']} {engage.bar(q['progress'], q['target'], 6)} {q['progress']}/{q['target']} · {q['reward']}")
+#|            if not q["claimed"] and q["progress"] >= q["target"]:
+#|                rows.append([btn(await db.t("eng_quest_claim", lang, name=q["name"][:28]), f"eg:qc:{q['key']}")])
+#|    await show(c, "\n".join(lines), await back_kb(lang, *rows))
+#|
+#|
+#|@router.callback_query(F.data.startswith("eg:qc:"))
+#|async def cb_quest_claim(c: CallbackQuery, user: dict):
+#|    if not await gate(c, user):
+#|        return
+#|    lang = user["lang"]
+#|    rew, err = await engage.claim_quest(c.bot, user["id"], c.data.split(":")[2])
+#|    if err:
+#|        await c.answer(await db.t("eng_quest_na", lang), show_alert=True)
+#|    else:
+#|        await c.answer(await db.t("eng_quest_done", lang, lines=engage.fmt_rewards(lang, rew)), show_alert=True)
+#|    await cb_quests(c, user)
+#|
+#|
+#|@router.callback_query(F.data == "eg:ach")
+#|async def cb_ach(c: CallbackQuery, user: dict):
+#|    if not await gate(c, user):
+#|        return
+#|    lang = user["lang"]
+#|    items = await engage.achievements_state(user["id"], lang)
+#|    lines = [await db.t("eng_ach_title", lang, n=sum(1 for a in items if a["done"]), total=len(items))]
+#|    for a in items:
+#|        lines.append(f"{'🏆' if a['done'] else '🔒'} <b>{esc(a['name'])}</b> — {esc(a['desc'])}\n   {engage.bar(a['progress'], a['target'])} {a['progress']}/{a['target']} · {a['reward']}")
+#|    await show(c, "\n".join(lines), await back_kb(lang))
+#|
+#|
+#|@router.callback_query(F.data == "eg:coll")
+#|async def cb_coll(c: CallbackQuery, user: dict):
+#|    if not await gate(c, user):
+#|        return
+#|    lang = user["lang"]
+#|    lines = [await db.t("eng_coll_title", lang)]
+#|    for col in await engage.collections(user["id"]):
+#|        cells = " ".join(f"{i['emoji']}×{i['qty']}" if i["qty"] else "▫️" for i in col["items"])
+#|        lines.append(f"<b>{col['name'][1 if lang == 'ru' else 0]}</b> {col['have']}/{col['total']} {'✅' if col['claimed'] else ''}\n{cells}")
+#|    await show(c, "\n\n".join(lines), await back_kb(lang))
+#|
+#|
+#|@router.callback_query(F.data == "eg:feed")
+#|async def cb_feed(c: CallbackQuery, user: dict):
+#|    if not await gate(c, user):
+#|        return
+#|    lang = user["lang"]
+#|    rows = await engage.feed_list(lang, 10)
+#|    await show(c, await db.t("eng_feed_title", lang) + ("\n".join(f"• {r}" for r in rows) if rows else await db.t("eng_feed_empty", lang)), await back_kb(lang))
+#|
+#|
+#|# ───────────── обмін монет, промокоди ─────────────
+#|@router.callback_query(F.data == "eg:shop")
+#|async def cb_shop(c: CallbackQuery, user: dict):
+#|    if not await gate(c, user):
+#|        return
+#|    lang = user["lang"]
+#|    st = await engage.state(user)
+#|    cp = st["coin_promo"]
+#|    text = await db.t("eng_shop", lang, coins=st["coins"], p=f"{cp['percent']:g}", cost=cp["cost"], shield=st["shield_cost"])
+#|    await show(c, text, await back_kb(lang, [btn(await db.t("eng_shop_promo", lang, p=f"{cp['percent']:g}", cost=cp["cost"]), "eg:buypromo")],
+#|                                       [btn(await db.t("eng_shield_buy", lang, cost=st["shield_cost"]), "eg:shield")]))
+#|
+#|
+#|@router.callback_query(F.data == "eg:buypromo")
+#|async def cb_buy_promo(c: CallbackQuery, user: dict):
+#|    if not await gate(c, user):
+#|        return
+#|    lang = user["lang"]
+#|    res, err = await engage.buy_promo(user["id"])
+#|    if err:
+#|        await c.answer(await db.t("eng_no_coins", lang), show_alert=True)
+#|        return
+#|    await c.answer()
+#|    await c.message.answer(await db.t("eng_shop_promo_ok", lang, code=res["code"], p=f"{res['percent']:g}", d=res["days"]))
+#|
+#|
+#|async def do_redeem(ev, user, code):
+#|    lang = user["lang"]
+#|    rew, err = await engage.redeem_promo(ev.bot if isinstance(ev, Message) else ev.bot, user, code)
+#|    if err == "discount":
+#|        return await db.t("eng_promo_discount", lang)
+#|    if err == "used":
+#|        return await db.t("eng_promo_used", lang)
+#|    if err:
+#|        return await db.t("eng_promo_bad", lang)
+#|    return await db.t("eng_promo_ok", lang, lines=engage.fmt_rewards(lang, rew))
+#|
+#|
+#|@router.callback_query(F.data == "eg:promo")
+#|async def cb_promo(c: CallbackQuery, user: dict, state: FSMContext):
+#|    if not await gate(c, user):
+#|        return
+#|    await state.set_state(PromoEntry.code)
+#|    await show(c, await db.t("eng_promo_ask", user["lang"]), kb([[btn(await db.t("bot_cancel", user["lang"]), "fsm_cancel")]]))
+#|
+#|
+#|@router.message(PromoEntry.code, F.text)
+#|async def msg_promo_code(m: Message, user: dict, state: FSMContext):
+#|    await state.clear()
+#|    if not rl(user["id"], "promo", 1.5):
+#|        return await m.answer(await db.t("eng_slow", user["lang"]))
+#|    await m.answer(await do_redeem(m, user, m.text), reply_markup=await back_kb(user["lang"]))
+#|
+#|
+#|@router.message(Command("promo"))
+#|async def cmd_promo(m: Message, command: CommandObject, user: dict):
+#|    if not rl(user["id"], "promo", 1.5):
+#|        return await m.answer(await db.t("eng_slow", user["lang"]))
+#|    if not command.args:
+#|        return await m.answer(await db.t("eng_promo_ask", user["lang"]))
+#|    await m.answer(await do_redeem(m, user, command.args))
+#|
+#|
+#|# ───────────── повтор замовлення ─────────────
+#|@router.callback_query(F.data.startswith("eg:rep:"))
+#|async def cb_repeat(c: CallbackQuery, user: dict):
+#|    lang = user["lang"]
+#|    order = await db.get_order(int(c.data.split(":")[2]))
+#|    if not order or order["user_id"] != user["id"]:
+#|        await c.answer(await db.t("bot_not_found", lang), show_alert=True)
+#|        return
+#|    if not rl(user["id"], "repeat", 1.0):
+#|        await c.answer(await db.t("eng_slow", lang))
+#|        return
+#|    ok, skipped, changed = [], [], []
+#|    for it in order["items"]:
+#|        p = await db.get_product(it["id"])
+#|        if not p or not p["active"] or p["stock"] == 0:
+#|            skipped.append(it["name"])
+#|            continue
+#|        have = await db.cart_qty(user["id"], p["id"])
+#|        limit = p["stock"] if p["stock"] > 0 else 99
+#|        qty = min(have + int(it["qty"]), limit)
+#|        await db.cart_set(user["id"], p["id"], qty)
+#|        ok.append(f"{p['name']} ×{qty - have}")
+#|        if abs(float(p["price"]) - float(it["price"])) > 0.001:
+#|            changed.append(f"{p['name']} ({it['price']:g} → {p['price']:g})")
+#|    text = await db.t("eng_repeat_res", lang, ok=", ".join(ok) or "—",
+#|                      skipped=await db.t("eng_repeat_skip", lang, names=esc(", ".join(skipped))) if skipped else "",
+#|                      changed=await db.t("eng_repeat_price", lang, names=esc(", ".join(changed))) if changed else "")
+#|    await c.answer()
+#|    await c.message.answer(text, reply_markup=kb([[btn(await db.t("bot_menu_cart", lang), "cart")]]))
+#|
+#|
+#|# ───────────── тікети (гравець) ─────────────
+#|@router.callback_query(F.data == "tk:new")
+#|async def cb_tk_new(c: CallbackQuery, user: dict, state: FSMContext):
+#|    lang = user["lang"]
+#|    await state.clear()
+#|    rows = [[btn(await db.t(key, lang), f"tk:s:{sub}")] for sub, key in engage.SUBJECTS.items()]
+#|    rows.append([btn(await db.t("tk_btn_list", lang), "tk:list"), btn(await db.t("bot_menu", lang), "menu")])
+#|    await show(c, await db.t("tk_title", lang), kb(rows))
+#|
+#|
+#|@router.callback_query(F.data.startswith("tk:s:"))
+#|async def cb_tk_subject(c: CallbackQuery, user: dict, state: FSMContext):
+#|    await state.set_state(Ticket.text)
+#|    await state.update_data(subject=c.data.split(":")[2])
+#|    await show(c, await db.t("tk_ask", user["lang"]), kb([[btn(await db.t("bot_cancel", user["lang"]), "fsm_cancel")]]))
+#|
+#|
+#|@router.message(Ticket.text, F.text)
+#|async def msg_tk_text(m: Message, user: dict, state: FSMContext):
+#|    lang = user["lang"]
+#|    data = await state.get_data()
+#|    await state.clear()
+#|    if not rl(user["id"], "ticket", 3.0):
+#|        return await m.answer(await db.t("eng_slow", lang))
+#|    tid, err = await engage.ticket_create(user, data.get("subject", "other"), m.text.strip())
+#|    if err:
+#|        return await m.answer(await db.t("tk_limit", lang))
+#|    await m.answer(await db.t("tk_created", lang, id=tid))
+#|    await notify_admin_ticket(m.bot, tid, user, m.text.strip(), new=True)
+#|
+#|
+#|async def notify_admin_ticket(bot, tid: int, user: dict, text: str, new: bool):
+#|    t = await engage.ticket_get(tid)
+#|    last = await db.get_order(t["order_id"]) if t and t["order_id"] else None
+#|    info = f"\n📦 Останнє замовлення: №{last['id']} · {last['status']} · нік {esc(last['roblox_nick'])}" if last else ""
+#|    head = "🎫 <b>Новий тікет" if new else "💬 <b>Відповідь у тікеті"
+#|    body = (f"{head} №{tid}</b> · {esc(t['subject'])}\n👤 {services.user_link(user)} · ID <code>{user['id']}</code>"
+#|            f"\n🎮 Roblox: <code>{esc(user.get('roblox_nick'))}</code>{info}\n\n{esc(text)}")
+#|    await engage.safe_send(bot, config.ADMIN_ID, body, reply_markup=kb([[btn("✍️ Відповісти", f"ea:tr:{tid}"), btn("✅ Закрити", f"ea:tc:{tid}")]]))
+#|
+#|
+#|@router.callback_query(F.data == "tk:list")
+#|async def cb_tk_list(c: CallbackQuery, user: dict):
+#|    lang = user["lang"]
+#|    rows_db = await engage.tickets_of(user["id"])
+#|    if not rows_db:
+#|        return await show(c, await db.t("tk_none", lang), kb([[btn(await db.t("bot_menu", lang), "menu")]]))
+#|    rows = [[btn(f"№{t['id']} · {await db.t('tk_status_' + t['status'], lang)}", f"tk:v:{t['id']}")] for t in rows_db]
+#|    rows.append([btn(await db.t("bot_menu", lang), "menu")])
+#|    await show(c, await db.t("tk_list", lang), kb(rows))
+#|
+#|
+#|@router.callback_query(F.data.startswith("tk:v:"))
+#|async def cb_tk_view(c: CallbackQuery, user: dict):
+#|    lang = user["lang"]
+#|    t = await engage.ticket_get(int(c.data.split(":")[2]))
+#|    if not t or t["user_id"] != user["id"]:
+#|        return await c.answer(await db.t("bot_not_found", lang), show_alert=True)
+#|    msgs = await db.fetchall("SELECT * FROM ticket_msgs WHERE ticket_id=? ORDER BY id DESC LIMIT 6", (t["id"],))
+#|    body = "\n\n".join(f"{'🛠' if m['from_admin'] else '👤'} {esc(m['text'])}" for m in reversed(msgs))
+#|    rows = []
+#|    if t["status"] != "closed":
+#|        rows.append([btn(await db.t("tk_btn_reply", lang), f"tk:r:{t['id']}")])
+#|    rows.append([btn(await db.t("bot_back", lang), "tk:list")])
+#|    await show(c, f"<b>№{t['id']}</b> · {await db.t('tk_status_' + t['status'], lang)}\n\n{body}", kb(rows))
+#|
+#|
+#|@router.callback_query(F.data.startswith("tk:r:"))
+#|async def cb_tk_reply(c: CallbackQuery, user: dict, state: FSMContext):
+#|    t = await engage.ticket_get(int(c.data.split(":")[2]))
+#|    if not t or t["user_id"] != user["id"] or t["status"] == "closed":
+#|        return await c.answer(await db.t("bot_not_found", user["lang"]), show_alert=True)
+#|    await state.set_state(Ticket.reply)
+#|    await state.update_data(tid=t["id"])
+#|    await show(c, await db.t("tk_ask_reply", user["lang"], id=t["id"]), kb([[btn(await db.t("bot_cancel", user["lang"]), "fsm_cancel")]]))
+#|
+#|
+#|@router.message(Ticket.reply, F.text)
+#|async def msg_tk_user_reply(m: Message, user: dict, state: FSMContext):
+#|    data = await state.get_data()
+#|    await state.clear()
+#|    t = await engage.ticket_get(data.get("tid", 0))
+#|    if not t or t["user_id"] != user["id"] or t["status"] == "closed" or not rl(user["id"], "ticket", 2.0):
+#|        return await m.answer(await db.t("bot_not_found", user["lang"]))
+#|    await engage.ticket_add_msg(t["id"], False, m.text.strip())
+#|    await m.answer(await db.t("tk_sent", user["lang"]))
+#|    await notify_admin_ticket(m.bot, t["id"], user, m.text.strip(), new=False)
+#|
+#|
+#|# ═════════════ АДМІН: гравці, баланс, тікети, івент, промокоди, аналітика ═════════════
+#|def eng_admin_kb():
+#|    return kb([
+#|        [btn("🔍 Пошук гравця/замовлення", "ea:find"), btn("📊 Аналітика", "ea:stats")],
+#|        [btn("🎫 Тікети", "ea:tickets"), btn("🎉 Івент", "ea:event")],
+#|        [btn("🏷 Промокоди", "ea:promos"), btn("🧾 Аудит", "ea:audit")],
+#|    ])
+#|
+#|
+#|@admin.callback_query(F.data == "ea:menu")
+#|async def ea_menu(c: CallbackQuery, state: FSMContext):
+#|    await state.clear()
+#|    await c.message.answer("🎮 <b>Ігри · гравці · підтримка</b>", reply_markup=eng_admin_kb())
+#|    await c.answer()
+#|
+#|
+#|@admin.callback_query(F.data == "ea:find")
+#|async def ea_find(c: CallbackQuery, state: FSMContext):
+#|    await state.set_state(AdminEng.search)
+#|    await c.message.answer("Введи ID, @username, нік Roblox або номер замовлення:")
+#|    await c.answer()
+#|
+#|
+#|@admin.message(AdminEng.search, F.text)
+#|async def ea_search(m: Message, state: FSMContext):
+#|    await state.clear()
+#|    users = await engage.find_users(m.text)
+#|    orders = await engage.find_orders(m.text)
+#|    rows = [[btn(f"👤 {u['first_name'] or ''} @{u['username'] or '—'} · {u['id']}", f"ea:u:{u['id']}")] for u in users]
+#|    rows += [[btn(f"🧾 №{o['id']} · {o['status']} · {o['roblox_nick']}", f"adm:o:{o['id']}")] for o in orders]
+#|    await m.answer("Результати:" if rows else "Нічого не знайдено", reply_markup=kb(rows) if rows else None)
+#|
+#|
+#|async def user_card(uid: int):
+#|    u = await db.get_user(uid)
+#|    if not u:
+#|        return None, None
+#|    p = await engage.player(uid)
+#|    cur = await services.cur()
+#|    text = (f"{services.user_link(u)}\nID: <code>{u['id']}</code> · @{esc(u['username'] or '—')}\nNік: <code>{esc(u['roblox_nick'])}</code> · мова: {u['lang']}\n"
+#|            f"Замовлень: {u['orders_count']} · витратив: {services.money(u['spent'], cur)} · бан: {'так' if u['banned'] else 'ні'}\n\n"
+#|            f"🪙 {p['coins']}  🎟 {p['tickets']}  ⚡ {p['energy']}/{p['emax']}  XP {p['xp']} (рівень {p['level']})\n"
+#|            f"🔥 серія {p['streak']} (рекорд {p['best_streak']}) · 🛡 {p['shields']} · ігор {p['games_played']} · круток {p['spins_total']}")
+#|    rows = [[btn("🪙 ±", f"ea:adj:{uid}:coins"), btn("🎟 ±", f"ea:adj:{uid}:tickets"), btn("⚡ ±", f"ea:adj:{uid}:energy"), btn("XP ±", f"ea:adj:{uid}:xp")],
+#|            [btn("🧾 Замовлення", f"ea:uo:{uid}")]]
+#|    return text, kb(rows)
+#|
+#|
+#|@admin.callback_query(F.data.startswith("ea:u:"))
+#|async def ea_user(c: CallbackQuery):
+#|    text, markup = await user_card(int(c.data.split(":")[2]))
+#|    await c.message.answer(text or "Не знайдено", reply_markup=markup)
+#|    await c.answer()
+#|
+#|
+#|@admin.callback_query(F.data.startswith("ea:uo:"))
+#|async def ea_user_orders(c: CallbackQuery):
+#|    rows = await db.user_orders(int(c.data.split(":")[2]), 10)
+#|    cur = await services.cur()
+#|    await c.message.answer("Замовлення:" if rows else "Немає замовлень",
+#|                           reply_markup=kb([[btn(f"№{o['id']} · {o['status']} · {services.money(o['total'], cur)}", f"adm:o:{o['id']}")] for o in rows]) if rows else None)
+#|    await c.answer()
+#|
+#|
+#|@admin.callback_query(F.data.startswith("ea:adj:"))
+#|async def ea_adj(c: CallbackQuery, state: FSMContext):
+#|    _, _, uid, kind = c.data.split(":")
+#|    await state.set_state(AdminEng.adjust)
+#|    await state.update_data(uid=int(uid), kind=kind)
+#|    await c.message.answer(f"Введи зміну для <b>{kind}</b> (напр. <code>+50 бонус</code> або <code>-20 штраф</code>). Причина — після числа.")
+#|    await c.answer()
+#|
+#|
+#|async def apply_adjust(bot, admin_id: int, uid: int, kind: str, raw: str):
+#|    parts = raw.strip().split(maxsplit=1)
+#|    try:
+#|        amount = int(parts[0])
+#|    except (ValueError, IndexError):
+#|        return None, "Формат: <code>+50 причина</code>"
+#|    reason = parts[1] if len(parts) > 1 else ""
+#|    res = await engage.adjust(admin_id, uid, kind, amount, reason)
+#|    if not res:
+#|        return None, "Гравця не знайдено або невірний ресурс"
+#|    u = await db.get_user(uid) or {}
+#|    lang = u.get("lang", "uk")
+#|    names = {"coins": "🪙", "tickets": "🎟", "energy": "⚡", "xp": "XP"}
+#|    note = L(lang, f"🛠 Адмін змінив баланс: {amount:+d} {names[kind]}", f"🛠 Админ изменил баланс: {amount:+d} {names[kind]}")
+#|    if reason:
+#|        note += f"\n{esc(reason)}"
+#|    await engage.safe_send(bot, uid, note)
+#|    return res, f"Готово ✅ 🪙 {res['coins']} · 🎟 {res['tickets']} · ⚡ {res['energy']} · XP {res['xp']} (рівень {res['level']})"
+#|
+#|
+#|@admin.message(AdminEng.adjust, F.text)
+#|async def ea_adj_text(m: Message, state: FSMContext):
+#|    d = await state.get_data()
+#|    await state.clear()
+#|    _, msg = await apply_adjust(m.bot, m.from_user.id, d["uid"], d["kind"], m.text)
+#|    await m.answer(msg)
+#|
+#|
+#|@admin.message(Command("give"))
+#|async def cmd_give(m: Message, command: CommandObject):
+#|    a = (command.args or "").split(maxsplit=2)
+#|    if len(a) < 3 or not a[0].isdigit() or a[1] not in ("coins", "tickets", "energy", "xp"):
+#|        return await m.answer("/give <i>user_id coins|tickets|energy|xp ±число причина</i>")
+#|    _, msg = await apply_adjust(m.bot, m.from_user.id, int(a[0]), a[1], a[2])
+#|    await m.answer(msg)
+#|
+#|
+#|@admin.callback_query(F.data == "ea:stats")
+#|async def ea_stats(c: CallbackQuery):
+#|    a = await engage.analytics()
+#|    st = a["orders"]
+#|    rs = "\n".join(f"• {esc(r['name'])} — {r['n']} 🔔" for r in a["restock"]) or "—"
+#|    await c.message.answer(
+#|        f"📊 <b>Залучення</b>\n👥 Користувачів: {a['users']} · DAU (24 год): {a['dau']}\n🎁 Круток за добу: {a['spins_today']}\n"
+#|        f"🕹 Ігор: {a['games_today']} за добу · {a['games_total']} усього\n🪙 Монет в обігу: {a['coins_in_circ']}\n"
+#|        f"🧾 Замовлення: нові {st.get('new', 0)} · перевірка {st.get('checking', 0)} · до видачі {st.get('paid', 0)} · виконано {st.get('done', 0)}\n"
+#|        f"🎫 Відкритих тікетів: {a['tickets_open']}\n\n🔔 <b>Найбажаніші restock-товари</b>\n{rs}")
+#|    await c.answer()
+#|
+#|
+#|@admin.callback_query(F.data == "ea:tickets")
+#|async def ea_tickets(c: CallbackQuery):
+#|    rows = await engage.tickets_open()
+#|    if not rows:
+#|        return await c.answer("Відкритих тікетів немає", show_alert=True)
+#|    await c.message.answer("🎫 <b>Відкриті тікети</b>", reply_markup=kb(
+#|        [[btn(f"№{t['id']} · {t['status']} · {t['first_name'] or t['user_id']} · {t['subject']}", f"ea:t:{t['id']}")] for t in rows]))
+#|    await c.answer()
+#|
+#|
+#|@admin.callback_query(F.data.startswith("ea:t:"))
+#|async def ea_ticket_view(c: CallbackQuery):
+#|    tid = int(c.data.split(":")[2])
+#|    t = await engage.ticket_get(tid)
+#|    if not t:
+#|        return await c.answer("Не знайдено", show_alert=True)
+#|    msgs = await db.fetchall("SELECT * FROM ticket_msgs WHERE ticket_id=? ORDER BY id DESC LIMIT 8", (tid,))
+#|    body = "\n\n".join(f"{'🛠' if m['from_admin'] else '👤'} {esc(m['text'])}" for m in reversed(msgs))
+#|    await c.message.answer(f"🎫 <b>№{tid}</b> · {t['status']} · user <code>{t['user_id']}</code>\n\n{body}",
+#|                           reply_markup=kb([[btn("✍️ Відповісти", f"ea:tr:{tid}"), btn("✅ Закрити", f"ea:tc:{tid}")]]))
+#|    await c.answer()
+#|
+#|
+#|@admin.callback_query(F.data.startswith("ea:tr:"))
+#|async def ea_ticket_reply(c: CallbackQuery, state: FSMContext):
+#|    await state.set_state(AdminEng.ticket_reply)
+#|    await state.update_data(tid=int(c.data.split(":")[2]))
+#|    await c.message.answer("Напиши відповідь користувачу (/cancel — скасувати):")
+#|    await c.answer()
+#|
+#|
+#|@admin.message(AdminEng.ticket_reply, F.text)
+#|async def ea_ticket_reply_text(m: Message, state: FSMContext):
+#|    d = await state.get_data()
+#|    await state.clear()
+#|    t = await engage.ticket_get(d["tid"])
+#|    if not t or t["status"] == "closed":
+#|        return await m.answer("Тікет закрито або не існує")
+#|    await engage.ticket_add_msg(t["id"], True, m.text)
+#|    u = await db.get_user(t["user_id"]) or {}
+#|    lang = u.get("lang", "uk")
+#|    r = await engage.safe_send(m.bot, t["user_id"], await db.t("tk_reply_admin", lang, id=t["id"], text=esc(m.text)),
+#|                               reply_markup=kb([[btn(await db.t("tk_btn_reply", lang), f"tk:r:{t['id']}")]]))
+#|    await engage.audit(m.from_user.id, "ticket_reply", t["id"], r)
+#|    await m.answer("Надіслано ✅" if r == "ok" else f"Не доставлено ({r}) — користувач міг заблокувати бота")
+#|
+#|
+#|@admin.callback_query(F.data.startswith("ea:tc:"))
+#|async def ea_ticket_close(c: CallbackQuery):
+#|    tid = int(c.data.split(":")[2])
+#|    t = await engage.ticket_get(tid)
+#|    if t and await engage.ticket_close(tid):
+#|        u = await db.get_user(t["user_id"]) or {}
+#|        await engage.safe_send(c.bot, t["user_id"], await db.t("tk_closed_user", u.get("lang", "uk"), id=tid))
+#|        await engage.audit(c.from_user.id, "ticket_close", tid)
+#|        await c.answer("Закрито ✅")
+#|    else:
+#|        await c.answer("Вже закрито", show_alert=True)
+#|
+#|
+#|# ── івент ──
+#|async def event_text() -> str:
+#|    s = await db.settings()
+#|    ev = engage.event_info(s)
+#|    on = s.get("eng_event_on") == "1"
+#|    return (f"🎉 <b>Івент / щасливі години</b>\nСтатус: {'🟢 активний' if ev else '⚫ вимкнено'} (перемикач: {'ON' if on else 'OFF'})\n"
+#|            f"Назва: {esc(s.get('eng_event_name') or '—')}\nXP ×{s.get('eng_event_xp')} · удача +{int(engage.num(s, 'eng_event_luck', 0) * 100)}%\n"
+#|            f"До: {s.get('eng_event_until') or '∞'} (unix) · щасливі години: {s.get('eng_lucky_from')}–{s.get('eng_lucky_to')}\n\n"
+#|            "<code>/event name Назва</code> · <code>/event xp 1.5</code> · <code>/event luck 0.5</code>\n"
+#|            "<code>/event hours 3</code> (на 3 год від зараз) · <code>/event lucky 18 21</code> · <code>/event on|off</code>")
+#|
+#|
+#|@admin.callback_query(F.data == "ea:event")
+#|async def ea_event(c: CallbackQuery):
+#|    on = (await db.setting("eng_event_on")) == "1"
+#|    await c.message.answer(await event_text(), reply_markup=kb([[btn("🔴 Вимкнути" if on else "🟢 Увімкнути", "ea:evt")]]))
+#|    await c.answer()
+#|
+#|
+#|@admin.callback_query(F.data == "ea:evt")
+#|async def ea_event_toggle(c: CallbackQuery):
+#|    new = "0" if (await db.setting("eng_event_on")) == "1" else "1"
+#|    await db.set_settings({"eng_event_on": new})
+#|    await engage.audit(c.from_user.id, "event_toggle", "", new)
+#|    await c.answer("Готово")
+#|    await c.message.edit_text(await event_text(), reply_markup=kb([[btn("🔴 Вимкнути" if new == "1" else "🟢 Увімкнути", "ea:evt")]]))
+#|
+#|
+#|@admin.message(Command("event"))
+#|async def cmd_event(m: Message, command: CommandObject):
+#|    a = (command.args or "").split(maxsplit=2)
+#|    if not a:
+#|        return await m.answer(await event_text())
+#|    k = a[0].lower()
+#|    try:
+#|        if k in ("on", "off"):
+#|            vals = {"eng_event_on": "1" if k == "on" else "0"}
+#|        elif k == "name":
+#|            vals = {"eng_event_name": " ".join(a[1:])[:60]}
+#|        elif k == "xp":
+#|            vals = {"eng_event_xp": str(max(1.0, float(a[1])))}
+#|        elif k == "luck":
+#|            vals = {"eng_event_luck": str(max(0.0, float(a[1])))}
+#|        elif k == "hours":
+#|            vals = {"eng_event_until": str(int(engage.time.time() + float(a[1]) * 3600)), "eng_event_on": "1"}
+#|        elif k == "lucky":
+#|            f, t = int(a[1]), int(a[2])
+#|            vals = {"eng_lucky_from": str(f % 24), "eng_lucky_to": str(t % 24)}
+#|        else:
+#|            raise ValueError
+#|    except (ValueError, IndexError):
+#|        return await m.answer("Невірна команда. " + await event_text())
+#|    await db.set_settings(vals)
+#|    await engage.audit(m.from_user.id, "event_set", k, vals)
+#|    await m.answer("Збережено ✅\n\n" + await event_text())
+#|
+#|
+#|# ── промокоди ──
+#|PROMO_HELP = ("<b>Створення промокоду</b>\n<code>/promo_add CODE percent=10 uses=50 days=7 min=100 first=1 cat=adopt</code>\n"
+#|              "Нагорода ресурсами: <code>/promo_add GIFT coins=100 uses=20 days=3</code> (coins|tickets|energy|xp)\n"
+#|              "Видалити: <code>/promo_del CODE</code>")
+#|
+#|
+#|@admin.callback_query(F.data == "ea:promos")
+#|async def ea_promos(c: CallbackQuery):
+#|    rows = (await db.promos())[:15]
+#|    lines = []
+#|    for p in rows:
+#|        kind = f"{p['reward_kind']}={p['reward_value']:g}" if p.get("reward_kind") else f"{p['percent']:g}%/{p['fixed']:g}"
+#|        exp = time_str(p.get("expires"))
+#|        lines.append(f"<code>{p['code']}</code> · {kind} · лишилось {p['uses_left']} · до {exp}{' · 1-е замовл.' if p.get('first_only') else ''}"
+#|                     f"{' · ' + p['category'] if p.get('category') else ''}{'' if p['active'] else ' · ⛔'}")
+#|    await c.message.answer("🏷 <b>Промокоди</b>\n" + ("\n".join(lines) or "—") + "\n\n" + PROMO_HELP)
+#|    await c.answer()
+#|
+#|
+#|def time_str(ts):
+#|    return engage.time.strftime("%d.%m.%Y", engage.time.localtime(ts)) if ts else "∞"
+#|
+#|
+#|@admin.message(Command("promo_add"))
+#|async def cmd_promo_add(m: Message, command: CommandObject):
+#|    a = (command.args or "").split()
+#|    if not a:
+#|        return await m.answer(PROMO_HELP)
+#|    code, kv = a[0].upper(), {}
+#|    for tok in a[1:]:
+#|        if "=" in tok:
+#|            k, v = tok.split("=", 1)
+#|            kv[k.lower()] = v
+#|    try:
+#|        d = {"code": code, "percent": float(kv.get("percent", 0)), "fixed": float(kv.get("fixed", 0)), "uses_left": int(kv.get("uses", -1)),
+#|             "min_total": float(kv.get("min", 0)), "active": 1, "first_only": int(kv.get("first", 0)), "category": kv.get("cat", ""),
+#|             "expires": int(engage.time.time() + float(kv["days"]) * 86400) if kv.get("days") else 0, "reward_kind": "", "reward_value": 0}
+#|        for rk in ("coins", "tickets", "energy", "xp"):
+#|            if rk in kv:
+#|                d["reward_kind"], d["reward_value"] = rk, float(kv[rk])
+#|        if not (d["percent"] or d["fixed"] or d["reward_kind"]) or not code.isalnum():
+#|            raise ValueError
+#|    except (ValueError, KeyError):
+#|        return await m.answer("Невірні параметри.\n\n" + PROMO_HELP)
+#|    await db.save_promo(d)
+#|    await engage.audit(m.from_user.id, "promo_add", code, kv)
+#|    await m.answer(f"Промокод <code>{code}</code> збережено ✅")
+#|
+#|
+#|@admin.message(Command("promo_del"))
+#|async def cmd_promo_del(m: Message, command: CommandObject):
+#|    code = (command.args or "").strip().upper()
+#|    if not code:
+#|        return await m.answer("/promo_del <i>CODE</i>")
+#|    await db.delete_promo(code)
+#|    await engage.audit(m.from_user.id, "promo_del", code)
+#|    await m.answer("Видалено ✅")
+#|
+#|
+#|@admin.callback_query(F.data == "ea:audit")
+#|async def ea_audit(c: CallbackQuery):
+#|    rows = await db.fetchall("SELECT * FROM audit_log ORDER BY id DESC LIMIT 15")
+#|    await c.message.answer("🧾 <b>Журнал аудиту</b>\n" + ("\n".join(
+#|        f"{engage.time.strftime('%d.%m %H:%M', engage.time.localtime(r['ts']))} · {r['action']} · {esc(r['target'])} · {esc(r['details'])}" for r in rows) or "—"))
+#|    await c.answer()
+#|
+#|
+#|@admin.message(Command("audit"))
+#|async def cmd_audit(m: Message):
+#|    rows = await db.fetchall("SELECT * FROM audit_log ORDER BY id DESC LIMIT 15")
+#|    await m.answer("🧾 <b>Журнал аудиту</b>\n" + ("\n".join(
+#|        f"{engage.time.strftime('%d.%m %H:%M', engage.time.localtime(r['ts']))} · {r['action']} · {esc(r['target'])} · {esc(r['details'])}" for r in rows) or "—"))
 #|@@END
 #|@@FILE shopbot/server.py
 #|"""Веб-сервер (aiohttp): віддає міні-апку, API для покупців та API адмін-панелі."""
@@ -2216,6 +4286,7 @@ if __name__ == "__main__":
 #|
 #|import config
 #|import db
+#|import engage
 #|import seed
 #|import services
 #|import upgrader
@@ -2482,6 +4553,102 @@ if __name__ == "__main__":
 #|
 #|async def api_profile(request):
 #|    return j(await profile_payload(request))
+#|
+#|
+#|# ───────────── ігровий центр (Mini App) ─────────────
+#|async def eng_enabled() -> bool:
+#|    return (await db.setting("eng_on", "1")) == "1"
+#|
+#|
+#|async def api_eng_state(request):
+#|    u = request["user"]
+#|    if not await eng_enabled():
+#|        return j({"enabled": False})
+#|    lang = u["lang"]
+#|    st = await engage.state(u, touch=True)
+#|    cols = [{"name": c["name"][1 if lang == "ru" else 0], "have": c["have"], "total": c["total"], "claimed": c["claimed"],
+#|             "items": [{"emoji": i["emoji"], "name": i["name_ru" if lang == "ru" else "name_uk"], "qty": i["qty"]} for i in c["items"]]}
+#|            for c in await engage.collections(u["id"])]
+#|    return j({**st, "quests": await engage.quests_state(u["id"], lang), "achievements": await engage.achievements_state(u["id"], lang),
+#|              "feed": await engage.feed_list(lang, 8), "collections": cols})
+#|
+#|
+#|async def eng_guard(request, key="eng", secs=1.0):
+#|    """Вимкнений розділ / антиспам. Повертає відповідь-помилку або None."""
+#|    u = request["user"]
+#|    if not await eng_enabled():
+#|        return j({"ok": False, "error": "off", "message": await db.t("eng_off", u["lang"])}, 403)
+#|    if not engage.rl(u["id"], "api:" + key, secs):
+#|        return j({"ok": False, "error": "slow", "message": await db.t("eng_slow", u["lang"])}, 429)
+#|    return None
+#|
+#|
+#|async def api_eng_spin(request):
+#|    bad = await eng_guard(request, "spin", 2.0)
+#|    if bad:
+#|        return bad
+#|    u, b = request["user"], await body(request)
+#|    res, err = await engage.spin(request.app["bot"], u, paid=bool(b.get("paid")))
+#|    if err == "tickets":
+#|        return j({"ok": False, "error": err, "message": await db.t("eng_no_tickets", u["lang"])}, 400)
+#|    if err == "wait":
+#|        return j({"ok": False, "error": err, "left": res["left"]}, 400)
+#|    co = res.get("coll")
+#|    if co:
+#|        co = {**co, "name": co["name_ru" if u["lang"] == "ru" else "name_uk"]}
+#|    sd = res.get("set_done")
+#|    return j({"ok": True, "rarity": res["rarity"], "coins": res["coins"], "tickets": res["tickets"], "energy": res["energy"], "xp": res["xp"],
+#|              "promo": res["promo"], "boost": res["boost"], "coll": co, "set_done": bool(sd)})
+#|
+#|
+#|async def api_eng_checkin(request):
+#|    bad = await eng_guard(request, "checkin", 1.5)
+#|    if bad:
+#|        return bad
+#|    u = request["user"]
+#|    res, err = await engage.checkin(request.app["bot"], u)
+#|    if err:
+#|        return j({"ok": False, "error": err, "message": await db.t("eng_checkin_done", u["lang"])}, 400)
+#|    return j({"ok": True, "streak": res["streak"], "reward": res["reward"], "saved": res["saved"], "lost": res["lost"], "milestone": res["milestone"]})
+#|
+#|
+#|async def api_eng_quest(request):
+#|    bad = await eng_guard(request, "quest", 0.8)
+#|    if bad:
+#|        return bad
+#|    u, b = request["user"], await body(request)
+#|    rew, err = await engage.claim_quest(request.app["bot"], u["id"], str(b.get("key") or ""))
+#|    if err:
+#|        return j({"ok": False, "error": err, "message": await db.t("eng_quest_na", u["lang"])}, 400)
+#|    return j({"ok": True, "reward": rew, "text": engage.fmt_rewards(u["lang"], rew)})
+#|
+#|
+#|async def api_eng_promo(request):
+#|    bad = await eng_guard(request, "promo", 1.5)
+#|    if bad:
+#|        return bad
+#|    u, b = request["user"], await body(request)
+#|    rew, err = await engage.redeem_promo(request.app["bot"], u, str(b.get("code") or ""))
+#|    keys = {"discount": "eng_promo_discount", "used": "eng_promo_used", "bad": "eng_promo_bad"}
+#|    if err:
+#|        return j({"ok": False, "error": err, "message": await db.t(keys.get(err, "eng_promo_bad"), u["lang"])}, 400)
+#|    return j({"ok": True, "text": await db.t("eng_promo_ok", u["lang"], lines=engage.fmt_rewards(u["lang"], rew))})
+#|
+#|
+#|async def api_eng_shop(request):
+#|    bad = await eng_guard(request, "shop", 1.0)
+#|    if bad:
+#|        return bad
+#|    u, b = request["user"], await body(request)
+#|    if b.get("what") == "shield":
+#|        res, err = await engage.buy_shield(u["id"])
+#|        if err:
+#|            return j({"ok": False, "error": err, "message": await db.t("eng_shield_max" if err == "max" else "eng_no_coins", u["lang"], n=res.get("max", 0))}, 400)
+#|        return j({"ok": True, "message": await db.t("eng_shield_ok", u["lang"], n=res["shields"])})
+#|    res, err = await engage.buy_promo(u["id"])
+#|    if err:
+#|        return j({"ok": False, "error": err, "message": await db.t("eng_no_coins", u["lang"])}, 400)
+#|    return j({"ok": True, "message": await db.t("eng_shop_promo_ok", u["lang"], code=res["code"], p=f"{res['percent']:g}", d=res["days"])})
 #|
 #|
 #|async def api_daily_claim(request):
@@ -2781,6 +4948,16 @@ if __name__ == "__main__":
 #|    b = await body(request)
 #|    if not (b.get("code") or "").strip():
 #|        return j({"ok": False}, 400)
+#|    b = dict(b)
+#|    try:
+#|        if str(b.get("days") if b.get("days") is not None else "").strip():   # «діє N днів» → абсолютний час (0 = зняти термін)
+#|            d = float(b["days"])
+#|            b["expires"] = int(time.time() + d * 86400) if d > 0 else 0
+#|    except ValueError:
+#|        return j({"ok": False, "error": "days"}, 400)
+#|    b.pop("days", None)                                                      # порожнє поле не чіпає поточний термін
+#|    if b.get("reward_kind") not in (None, "", "coins", "tickets", "energy", "xp"):
+#|        return j({"ok": False, "error": "reward_kind"}, 400)
 #|    await db.save_promo(b)
 #|    return j({"ok": True})
 #|
@@ -3032,6 +5209,12 @@ if __name__ == "__main__":
 #|    r.add_post("/api/nick", api_nick)
 #|    r.add_post("/api/review", api_review)
 #|    r.add_get("/api/profile", api_profile)
+#|    r.add_get("/api/engage/state", api_eng_state)
+#|    r.add_post("/api/engage/spin", api_eng_spin)
+#|    r.add_post("/api/engage/checkin", api_eng_checkin)
+#|    r.add_post("/api/engage/quest", api_eng_quest)
+#|    r.add_post("/api/engage/promo", api_eng_promo)
+#|    r.add_post("/api/engage/shop", api_eng_shop)
 #|    r.add_post("/api/daily", api_daily_claim)
 #|    r.add_post("/api/restock", api_restock)
 #|    r.add_post("/api/sub/check", api_sub_check)
@@ -3118,6 +5301,8 @@ if __name__ == "__main__":
 #|
 #|import config
 #|import db
+#|import engage
+#|import engage_bot
 #|import server
 #|import services
 #|import upgrader
@@ -3237,6 +5422,8 @@ if __name__ == "__main__":
 #|        rows.append([btn(await t("bot_menu_shop"), web=config.WEBAPP_URL + "/")])
 #|    rows.append([btn(await t("bot_menu_catalog"), "catalog"), btn(await t("bot_menu_search"), "search")])
 #|    rows.append([btn(await t("bot_menu_cart"), "cart"), btn(await t("bot_menu_orders"), "orders")])
+#|    if s.get("eng_on", "1") == "1":
+#|        rows.append([btn(await t("eng_menu"), "eg:hub")])          # ігровий центр: лут-бокс, міні-ігри, квести, ачівки
 #|    extra = []
 #|    if s.get("daily_on") == "1":
 #|        extra.append(btn(await t("bot_menu_daily"), "daily"))
@@ -3297,7 +5484,8 @@ if __name__ == "__main__":
 #|        try:
 #|            ref = int(command.args[4:])
 #|            if ref != user["id"] and await db.get_user(ref):
-#|                await db.execute("UPDATE users SET ref_by=? WHERE id=? AND ref_by IS NULL", (ref, user["id"]))
+#|                if await db.execute_rc("UPDATE users SET ref_by=? WHERE id=? AND ref_by IS NULL", (ref, user["id"])) == 1:
+#|                    await engage.on_invite(m.bot, ref)          # XP + прогрес квесту «запросити друга»
 #|        except ValueError:
 #|            pass
 #|    if is_new:
@@ -3788,8 +5976,11 @@ if __name__ == "__main__":
 #|        rows.append([btn(await db.t("bot_paid_btn", lang), f"paid:{order['id']}")])
 #|    if order["status"] == "new":
 #|        rows.append([btn(await db.t("cancel_order", lang), f"ocancel:{order['id']}")])
+#|    rows.append([btn(await db.t("eng_repeat", lang), f"eg:rep:{order['id']}")])
 #|    rows.append([btn(await db.t("bot_back", lang), "orders")])
-#|    await show(c, await services.order_text(order, lang, detailed=True), kb(rows))
+#|    text = await services.order_text(order, lang, detailed=True)
+#|    text += "\n\n" + await db.t("eng_copy_id", lang, id=order["id"], nick=esc(order["roblox_nick"]))      # моноширинні ID/нік — копіюються тапом
+#|    await show(c, text, kb(rows))
 #|
 #|
 #|@router.callback_query(F.data.startswith("ocancel:"))
@@ -3857,11 +6048,12 @@ if __name__ == "__main__":
 #|async def cb_support(c: CallbackQuery, user: dict):
 #|    lang = user["lang"]
 #|    contact = ((await db.setting("support_username", "")) or "").strip()
-#|    if not contact.lstrip("@"):          # контакт не задано — кнопку підтримки не показуємо
-#|        await show(c, await db.t("support_text", lang), kb([[btn(await db.t("bot_menu", lang), "menu")]]))
+#|    ticket = [btn(await db.t("eng_btn_ticket", lang), "tk:new")]
+#|    if not contact.lstrip("@"):          # контакт не задано — лишаємо тікети
+#|        await show(c, await db.t("support_text", lang), kb([ticket, [btn(await db.t("bot_menu", lang), "menu")]]))
 #|        return
 #|    await show(c, await db.t("bot_support", lang, contact=esc(contact)), kb([
-#|        [btn(await db.t("write_support", lang), url=contact_url(contact))],
+#|        [btn(await db.t("write_support", lang), url=contact_url(contact))], ticket,
 #|        [btn(await db.t("bot_menu", lang), "menu")]]))
 #|
 #|
@@ -3902,6 +6094,7 @@ if __name__ == "__main__":
 #|    rows.append([btn("📊 Статистика", "adm:stats"), btn("🧾 Очікують", "adm:pending")])
 #|    rows.append([btn("🔴 Закрити магазин" if shop_open else "🟢 Відкрити магазин", "adm:toggle")])
 #|    rows.append([btn("🎰 Апгрейдер: вимкнути" if upg_on else "🎰 Апгрейдер: увімкнути", "adm:upg")])
+#|    rows.append([btn("🎮 Ігри · гравці · тікети", "ea:menu")])
 #|    rows.append([btn("📣 Розсилка", "adm:bc"), btn("❓ Команди", "adm:help")])
 #|    return kb(rows)
 #|
@@ -3910,6 +6103,7 @@ if __name__ == "__main__":
 #|    "<b>Команди адміна</b>\n"
 #|    "/admin — меню\n/order <i>id</i> — картка замовлення\n/find <i>текст</i> — пошук товару\n"
 #|    "/stock <i>id кількість</i> — змінити залишок (-1 = безліміт)\n/price <i>id ціна</i> — змінити ціну\n"
+#|    "/give <i>id coins|tickets|energy|xp ±N причина</i> — баланс\n/event · /promo_add · /promo_del · /audit\n"
 #|    "/upgrader on|off — апгрейдер\n/grant <i>user_id product_id</i> — видати предмет в інвентар\n/user <i>id</i> — інфо про користувача\n/ban <i>id</i> · /unban <i>id</i>\n/say <i>id текст</i> — написати користувачу"
 #|)
 #|
@@ -4072,7 +6266,7 @@ if __name__ == "__main__":
 #|async def _run_broadcast(bot: Bot, text_uk: str, text_ru: str = "", only_lang: str | None = None, photo: str = ""):
 #|    """text_ru порожній -> усім йде text_uk; якщо задано обидва, мова підбирається за користувачем."""
 #|    res = await services.broadcast(bot, text_uk, text_ru, only_lang, photo)
-#|    await bot.send_message(config.ADMIN_ID, f"📣 Розсилку завершено: {res['ok']}/{res['total']} (помилок: {res['fail']})")
+#|    await bot.send_message(config.ADMIN_ID, f"📣 Розсилку завершено\n✅ Відправлено: {res['ok']}/{res['total']}\n🚫 Заблокували бота: {res['blocked']}\n⚠️ Помилки: {res['fail']}")
 #|
 #|
 #|@admin.callback_query(F.data == "adm:upg")
@@ -4210,6 +6404,8 @@ if __name__ == "__main__":
 #|    dp.message.outer_middleware(UserMiddleware())
 #|    dp.callback_query.outer_middleware(UserMiddleware())
 #|    dp.include_router(admin)
+#|    dp.include_router(engage_bot.admin)
+#|    dp.include_router(engage_bot.router)
 #|    dp.include_router(router)
 #|    runner = await server.start(bot)
 #|    asyncio.create_task(services.expire_loop(bot))
@@ -5017,6 +7213,29 @@ if __name__ == "__main__":
 #|.tma .page.still .row, .tma .page.still .card { animation: none; }
 #|.tma .panel .btn + .btn { margin-top: 8px; }
 #|.tma .view button:focus-visible, .tma .tabbar button:focus-visible, .tma .chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#|
+#|/* ── ігровий центр ── */
+#|.tma .xpbar { height: 12px; border-radius: 8px; background: var(--glass-2); border: 1px solid var(--stroke); overflow: hidden; }
+#|.tma .xpbar.sm { height: 6px; margin-top: 6px; }
+#|.tma .xpbar i { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, var(--accent), var(--accent2)); box-shadow: 0 0 calc(12px * var(--glow)) color-mix(in srgb, var(--accent) 60%, transparent); transition: width .7s var(--ease); }
+#|.tma .gc-chips { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+#|.tma .gc-chips span { padding: 7px 12px; border-radius: 999px; background: var(--glass-2); border: 1px solid var(--stroke); font-weight: 800; font-size: 13px; font-variant-numeric: tabular-nums; }
+#|.tma .eg-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+#|.tma .eg-stage { min-height: 0; margin-bottom: 10px; text-align: center; }
+#|.tma .eg-stage:empty { display: none; }
+#|.tma .gift { font-size: 84px; display: inline-block; filter: drop-shadow(0 10px 20px rgba(0,0,0,.5)); }
+#|.tma .gift.shake { animation: gshake .5s ease-in-out infinite; }
+#|@keyframes gshake { 0%, 100% { transform: rotate(0) scale(1); } 20% { transform: rotate(-12deg) scale(1.08); } 40% { transform: rotate(10deg) scale(1.12); } 60% { transform: rotate(-8deg) scale(1.08); } 80% { transform: rotate(6deg); } }
+#|.tma .rv { --rc: var(--r-common); padding: 18px 14px; border-radius: 24px; border: 1px solid color-mix(in srgb, var(--rc) 60%, transparent); animation: resin .7s var(--spring) both;
+#|  background: radial-gradient(90% 90% at 50% 0%, color-mix(in srgb, var(--rc) 32%, transparent), var(--glass)); box-shadow: 0 0 calc(34px * var(--glow)) color-mix(in srgb, var(--rc) 35%, transparent); }
+#|.tma .rv.rare { --rc: var(--r-rare); } .tma .rv.epic { --rc: var(--r-ultra_rare); } .tma .rv.legendary { --rc: var(--r-legendary); } .tma .rv.mythic { --rc: #FF4D6D; }
+#|.tma .rv-e { font-size: 54px; } .tma .rv-t { display: block; font-family: var(--display); letter-spacing: .08em; color: var(--rc); margin: 4px 0 8px; font-size: 18px; }
+#|.tma .qrow { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px; margin-bottom: 8px; border-radius: 16px; background: var(--glass); border: 1px solid var(--stroke); }
+#|.tma .qrow > div { min-width: 0; flex: 1; } .tma .qrow.lock { opacity: .72; }
+#|.tma .coll { display: flex; gap: 8px; flex-wrap: wrap; }
+#|.tma .coll span { display: grid; place-items: center; width: 52px; height: 52px; border-radius: 14px; background: var(--glass); border: 1px dashed var(--stroke-hi); font-size: 26px; position: relative; }
+#|.tma .coll span.on { border-style: solid; border-color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
+#|.tma .coll small { position: absolute; right: 3px; bottom: 1px; font-size: 10px; font-weight: 800; }
 #|@@END
 #|@@FILE shopbot/webapp/app.js
 #|/* Міні-апка магазину Adopt Me / MM2 */
@@ -5380,11 +7599,85 @@ if __name__ == "__main__":
 #|    go('cart');
 #|  }
 #|
+#|  // ───────────── ігровий центр (лут-бокс, відмітка, квести, ачівки, колекції, стрічка, обмін) ─────────────
+#|  const Lg = (uk, ru) => S.lang === 'ru' ? ru : uk;
+#|  const RAR = { common: '⚪', rare: '🔵', epic: '🟣', legendary: '🟡', mythic: '🔴' };
+#|  let EG = null, egTab = 'quests';
+#|
+#|  async function openGame() {
+#|    const r = await api('/engage/state');
+#|    if (!r || !r.enabled) { toast(t('eng_off'), 'warn'); return; }
+#|    EG = r; drawGame(); hap('soft');
+#|  }
+#|  const egRewards = r => [r.coins && `+${r.coins} 🪙`, r.tickets && `+${r.tickets} 🎟`, r.energy && `+${r.energy} ⚡`, r.xp && `+${r.xp} XP`].filter(Boolean).join(' · ') || '—';
+#|  const egLeft = s => t('eng_spin_wait', { h: Math.floor(s / 3600), m: Math.floor((s % 3600) / 60), cost: EG.spin.cost, t: EG.spin.tickets }).split('\n')[0];
+#|
+#|  function drawGame() {
+#|    const g = EG, span = Math.max(1, g.xp_need - g.xp_base), pct = Math.min(100, Math.round((g.xp - g.xp_base) / span * 100));
+#|    const tabs = [['quests', t('eng_btn_quests')], ['ach', t('eng_btn_ach')], ['coll', t('eng_btn_coll')], ['feed', t('eng_btn_feed')], ['shop', t('eng_btn_shop')]];
+#|    let body = '';
+#|    if (egTab === 'quests') {
+#|      body = g.quests.map(q => {
+#|        const can = !q.claimed && q.progress >= q.target;
+#|        return `<div class="qrow"><div><b>${esc(q.name)}</b><div class="muted">${q.period === 'd' ? '☀️' : '📅'} ${q.progress}/${q.target} · ${esc(q.reward)}</div><div class="xpbar sm"><i style="width:${Math.round(q.progress / q.target * 100)}%"></i></div></div>
+#|          ${q.claimed ? '<span class="status done">✓</span>' : `<button class="btn btn-sm" data-act="eg_q" data-key="${q.key}" ${can ? '' : 'disabled'}>🎁</button>`}</div>`;
+#|      }).join('');
+#|    } else if (egTab === 'ach') {
+#|      body = g.achievements.map(a => `<div class="qrow ${a.done ? '' : 'lock'}"><div><b>${a.done ? '🏆' : '🔒'} ${esc(a.name)}</b><div class="muted">${esc(a.desc)} · ${esc(a.reward)}</div>
+#|        <div class="xpbar sm"><i style="width:${Math.round(a.progress / a.target * 100)}%"></i></div></div><span class="muted num">${a.progress}/${a.target}</span></div>`).join('');
+#|    } else if (egTab === 'coll') {
+#|      body = g.collections.map(c => `<div class="panel"><h3>${esc(c.name)} · ${c.have}/${c.total} ${c.claimed ? '✅' : ''}</h3><div class="coll">${c.items.map(i => `<span class="${i.qty ? 'on' : ''}" title="${esc(i.name)}">${i.qty ? i.emoji : '▫️'}<small>${i.qty ? '×' + i.qty : ''}</small></span>`).join('')}</div></div>`).join('');
+#|    } else if (egTab === 'feed') {
+#|      body = g.feed.length ? g.feed.map(f => `<div class="hrow">${esc(f)}</div>`).join('') : `<div class="empty">${esc(t('eng_feed_empty'))}</div>`;
+#|    } else {
+#|      body = `<div class="panel"><h3>🛒 ${esc(t('eng_btn_shop'))}</h3>
+#|        <button class="btn btn-block btn-dark" data-act="eg_shop" data-what="promo">${esc(t('eng_shop_promo', { p: g.coin_promo.percent, cost: g.coin_promo.cost }))}</button>
+#|        <button class="btn btn-block btn-ghost" data-act="eg_shop" data-what="shield" style="margin-top:8px">${esc(t('eng_shield_buy', { cost: g.shield_cost }))}</button></div>
+#|        <div class="panel"><h3>🏷 ${esc(t('eng_btn_promo'))}</h3><div class="promo-row"><input class="input" id="egCode" placeholder="CODE" autocapitalize="characters"><button class="btn" data-act="eg_promo">OK</button></div></div>`;
+#|    }
+#|    openSheet(`<h2>${esc(g.title)} · ${esc(Lg('рівень', 'уровень'))} ${g.level}</h2>
+#|      <div class="xpbar"><i style="width:${pct}%"></i></div><div class="muted num" style="margin:4px 0 10px">${g.xp}/${g.xp_need} XP${g.boost ? ' · ⚡×1.5' : ''}</div>
+#|      <div class="gc-chips"><span>🪙 ${g.coins}</span><span>🎟 ${g.tickets}</span><span>⚡ ${g.energy}/${g.energy_max}</span><span>🔥 ${g.streak}</span><span>🛡 ${g.shields}</span></div>
+#|      ${g.event ? `<div class="intro">🎉 ${esc(g.event.name)} · XP ×${g.event.xp} · ${Lg('удача', 'удача')} +${g.event.luck}%</div>` : ''}
+#|      <div id="egStage" class="eg-stage"></div>
+#|      <div class="eg-actions">
+#|        <button class="btn btn-dark" data-act="eg_ci" ${g.checkin_ready ? '' : 'disabled'}>${esc(t('eng_btn_checkin'))}</button>
+#|        ${g.spin.ready ? `<button class="btn btn-buy" data-act="eg_spin">${esc(t('eng_btn_spin_free'))}</button>`
+#|          : (g.spin.tickets >= g.spin.cost ? `<button class="btn" data-act="eg_spin" data-paid="1">${esc(t('eng_btn_spin_paid', { cost: g.spin.cost }))}</button>`
+#|            : `<button class="btn btn-ghost" disabled>⏳ ${esc(egLeft(g.spin.left))}</button>`)}
+#|      </div>
+#|      <div class="seg" style="margin:12px 0">${tabs.map(x => `<button data-act="eg_tab" data-tab="${x[0]}" class="${egTab === x[0] ? 'on' : ''}">${esc(x[1].replace(/^\S+\s/, ''))}</button>`).join('')}</div>
+#|      <div id="egBody">${body}</div>
+#|      <div class="muted" style="margin-top:10px">🕹 ${esc(Lg('Міні-ігри доступні в боті: /games', 'Мини-игры доступны в боте: /games'))}</div>`);
+#|  }
+#|
+#|  async function egRefresh() { const r = await api('/engage/state'); if (r && r.enabled) { EG = r; drawGame(); } }
+#|
+#|  async function egSpin(paid) {
+#|    const stage = $('#egStage');
+#|    if (stage) stage.innerHTML = '<div class="gift shake">🎁</div>';
+#|    hap('medium');
+#|    const [r] = await Promise.all([api('/engage/spin', { paid: paid ? 1 : 0 }), new Promise(res => setTimeout(res, reduceMotion() ? 0 : 1100))]);
+#|    if (!r.ok) { toast(r.message || t('error'), 'error'); if (stage) stage.innerHTML = ''; return; }
+#|    hapN('success'); if (r.rarity === 'legendary' || r.rarity === 'mythic') hap('heavy');
+#|    const extra = [];
+#|    if (r.promo) extra.push(`🏷 <b>${esc(r.promo.code)}</b> · ${r.promo.percent}% · ${r.promo.days} ${Lg('дн.', 'дн.')}`);
+#|    if (r.boost) extra.push(Lg('⚡ Буст XP ×1.5 на 1 год', '⚡ Буст XP ×1.5 на 1 час'));
+#|    if (r.coll) extra.push(`🗂 ${esc(r.coll.emoji)} ${esc(r.coll.name)} (${r.coll.have}/${r.coll.total})`);
+#|    if (r.set_done) extra.push(Lg('🎉 Колекцію зібрано — бонус!', '🎉 Коллекция собрана — бонус!'));
+#|    if (stage) stage.innerHTML = `<div class="rv ${r.rarity}"><div class="rv-e">${RAR[r.rarity]}</div><b class="rv-t">${r.rarity.toUpperCase()}</b><div class="num">${esc(egRewards(r))}</div>${extra.map(x => `<div class="muted">${x}</div>`).join('')}</div>`;
+#|    if (window.Effects && Effects.burst && r.rarity !== 'common') Effects.burst(window.innerWidth / 2, window.innerHeight * .5, { count: r.rarity === 'mythic' ? 90 : 40, spread: 1.5 });
+#|    const keep = $('#egStage').innerHTML;
+#|    const s2 = await api('/engage/state');
+#|    if (s2 && s2.enabled) { EG = s2; drawGame(); const st = $('#egStage'); if (st) st.innerHTML = keep; }
+#|  }
+#|
 #|  async function renderProfile() {
 #|    const me = S.me;
 #|    setView(`<div class="profile-head"><div class="avatar">${esc((me.first_name || '?').charAt(0).toUpperCase())}</div>
 #|      <div><h2 style="font-size:18px">${esc(me.first_name || '')}</h2><span class="muted">${me.username ? '@' + esc(me.username) : 'ID ' + me.id}</span></div></div>
 #|      ${enabledLangs().length > 1 ? `<div class="panel"><h3>${esc(t('language'))}</h3><div class="seg">${enabledLangs().map(l => `<button data-act="lang" data-l="${l}" class="${S.lang === l ? 'on' : ''}">${l === 'uk' ? '🇺🇦 Українська' : '🇷🇺 Русский'}</button>`).join('')}</div></div>` : ''}
+#|      <button class="btn btn-block" data-act="game" style="margin-bottom:12px">${esc(t('eng_menu'))}</button>
 #|      <div id="bonusBox"></div>
 #|      <div class="panel"><h3>${esc(t('nick_ph'))}</h3><div class="promo-row" style="margin:0"><input class="input" id="pnick" value="${esc(me.roblox_nick || '')}" maxlength="40"><button class="btn btn-dark" data-act="savenick">OK</button></div></div>
 #|      <button class="btn btn-ghost btn-block" style="margin-bottom:12px" data-act="favs">💛 ${esc(t('favorites'))} (${S.favs.size})</button>
@@ -5679,6 +7972,31 @@ if __name__ == "__main__":
 #|          if (sheetOpen()) closeSheet();
 #|        } else toast(t('stock_err'), 'error');
 #|        break;
+#|      }
+#|      case 'game': { openGame(); break; }
+#|      case 'eg_tab': { egTab = el.dataset.tab; hapS(); drawGame(); break; }
+#|      case 'eg_ci': {
+#|        const r = await api('/engage/checkin', {});
+#|        if (!r.ok) { toast(r.message || t('error'), 'warn'); break; }
+#|        toast(`${t('eng_btn_checkin').replace(/^\S+\s/, '')}: 🔥 ${r.streak} · ${egRewards(r.reward)}`, 'success');
+#|        if (r.saved) toast(Lg('🛡 Щит врятував серію', '🛡 Щит спас серию'), 'info');
+#|        if (r.milestone && window.Effects && Effects.burst) Effects.burst(window.innerWidth / 2, window.innerHeight * .4, { count: 70, spread: 1.6 });
+#|        egRefresh(); break;
+#|      }
+#|      case 'eg_spin': { await egSpin(!!el.dataset.paid); break; }
+#|      case 'eg_q': {
+#|        const r = await api('/engage/quest', { key: el.dataset.key });
+#|        toast(r.ok ? t('eng_quest_done', { lines: r.text }) : (r.message || t('error')), r.ok ? 'success' : 'warn'); egRefresh(); break;
+#|      }
+#|      case 'eg_promo': {
+#|        const code = ($('#egCode') || {}).value || '';
+#|        if (!code.trim()) break;
+#|        const r = await api('/engage/promo', { code });
+#|        toast(r.ok ? r.text : (r.message || t('error')), r.ok ? 'success' : 'warn'); if (r.ok) egRefresh(); break;
+#|      }
+#|      case 'eg_shop': {
+#|        const r = await api('/engage/shop', { what: el.dataset.what });
+#|        toast(r.message || t('error'), r.ok ? 'success' : 'warn'); egRefresh(); break;
 #|      }
 #|      case 'clearq': {
 #|        const f = S.filters[S.tab]; if (f) { f.q = ''; const q = $('#q'); if (q) { q.value = ''; q.focus(); } $('#sbar') && $('#sbar').classList.remove('has'); hapS(); loadList(S.tab); }
@@ -6033,7 +8351,7 @@ if __name__ == "__main__":
 #|  const ask = msg => (tg && tg.showConfirm) ? new Promise(res => tg.showConfirm(msg, res)) : Promise.resolve(confirm(msg));
 #|
 #|  const TABS = [['dash', '📊 Огляд'], ['products', '📦 Товари'], ['orders', '🧾 Замовлення'], ['design', '🎨 Дизайн'], ['effects', '❄️ Ефекти'],
-#|    ['upg', '🎰 Апгрейдер'], ['shop', '⚙️ Магазин'], ['bonus', '🎁 Бонуси'], ['texts', '✏️ Тексти'], ['payments', '💳 Оплата'], ['promos', '🏷 Промокоди'], ['banners', '🖼 Банери'],
+#|    ['upg', '🎰 Апгрейдер'], ['shop', '⚙️ Магазин'], ['bonus', '🎁 Бонуси'], ['game', '🎮 Ігри'], ['texts', '✏️ Тексти'], ['payments', '💳 Оплата'], ['promos', '🏷 Промокоди'], ['banners', '🖼 Банери'],
 #|    ['users', '👥 Юзери'], ['broadcast', '📣 Розсилка'], ['more', '📜 Відгуки/Логи']];
 #|  let tab = 'dash';
 #|  const main = $('#main');
@@ -6045,7 +8363,7 @@ if __name__ == "__main__":
 #|    tab = k;
 #|    $$('#tabs .pill').forEach(b => b.classList.toggle('on', b.dataset.tab === k));
 #|    main.innerHTML = '<div class="skel"></div>';
-#|    ({ dash, products, orders, design: () => settingsTab('design'), effects: () => settingsTab('effects'), shop: () => settingsTab('shop'), bonus: () => settingsTab('bonus'), upg: upgTab, texts, payments, promos, banners, users, broadcast, more }[k])();
+#|    ({ dash, products, orders, design: () => settingsTab('design'), effects: () => settingsTab('effects'), shop: () => settingsTab('shop'), bonus: () => settingsTab('bonus'), game: () => settingsTab('game'), upg: upgTab, texts, payments, promos, banners, users, broadcast, more }[k])();
 #|  }
 #|
 #|  // ───────────── універсальна форма налаштувань ─────────────
@@ -6069,6 +8387,22 @@ if __name__ == "__main__":
 #|      ['effect_size', 'Розмір (0.4–3)', 'number', { min: 0.4, max: 3, step: 0.1 }],
 #|      ['effect_opacity', 'Прозорість (0.1–1)', 'number', { min: 0.1, max: 1, step: 0.05 }],
 #|      ['effect_color', 'Колір (для снігу/бульбашок)', 'color'], ['effect_emoji', 'Свої емодзі (напр. 🐾🔪💛)', 'text'],
+#|    ],
+#|    game: [
+#|      ['eng_on', 'Ігровий центр увімкнено', 'toggle'], ['eng_tz', 'Часовий пояс (зсув від UTC, год)', 'number'],
+#|      ['eng_coin_mult', 'Множник монетних нагород (баланс економіки)', 'number', { min: 0, step: 0.1 }], ['eng_xp_mult', 'Множник XP', 'number', { min: 0, step: 0.1 }],
+#|      ['eng_spin_cd_h', 'Безкоштовна крутка раз на N годин', 'number', { min: 0 }], ['eng_spin_ticket_cost', 'Ціна додаткової крутки, квитків', 'number', { min: 1 }],
+#|      ['eng_loot_weights', 'Шанси лут-боксу (JSON: common/rare/epic/legendary/mythic)', 'text'],
+#|      ['eng_energy_max', 'Макс. енергії', 'number', { min: 1 }], ['eng_energy_regen_min', '1 енергія за N хвилин', 'number', { min: 1 }],
+#|      ['eng_game_base', 'База нагороди міні-ігор (монети)', 'number', { min: 1 }], ['eng_game_daily_cap', 'Денний ліміт монет з міні-ігор', 'number', { min: 0 }],
+#|      ['eng_checkin_coins', 'Монети за відмітку (база)', 'number', { min: 0 }], ['eng_shield_cost', 'Ціна щита серії, монет', 'number', { min: 0 }], ['eng_shield_max', 'Макс. щитів', 'number', { min: 0 }],
+#|      ['eng_order_coin_rate', 'Монет за 1 одиницю суми замовлення', 'number', { min: 0, step: 0.1 }], ['eng_order_xp', 'XP за оплачене замовлення', 'number', { min: 0 }],
+#|      ['eng_coin_promo_cost', 'Обмін: ціна промокоду-знижки, монет', 'number', { min: 1 }], ['eng_coin_promo_percent', 'Обмін: знижка, %', 'number', { min: 0, max: 90 }],
+#|      ['eng_promo_percent', 'Мікро-знижка з лут-боксу, %', 'number', { min: 0, max: 90 }], ['eng_promo_days', 'Термін дії промокодів з гри, днів', 'number', { min: 1 }],
+#|      ['eng_feed_on', 'Стрічка дропів увімкнена', 'toggle'], ['eng_feed_names', 'Імена в стрічці: mask / show / hide', 'text'], ['eng_feed_min_coins', 'Мін. виграш для стрічки', 'number', { min: 0 }],
+#|      ['eng_event_on', 'Івент увімкнено', 'toggle'], ['eng_event_name', 'Назва івенту', 'text'], ['eng_event_xp', 'Івент: множник XP', 'number', { min: 1, step: 0.1 }],
+#|      ['eng_event_luck', 'Івент: бонус удачі (0.5 = +50%)', 'number', { min: 0, step: 0.1 }], ['eng_event_until', 'Івент до (unix-час, 0 = без обмеження)', 'number', { min: 0 }],
+#|      ['eng_lucky_from', 'Щасливі години: від (0–23)', 'number', { min: 0, max: 23 }], ['eng_lucky_to', 'Щасливі години: до (0–23; рівні = вимк.)', 'number', { min: 0, max: 23 }],
 #|    ],
 #|    bonus: [
 #|      ['vip_on', 'VIP / постійний покупець: автознижка', 'toggle'], ['vip_percent', 'VIP-знижка, %', 'number', { min: 0, max: 90, step: 0.5 }],
@@ -6456,8 +8790,8 @@ if __name__ == "__main__":
 #|  });
 #|  const promos = crud({
 #|    title: 'Промокод', load: () => api('promos'), empty: 'Промокодів ще немає',
-#|    fields: [['code', 'Код'], ['percent', 'Знижка, %', 'number'], ['fixed', 'Знижка фіксована', 'number'], ['uses_left', 'Скільки разів (-1 = безліміт)', 'number'], ['min_total', 'Мін. сума замовлення', 'number'], ['active', 'Активний', 'toggle']],
-#|    rowText: p => `<b>${esc(p.code)}</b><span class="muted">${p.percent ? p.percent + '%' : ''} ${p.fixed ? '−' + p.fixed : ''} · залишилось: ${p.uses_left < 0 ? '∞' : p.uses_left} ${p.active ? '' : '· вимк.'}</span>`,
+#|    fields: [['code', 'Код'], ['percent', 'Знижка, %', 'number'], ['fixed', 'Знижка фіксована', 'number'], ['uses_left', 'Скільки разів (-1 = безліміт)', 'number'], ['min_total', 'Мін. сума замовлення', 'number'], ['days', 'Діє днів від збереження (порожньо = без терміну)', 'number'], ['first_only', 'Лише для першого замовлення', 'toggle'], ['category', 'Лише категорія/гра (напр. adopt, mm2)'], ['reward_kind', 'Нагорода-ресурс: coins / tickets / energy / xp (порожньо = знижка)'], ['reward_value', 'Кількість ресурсу', 'number'], ['active', 'Активний', 'toggle']],
+#|    rowText: p => `<b>${esc(p.code)}</b><span class="muted">${p.percent ? p.percent + '%' : ''} ${p.fixed ? '−' + p.fixed : ''} · залишилось: ${p.uses_left < 0 ? '∞' : p.uses_left} ${p.reward_kind ? '· ' + esc(p.reward_kind) + '=' + p.reward_value : ''} ${p.expires ? '· до ' + fmtDate(p.expires) : ''} ${p.first_only ? '· 1-е замовл.' : ''} ${p.active ? '' : '· вимк.'}</span>`,
 #|    save: d => api('promo', d), del: p => api('promo/delete', { code: p.code }),
 #|  });
 #|  const banners = crud({
