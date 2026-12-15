@@ -15,7 +15,7 @@ import shutil
 import sys
 from pathlib import Path
 
-VERSION = "2026-12-15.1"
+VERSION = "2026-12-15.2"
 ROOT = Path(__file__).resolve().parent
 APP = ROOT / "shopbot"
 P = "#|"
@@ -4236,7 +4236,15 @@ if __name__ == "__main__":
 #|    s = await db.public_settings()
 #|    numbers = await db.fetchone("SELECT COALESCE(SUM(sold),0) sold, COUNT(*) items FROM products WHERE active=1")
 #|    rating = await db.fetchone("SELECT COALESCE(AVG(rating),0) r, COUNT(*) c FROM reviews WHERE visible=1")
+#|    try:
+#|        import vault
+#|        _w = await vault.wallet(u["id"])
+#|        wallet_info = {"balance": vault.U(_w["bal"]), "cur": s.get("currency", "₴"), "frozen": bool(_w["frozen"])}
+#|    except Exception as e:                               # баланс не повинен ламати запуск апки
+#|        log.warning("bootstrap wallet: %s", e)
+#|        wallet_info = None
 #|    return j({
+#|        "wallet": wallet_info,
 #|        "user": {"id": u["id"], "first_name": u["first_name"], "username": u["username"], "lang": u["lang"],
 #|                 "roblox_nick": u["roblox_nick"], "is_admin": request["is_admin"]},
 #|        "settings": s,
@@ -4330,6 +4338,46 @@ if __name__ == "__main__":
 #|        msg = await db.t(err, u["lang"], n=services.money(s.get("min_order", 0), s.get("currency", "₴")))
 #|        return j({"ok": False, "error": err, "message": msg}, 400)
 #|    return j({"ok": True, "order": order})
+#|
+#|
+#|async def api_order_balance(request):
+#|    """Створити замовлення з кошика й одразу оплатити з балансу RKIFY Pay (одним запитом)."""
+#|    import vault
+#|    u, b = request["user"], await body(request)
+#|    promo = (b.get("promo") or "").strip()
+#|    nick = (b.get("nick") or "").strip()
+#|    if not nick:
+#|        return j({"ok": False, "error": "nick_required", "message": await db.t("nick_required", u["lang"])}, 400)
+#|    cart = await cart_payload(u["id"], promo)
+#|    if not cart["items"]:
+#|        return j({"ok": False, "error": "empty", "message": "Кошик порожній"}, 400)
+#|    w = await vault.wallet(u["id"])
+#|    need = vault.K(cart["total"])
+#|    if w["frozen"]:
+#|        return j({"ok": False, "error": "frozen"}, 400)
+#|    if w["bal"] < need:
+#|        return j({"ok": False, "error": "no_funds", "need": cart["total"], "have": vault.U(w["bal"])}, 400)
+#|    pays = await db.payments(True) or await db.payments(False)
+#|    if not pays:
+#|        return j({"ok": False, "error": "no_payments"}, 400)
+#|    pid = to_int(b.get("payment_id"))
+#|    if not any(p["id"] == pid for p in pays):
+#|        pid = pays[0]["id"]
+#|    order, err = await services.create_order(request.app["bot"], u, nick, pid, promo, (b.get("comment") or "")[:300],
+#|                                             source="miniapp", to_inv=to_int(b.get("to_inv")))
+#|    if err:
+#|        s = await db.settings()
+#|        msg = await db.t(err, u["lang"], n=services.money(s.get("min_order", 0), s.get("currency", "₴")))
+#|        return j({"ok": False, "error": err, "message": msg}, 400)
+#|    ok, perr = await vault.pay_order(request.app["bot"], u, order["id"])
+#|    if not ok:
+#|        try:
+#|            await services.set_status(request.app["bot"], order["id"], "cancelled", u["id"])
+#|        except Exception as e:
+#|            log.warning("cancel after failed balance pay: %s", e)
+#|        return j({"ok": False, "error": perr or "no_funds"}, 400)
+#|    w2 = await vault.wallet(u["id"])
+#|    return j({"ok": True, "order": order, "balance": vault.U(w2["bal"])})
 #|
 #|
 #|async def api_orders(request):
@@ -4905,6 +4953,8 @@ if __name__ == "__main__":
 #|    resp = await handler(request)
 #|    if request.path.endswith((".html", ".js", ".css")) or request.path == "/":
 #|        resp.headers["Cache-Control"] = "no-cache"
+#|    elif request.path.startswith("/api/"):
+#|        resp.headers["Cache-Control"] = "no-store"      # баланс та стан гри мають бути завжди свіжими
 #|    return resp
 #|
 #|
@@ -4926,6 +4976,7 @@ if __name__ == "__main__":
 #|    r.add_post("/api/promo", api_promo)
 #|    r.add_get("/api/payments", api_payments)
 #|    r.add_post("/api/order", api_order_create)
+#|    r.add_post("/api/order/balance", api_order_balance)
 #|    r.add_get("/api/orders", api_orders)
 #|    r.add_post("/api/order/cancel", api_order_cancel)
 #|    r.add_post("/api/lang", api_lang)
@@ -6140,6 +6191,7 @@ if __name__ == "__main__":
 #|<link rel="stylesheet" href="/tma.css">
 #|<link rel="stylesheet" href="/arcade.css">
 #|<link rel="stylesheet" href="/pets.css">
+#|<link rel="stylesheet" href="/polish.css">
 #|<script src="https://telegram.org/js/telegram-web-app.js"></script>
 #|<script>window.__petsReady=new Promise(function(r){window.__petsResolve=r;});</script>
 #|</head>
@@ -6181,6 +6233,9 @@ if __name__ == "__main__":
 #|<script src="/app.js"></script>
 #|<script src="/arcade.js"></script>
 #|<script src="/pets.js"></script>
+#|<script src="/polish.js"></script>
+#|<script src="/arena2.js"></script>
+#|<script src="/market2.js"></script>
 #|</body>
 #|</html>
 #|@@END
@@ -7291,6 +7346,7 @@ if __name__ == "__main__":
 #|        <div class="field"><label>${esc(t('choose_payment'))}</label>${pays}</div>
 #|        <p class="muted">${esc(t('pay_note'))}</p>
 #|        <button class="btn btn-buy btn-block" data-act="checkout" ${S.payments.length ? '' : 'disabled'}>${esc(t('place_order'))} · ${money(c.total)}</button>
+#|        <button class="btn btn-bal btn-block" style="margin-top:10px" data-act="balconfirm">💳 ${esc(S.lang === 'ru' ? 'Оплатить с баланса' : 'Оплатити з балансу')} · ${money(c.total)}</button>
 #|      </div>`);
 #|    $('#nick').addEventListener('input', e => S.nick = e.target.value);
 #|    $('#comment').addEventListener('input', e => S.comment = e.target.value);
@@ -7310,6 +7366,40 @@ if __name__ == "__main__":
 #|    S.cart = { items: [], subtotal: 0, discount: 0, total: 0, promo: '' }; S.promo = ''; S.comment = '';
 #|    S.me.roblox_nick = S.nick; updateBadge();
 #|    openSheet(`<div class="empty"><span class="big">🎉</span><h2>${esc(t('order_created', { id: r.order.id }))}</h2></div>
+#|      <button class="btn btn-buy btn-block" data-act="closeapp">${esc(t('open_bot'))}</button>`);
+#|    go('cart');
+#|  }
+#|
+#|  // ───────────── оплата з балансу RKIFY Pay (в один тап) ─────────────
+#|  function balConfirm() {
+#|    const c = S.cart, b = window.RKBAL && window.RKBAL.get(), bal = b ? b.balance : 0, total = c.total, enough = bal >= total, ru = S.lang === 'ru';
+#|    if (!S.nick) S.nick = S.me.roblox_nick || '';
+#|    openSheet(`<div class="balpay"><div class="bp-ico">💳</div><h2>${ru ? 'Оплата с баланса' : 'Оплата з балансу'}</h2>
+#|      <div class="bp-sum"><span>${ru ? 'К оплате' : 'До сплати'}</span><b>${money(total)}</b></div>
+#|      <div class="bp-line"><span>${ru ? 'Твой баланс' : 'Твій баланс'}</span><b class="${enough ? 'ok' : 'bad'}">${money(bal)}</b></div>
+#|      <div class="bp-line"><span>${ru ? 'После оплаты' : 'Після оплати'}</span><b>${money(Math.max(0, bal - total))}</b></div>
+#|      <div class="field" style="margin-top:12px"><label>${esc(t('nick_ph'))}</label><input class="input" id="balNick" value="${esc(S.nick)}" maxlength="40" autocomplete="off"></div>
+#|      ${enough ? `<button class="btn btn-buy btn-block" data-act="balgo">⚡ ${ru ? 'Оплатить' : 'Оплатити'} ${money(total)}</button>`
+#|        : `<div class="bp-need">${ru ? 'Не хватает' : 'Не вистачає'} <b>${money(total - bal)}</b></div><button class="btn btn-buy btn-block" data-go="wallet">➕ ${ru ? 'Пополнить баланс' : 'Поповнити баланс'}</button>`}
+#|      <p class="muted" style="text-align:center;margin-top:10px">🛡 ${ru ? 'Деньги списываются сразу, заказ уходит админу.' : 'Гроші списуються одразу, замовлення йде адміну.'}</p></div>`);
+#|  }
+#|  async function balGo(el) {
+#|    const ru = S.lang === 'ru', nick = (($('#balNick') || {}).value || '').trim();
+#|    if (!nick) { toast(t('nick_required'), 'warn'); return; }
+#|    if (S.settings.shop_open !== '1') { toast(t('shop_closed'), 'warn'); return; }
+#|    el.disabled = true; S.nick = nick;
+#|    const r = await api('/order/balance', { nick, promo: S.cart.promo || '', comment: S.comment || '', to_inv: S.toInv ? 1 : 0 });
+#|    el.disabled = false;
+#|    if (!r.ok) {
+#|      if (r.error === 'no_funds') { toast(ru ? 'Недостаточно средств на балансе' : 'Недостатньо коштів на балансі', 'error'); if (window.RKBAL) window.RKBAL.refresh(); balConfirm(); return; }
+#|      if (r.error === 'frozen') { toast(ru ? 'Карта заморожена' : 'Картку заморожено', 'error'); return; }
+#|      toast(r.message || t('error'), 'error'); return;
+#|    }
+#|    hapN('success'); if (window.Effects && Effects.burst) Effects.burst(window.innerWidth / 2, window.innerHeight * .4, { count: 70, spread: 1.6 });
+#|    if (window.RKBAL) window.RKBAL.set({ balance: r.balance }, true);
+#|    S.cart = { items: [], subtotal: 0, discount: 0, total: 0, promo: '' }; S.promo = ''; S.comment = ''; S.me.roblox_nick = nick; updateBadge();
+#|    openSheet(`<div class="empty"><span class="big">🎉</span><h2>${ru ? `Заказ #${r.order.id} оплачен!` : `Замовлення #${r.order.id} оплачено!`}</h2>
+#|      <p class="muted">${ru ? 'Админ уже получил заказ и скоро передаст предметы в Roblox.' : 'Адмін уже отримав замовлення й скоро передасть предмети в Roblox.'}</p></div>
 #|      <button class="btn btn-buy btn-block" data-act="closeapp">${esc(t('open_bot'))}</button>`);
 #|    go('cart');
 #|  }
@@ -7632,7 +7722,8 @@ if __name__ == "__main__":
 #|      <p class="desc">${esc(desc(p))}</p>
 #|      ${S.settings.show_sold === '1' && p.sold ? `<div class="muted">${esc(t('sold_n', { n: p.sold }))}</div>` : ''}
 #|      ${p.stock === 0 ? '' : `<div style="display:flex;gap:10px;margin-top:14px"><button class="btn btn-ghost" style="flex:1" data-act="add" data-id="${p.id}">${esc(q ? t('in_cart') : t('add_to_cart'))}</button>
-#|      <button class="btn btn-buy" style="flex:1" data-act="buynow" data-id="${p.id}">${esc(t('buy_now'))}</button></div>`}
+#|      <button class="btn btn-buy" style="flex:1" data-act="buynow" data-id="${p.id}">${esc(t('buy_now'))}</button></div>
+#|      <button class="btn btn-bal btn-block" style="margin-top:10px" data-act="balbuy" data-id="${p.id}">💳 ${esc(S.lang === 'ru' ? 'Купить с баланса' : 'Купити за баланс')} · ${money(p.price)}</button>`}
 #|      ${r.reviews && r.reviews.length ? `<div class="section-title">${esc(t('reviews_title'))}</div>${r.reviews.map(reviewHTML).join('')}` : ''}`);
 #|  }
 #|
@@ -7733,6 +7824,9 @@ if __name__ == "__main__":
 #|        break;
 #|      }
 #|      case 'buynow': { if (!inCart(id)) await setQty(id, 1); closeSheet(); go('cart'); break; }
+#|      case 'balbuy': { if (!inCart(id)) { const rr = await setQty(id, 1); if (!rr.items) { toast(t('stock_err'), 'error'); break; } } updateBadge(); balConfirm(); break; }
+#|      case 'balconfirm': { balConfirm(); break; }
+#|      case 'balgo': { await balGo(el); break; }
 #|      case 'fav': {
 #|        hap(); const r = await api('/fav', { product_id: id });
 #|        r.fav ? S.favs.add(id) : S.favs.delete(id);
@@ -7804,6 +7898,7 @@ if __name__ == "__main__":
 #|    }
 #|    S.me = r.user; S.settings = r.settings; S.texts = r.texts; S.lang = r.user.lang || 'uk';
 #|    S.banners = r.banners; S.favs = new Set(r.favs); S.cart = r.cart; S.numbers = r.numbers;
+#|    try { if (window.RKBAL && r.wallet) window.RKBAL.set(r.wallet, false); } catch (e) {}   // баланс угорі видно одразу, без відкриття картки
 #|    applyViewport(); applyTheme(); applyLabels(); updateBadge();
 #|    try { await Promise.race([window.__petsReady || Promise.resolve(), new Promise(r => setTimeout(r, 3500))]); if (window.PETS && window.PETS.ensureReg) await window.PETS.ensureReg(); } catch (e) { console.warn(e); }
 #|    if (window.RKX) { try { window.RKX.init(window.RK); } catch (e) { console.warn(e); } }
@@ -7910,7 +8005,14 @@ if __name__ == "__main__":
 #|    ctx.globalAlpha = o.alpha;
 #|    ctx.save(); ctx.translate(o.x, o.y);
 #|    if (cfg.emoji || p.kind === 'emoji') {
-#|      ctx.rotate(Math.sin(o.sway) * 0.4); ctx.font = o.r + 'px serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(o.ch, 0, 0);
+#|      ctx.rotate(Math.sin(o.sway) * 0.4);
+#|      if (o.ch === '\u{1FA99}') {                       // золота векторна монета замість сірої емодзі
+#|        const r = o.r * 0.5, g = ctx.createRadialGradient(-r * .3, -r * .35, r * .1, 0, 0, r);
+#|        g.addColorStop(0, '#fff7b8'); g.addColorStop(.4, '#ffd23f'); g.addColorStop(.8, '#f0a000'); g.addColorStop(1, '#b86a00');
+#|        ctx.beginPath(); ctx.arc(0, 0, r, 0, 6.2832); ctx.fillStyle = g; ctx.fill(); ctx.lineWidth = Math.max(1, r * .14); ctx.strokeStyle = '#a35c00'; ctx.stroke();
+#|        ctx.beginPath(); ctx.arc(0, 0, r * .68, 0, 6.2832); ctx.lineWidth = Math.max(1, r * .08); ctx.strokeStyle = 'rgba(140,70,0,.55)'; ctx.stroke();
+#|        ctx.beginPath(); ctx.arc(0, 0, r * .8, 3.4, 4.6); ctx.lineWidth = Math.max(1, r * .12); ctx.strokeStyle = 'rgba(255,255,255,.75)'; ctx.stroke();
+#|      } else { ctx.font = o.r + 'px serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(o.ch, 0, 0); }
 #|    } else if (p.kind === 'confetti') {
 #|      ctx.rotate(o.rot); ctx.fillStyle = o.color; ctx.fillRect(-o.r / 2, -o.r / 4, o.r, o.r / 2);
 #|    } else if (p.kind === 'bubble') {
@@ -12875,7 +12977,7 @@ if __name__ == "__main__":
 #|
 #|  const RAR = { common: '#9aa3b2', uncommon: '#5ad17a', rare: '#4aa3ff', ultra_rare: '#b46bff', legendary: '#ffb020', godly: '#ff4d6d', ancient: '#22e6c8', unique: '#ff7ad9', vintage: '#d9b38c' };
 #|  const rcol = r => RAR[r] || RAR.common;
-#|  const photo = p => (p ? R.photoUrl(p) : '');
+#|  const photo = p => (p ? R.photoUrl(typeof p === 'string' ? { photo: p } : p) : '');
 #|
 #|  // ───────────── стан ─────────────
 #|  let ST = { inv: [], fees: {}, wallet: {}, me: {}, catalog: [] };
@@ -13211,5 +13313,821 @@ if __name__ == "__main__":
 #|  R = window.RK;
 #|  if (window.RKX) { const oi = window.RKX.init; window.RKX.init = function (rk) { oi.call(this, rk); try { P.boot(); } catch (e) { console.warn('pets boot', e); } }; }
 #|  if (window.__petsResolve) window.__petsResolve();
+#|})();
+#|@@END
+#|@@FILE shopbot/webapp/polish.css
+#|/* RKIFY polish: золота монета, живий баланс, нова арена та маркет 2.0 */
+#|:root { --coin: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3CradialGradient id='g' cx='.35' cy='.3' r='.85'%3E%3Cstop offset='0' stop-color='%23fff7b8'/%3E%3Cstop offset='.35' stop-color='%23ffd23f'/%3E%3Cstop offset='.75' stop-color='%23f0a000'/%3E%3Cstop offset='1' stop-color='%23b86a00'/%3E%3C/radialGradient%3E%3ClinearGradient id='r' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%23fff1a0'/%3E%3Cstop offset='.5' stop-color='%23e59500'/%3E%3Cstop offset='1' stop-color='%238a4b00'/%3E%3C/linearGradient%3E%3C/defs%3E%3Ccircle cx='32' cy='32' r='30' fill='url(%23r)'/%3E%3Ccircle cx='32' cy='32' r='26' fill='url(%23g)'/%3E%3Ccircle cx='32' cy='32' r='21' fill='none' stroke='%23b36b00' stroke-opacity='.55' stroke-width='2'/%3E%3Cpath d='M32 17l4.4 9 9.9 1.4-7.2 7 1.8 9.8L32 39.4l-8.9 4.8 1.8-9.8-7.2-7 9.9-1.4z' fill='%23fff2a8' stroke='%23b36b00' stroke-opacity='.6' stroke-width='1.4' stroke-linejoin='round'/%3E%3Cpath d='M14 22a21 21 0 0 1 14-9' fill='none' stroke='%23fff' stroke-opacity='.75' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E"); --gold1: #fff0a0; --gold2: #ffc933; --gold3: #ff9d00; }
+#|
+#|/* ───────── золота монета замість сірої емодзі 🪙 ───────── */
+#|rk-coin.cn { display: inline-block; width: 1.12em; height: 1.12em; vertical-align: -.2em; margin: 0 .1em 0 0; background: var(--coin) center / contain no-repeat; filter: drop-shadow(0 .05em .05em rgba(120, 60, 0, .5)); flex: none; }
+#|body.anim rk-coin.cn.spin { animation: cnSpin 3.6s linear infinite; }
+#|@keyframes cnSpin { 0% { transform: rotateY(0); } 100% { transform: rotateY(360deg); } }
+#|.ar-coin { background: none !important; box-shadow: none !important; font-size: 0 !important; filter: drop-shadow(0 14px 22px rgba(255, 170, 0, .45)); }
+#|.ar-coin rk-coin.cn { width: 100%; height: 100%; margin: 0; vertical-align: top; }
+#|.ar-coin.flip { animation: arCoin 1s var(--ease); }
+#|
+#|/* ───────── баланс угорі ───────── */
+#|.tma .chip-wal { background: linear-gradient(135deg, rgba(255, 201, 51, .26), rgba(255, 140, 0, .12)); border: 1px solid rgba(255, 201, 51, .5); box-shadow: 0 0 18px -6px rgba(255, 190, 50, .7), inset 0 1px 0 rgba(255, 255, 255, .25); }
+#|.tma .chip-wal b { color: var(--gold1); text-shadow: 0 1px 6px rgba(255, 150, 0, .5); min-width: 1ch; }
+#|.tma .chip-wal.bump { animation: balBump .8s var(--spring); }
+#|@keyframes balBump { 0% { transform: scale(1); } 30% { transform: scale(1.18); box-shadow: 0 0 28px 2px rgba(255, 201, 51, .8); } 100% { transform: scale(1); } }
+#|
+#|/* ───────── спільне оновлення дизайну ігор ───────── */
+#|.tma .ar-chips { gap: 8px; }
+#|.tma .ar-chips span { display: inline-flex; align-items: center; gap: 2px; padding: 8px 13px; background: linear-gradient(160deg, var(--glass-3), var(--glass)); border: 1px solid var(--stroke-hi); box-shadow: 0 6px 16px -10px rgba(0, 0, 0, .8); }
+#|.tma .ar-chips span:first-child { color: var(--gold1); border-color: rgba(255, 201, 51, .5); background: linear-gradient(160deg, rgba(255, 201, 51, .22), var(--glass)); }
+#|.tma .ar-h h2 { font-family: var(--display); letter-spacing: .2px; }
+#|.tma .panel.ar-center, .tma .ar-jp { position: relative; overflow: hidden; border-radius: 26px; border: 1px solid var(--stroke-hi); background: radial-gradient(120% 80% at 50% -10%, color-mix(in srgb, var(--accent) 22%, transparent), transparent 60%), linear-gradient(170deg, var(--glass-3), var(--glass)); box-shadow: 0 18px 40px -26px rgba(0, 0, 0, .9); }
+#|.tma .ar-stage { border-radius: 22px; background: radial-gradient(70% 90% at 50% 50%, color-mix(in srgb, var(--accent) 14%, transparent), transparent 75%); }
+#|.tma .ar-big:not(.ar-win):not(.ar-lose) { background: linear-gradient(180deg, var(--gold1), var(--gold2) 60%, var(--gold3)); -webkit-background-clip: text; background-clip: text; color: transparent; filter: drop-shadow(0 2px 10px rgba(255, 160, 0, .3)); }
+#|.tma .ar-big .cn, .tma .ar-big rk-coin { -webkit-text-fill-color: initial; }
+#|.tma .ar-bets { gap: 8px; }
+#|.tma .ar-bets button { min-height: 46px; border-radius: 15px; transition: transform .2s var(--spring), box-shadow .2s; }
+#|.tma .ar-bets button.on { background: linear-gradient(135deg, var(--gold1), var(--gold2) 55%, var(--gold3)); color: #4a2a00; border-color: transparent; box-shadow: 0 8px 20px -8px rgba(255, 170, 0, .85); transform: translateY(-2px); }
+#|.tma .ar-chest { width: 92px; height: 92px; border-radius: 26px; font-size: 54px; background: linear-gradient(160deg, var(--glass-3), var(--glass)); border: 1px solid var(--stroke-hi); box-shadow: 0 14px 26px -16px #000; }
+#|.tma .ar-mines button { border-radius: 16px; box-shadow: inset 0 1px 0 rgba(255, 255, 255, .12), 0 6px 12px -8px #000; }
+#|.tma .ar-reel { box-shadow: inset 0 0 22px rgba(0, 0, 0, .55); }
+#|.tma .ar-canvas { box-shadow: 0 18px 40px -24px rgba(0, 0, 0, .9); }
+#|.tma .ar-lb { padding: 10px 6px; border-radius: 14px; } .tma .ar-lb:nth-child(odd) { background: rgba(255, 255, 255, .025); }
+#|
+#|@media (prefers-reduced-motion: reduce) { rk-coin.cn.spin, .chip-wal.bump { animation: none !important; } }
+#|
+#|/* ═════════════ АРЕНА 2.0 ═════════════ */
+#|.ax-hero { position: relative; overflow: hidden; border-radius: 28px; padding: 16px; margin: 2px 0 14px; color: #fff; border: 1px solid rgba(255, 255, 255, .2);
+#|  background: radial-gradient(120% 140% at 0% 0%, #6d28d9 0, transparent 55%), radial-gradient(120% 120% at 100% 0%, #db2777 0, transparent 52%), radial-gradient(100% 120% at 50% 125%, #f59e0b 0, transparent 58%), #14102b;
+#|  box-shadow: 0 26px 50px -24px rgba(124, 58, 237, .75), inset 0 1px 0 rgba(255, 255, 255, .28); }
+#|body.anim .ax-hero::before { content: ""; position: absolute; inset: -40%; background: conic-gradient(from 0deg, transparent 0 60%, rgba(255, 255, 255, .13) 75%, transparent 90%); animation: arSpin 14s linear infinite; pointer-events: none; }
+#|.ax-fl { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
+#|.ax-fl rk-coin { position: absolute; bottom: -24px; font-size: 20px; opacity: .85; }
+#|body.anim .ax-fl rk-coin { animation: axRise linear infinite; }
+#|@keyframes axRise { 0% { transform: translateY(0) rotate(0) scale(.7); opacity: 0; } 15% { opacity: .9; } 100% { transform: translateY(-190px) rotate(300deg) scale(1.1); opacity: 0; } }
+#|.ax-top, .ax-coins, .ax-pills, .ax-xp, .ax-sub { position: relative; z-index: 1; }
+#|.ax-top { display: flex; align-items: center; gap: 12px; }
+#|.ax-av { --p: 0; width: 62px; height: 62px; border-radius: 50%; flex: none; display: grid; place-items: center; font-size: 31px; position: relative; color: #fff; background: conic-gradient(var(--gold2) calc(var(--p) * 1%), rgba(255, 255, 255, .2) 0); box-shadow: 0 0 22px -4px rgba(255, 201, 51, .7); transition: transform .25s var(--spring); }
+#|.ax-av::before { content: ""; position: absolute; inset: 5px; border-radius: 50%; background: radial-gradient(circle at 30% 25%, #3b2a7a, #1b1536); }
+#|.ax-av > span { position: relative; } .ax-av:active { transform: scale(.92); }
+#|.ax-av em { position: absolute; right: -4px; bottom: -4px; z-index: 2; min-width: 24px; height: 24px; padding: 0 5px; border-radius: 12px; display: grid; place-items: center; font-style: normal; font-size: 12px; font-weight: 800; color: #4a2a00; background: linear-gradient(135deg, var(--gold1), var(--gold3)); border: 2px solid #1b1536; }
+#|.ax-who { flex: 1; min-width: 0; } .ax-who b { display: block; font-family: var(--display); font-size: 17px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } .ax-who span { font-size: 12px; opacity: .8; }
+#|.ax-streak { display: inline-flex; align-items: center; gap: 4px; padding: 6px 11px; border-radius: 999px; font-weight: 800; font-size: 13px; background: rgba(255, 120, 40, .25); border: 1px solid rgba(255, 150, 60, .55); }
+#|.ax-coins { display: flex; align-items: center; gap: 10px; margin: 14px 0 10px; }
+#|.ax-coins rk-coin.cn { font-size: 42px; margin: 0; vertical-align: baseline; }
+#|.ax-coins b { font-family: var(--display); font-size: 40px; line-height: 1; font-variant-numeric: tabular-nums; background: linear-gradient(180deg, #fff7c2, var(--gold2) 60%, var(--gold3)); -webkit-background-clip: text; background-clip: text; color: transparent; filter: drop-shadow(0 2px 10px rgba(255, 170, 0, .5)); }
+#|.ax-coins span { align-self: flex-end; font-size: 12px; font-weight: 800; opacity: .75; padding-bottom: 5px; }
+#|.ax-pills { display: flex; gap: 8px; flex-wrap: wrap; }
+#|.ax-pill { display: inline-flex; align-items: center; gap: 6px; padding: 7px 12px; border-radius: 999px; background: rgba(255, 255, 255, .13); border: 1px solid rgba(255, 255, 255, .22); backdrop-filter: blur(8px); font-weight: 800; font-size: 13px; color: #fff; font-variant-numeric: tabular-nums; transition: transform .2s var(--spring); } button.ax-pill:active { transform: scale(.94); }
+#|.ax-pips { display: inline-flex; gap: 3px; } .ax-pips i { width: 7px; height: 15px; border-radius: 3px; background: rgba(255, 255, 255, .25); } .ax-pips i.on { background: linear-gradient(#fff3a0, #ffb81f); box-shadow: 0 0 8px #ffb81f; }
+#|.ax-xp { height: 8px; border-radius: 5px; background: rgba(255, 255, 255, .18); overflow: hidden; margin-top: 14px; } .ax-xp i { display: block; height: 100%; border-radius: 5px; background: linear-gradient(90deg, #fde047, #fb923c, #f472b6); box-shadow: 0 0 12px rgba(251, 146, 60, .8); transition: width .8s var(--ease); }
+#|.ax-xp.cap { height: 5px; margin-top: 7px; opacity: .85; } .ax-xp.cap i { background: linear-gradient(90deg, #34d399, #22d3ee); box-shadow: 0 0 10px rgba(34, 211, 238, .7); }
+#|.ax-sub { display: flex; justify-content: space-between; gap: 8px; font-size: 11.5px; opacity: .88; margin-top: 5px; font-variant-numeric: tabular-nums; }
+#|
+#|.ax-bonus { display: flex; gap: 10px; margin-bottom: 4px; }
+#|.ax-bn { flex: 1; min-height: 54px; padding: 8px 12px; border-radius: 18px; display: flex; align-items: center; justify-content: center; gap: 9px; font-weight: 800; font-size: 14px; text-align: left; color: var(--text); border: 1px solid var(--stroke-hi); background: linear-gradient(160deg, var(--glass-3), var(--glass)); transition: transform .2s var(--spring); }
+#|.ax-bn:active { transform: scale(.95); } .ax-bn i { font-style: normal; font-size: 24px; } .ax-bn small { display: block; font-size: 11px; font-weight: 700; opacity: .75; }
+#|.ax-bn.ready { color: #4a2a00; border-color: transparent; background: linear-gradient(135deg, var(--gold1), var(--gold2) 55%, var(--gold3)); box-shadow: 0 12px 26px -10px rgba(255, 160, 0, .9); }
+#|body.anim .ax-bn.ready { animation: axGlow 1.7s ease-in-out infinite; } @keyframes axGlow { 0%, 100% { box-shadow: 0 10px 22px -10px rgba(255, 160, 0, .8); } 50% { box-shadow: 0 12px 34px -4px rgba(255, 190, 40, 1); } }
+#|.ax-bn:disabled:not(.ready) { opacity: .8; }
+#|
+#|.ax-sec { display: flex; align-items: center; gap: 8px; margin: 20px 2px 10px; font-weight: 800; font-size: 15.5px; font-family: var(--display); }
+#|.ax-sec::after { content: ""; flex: 1; height: 1px; background: linear-gradient(90deg, var(--stroke-hi), transparent); } .ax-sec small { font-family: inherit; font-weight: 700; font-size: 11.5px; color: var(--text-2); }
+#|.ax-feat { display: flex; gap: 12px; overflow-x: auto; scroll-snap-type: x mandatory; padding: 4px 2px 12px; scrollbar-width: none; margin-top: 14px; } .ax-feat::-webkit-scrollbar { display: none; }
+#|.ax-fc { flex: none; width: 74%; max-width: 270px; min-height: 148px; scroll-snap-align: start; position: relative; overflow: hidden; text-align: left; border-radius: 26px; padding: 16px; color: #fff; border: 1px solid rgba(255, 255, 255, .25);
+#|  background: radial-gradient(90% 100% at 100% 100%, color-mix(in srgb, var(--c) 70%, #fff) 0, transparent 60%), linear-gradient(150deg, color-mix(in srgb, var(--c) 82%, #000), color-mix(in srgb, var(--c) 35%, #160f2b)); box-shadow: 0 22px 36px -22px var(--c); transition: transform .25s var(--spring); }
+#|.ax-fc:active { transform: scale(.96); }
+#|.ax-fc em { position: absolute; right: -6px; bottom: -14px; font-style: normal; font-size: 96px; line-height: 1; transform: rotate(-12deg); filter: drop-shadow(0 12px 14px rgba(0, 0, 0, .35)); }
+#|body.anim .ax-fc em { animation: arFloat 3.6s ease-in-out infinite; }
+#|.ax-fc b { display: block; font-family: var(--display); font-size: 21px; margin-bottom: 4px; text-shadow: 0 2px 10px rgba(0, 0, 0, .35); } .ax-fc span { display: block; font-size: 12.5px; max-width: 62%; opacity: .92; }
+#|.ax-fc u { text-decoration: none; position: absolute; left: 16px; bottom: 14px; padding: 8px 16px; border-radius: 999px; font-weight: 800; font-size: 13px; color: #1a1030; background: #fff; box-shadow: 0 8px 16px -8px rgba(0, 0, 0, .6); }
+#|.ax-fc i.hot { position: absolute; top: 12px; right: 12px; font-style: normal; font-size: 10.5px; font-weight: 800; padding: 3px 9px; border-radius: 999px; background: #ef4444; color: #fff; letter-spacing: .5px; }
+#|
+#|.ax-g { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+#|.ax-t { position: relative; overflow: hidden; text-align: left; padding: 14px 12px 12px; min-height: 124px; border-radius: 22px; color: var(--text); border: 1px solid color-mix(in srgb, var(--c) 42%, var(--stroke));
+#|  background: radial-gradient(90% 90% at 100% 0%, color-mix(in srgb, var(--c) 36%, transparent), transparent 70%), linear-gradient(165deg, color-mix(in srgb, var(--c) 14%, var(--glass-3)), var(--glass));
+#|  transition: transform .25s var(--spring), box-shadow .25s; animation: arIn .5s var(--spring) both; animation-delay: calc(var(--i, 0) * 38ms); }
+#|.ax-t:active { transform: scale(.95); box-shadow: 0 0 0 2px var(--c); }
+#|.ax-t::after { content: ""; position: absolute; inset: 0; background: linear-gradient(115deg, transparent 40%, rgba(255, 255, 255, .14) 50%, transparent 60%); transform: translateX(-130%); pointer-events: none; }
+#|body.anim .ax-t::after { animation: arShine 6s ease-in-out infinite; animation-delay: calc(var(--i, 0) * 450ms); }
+#|.ax-orb { width: 48px; height: 48px; border-radius: 16px; display: grid; place-items: center; font-size: 27px; margin-bottom: 9px; background: linear-gradient(145deg, color-mix(in srgb, var(--c) 70%, #fff), color-mix(in srgb, var(--c) 78%, #000)); box-shadow: 0 10px 20px -8px var(--c), inset 0 1px 0 rgba(255, 255, 255, .55); }
+#|body.anim .ax-orb { animation: arFloat 3.4s ease-in-out infinite; animation-delay: calc(var(--i, 0) * -280ms); }
+#|.ax-t b { display: block; font-size: 14.5px; } .ax-t small { display: block; color: var(--text-2); font-size: 11.5px; margin-top: 2px; line-height: 1.25; }
+#|.ax-cost { position: absolute; top: 10px; right: 10px; display: inline-flex; align-items: center; gap: 2px; font-size: 10.5px; font-weight: 800; padding: 3px 8px; border-radius: 999px; background: rgba(0, 0, 0, .38); color: #fff; backdrop-filter: blur(6px); }
+#|.ax-cost.free { background: rgba(34, 197, 94, .35); } .ax-cost.live { background: rgba(239, 68, 68, .5); } .ax-cost.pvp { background: rgba(244, 63, 94, .45); }
+#|.ax-t:disabled { opacity: .5; }
+#|@media (min-width: 560px) { .ax-g { grid-template-columns: repeat(3, 1fr); } }
+#|@media (prefers-reduced-motion: reduce) { .ax-fl rk-coin, .ax-orb, .ax-t::after, .ax-fc em, .ax-bn.ready { animation: none !important; } }
+#|
+#|/* ═════════════ Оплата з балансу ═════════════ */
+#|.btn.btn-bal { color: #4a2a00; font-weight: 800; border: 0; background: linear-gradient(135deg, var(--gold1), var(--gold2) 55%, var(--gold3)); box-shadow: 0 12px 26px -12px rgba(255, 160, 0, .9), inset 0 1px 0 rgba(255, 255, 255, .6); }
+#|.btn.btn-bal:active { transform: scale(.97); }
+#|.balpay { text-align: center; } .balpay h2 { margin: 2px 0 10px; }
+#|.bp-ico { width: 64px; height: 64px; margin: 0 auto 6px; border-radius: 20px; display: grid; place-items: center; font-size: 32px; background: linear-gradient(145deg, var(--gold1), var(--gold3)); box-shadow: 0 14px 28px -12px rgba(255, 160, 0, .9); }
+#|.bp-sum { display: flex; flex-direction: column; align-items: center; margin: 4px 0 12px; } .bp-sum span { font-size: 12px; color: var(--text-2); font-weight: 800; }
+#|.bp-sum b { font-family: var(--display); font-size: 34px; background: linear-gradient(180deg, var(--gold1), var(--gold2) 60%, var(--gold3)); -webkit-background-clip: text; background-clip: text; color: transparent; }
+#|.bp-line { display: flex; justify-content: space-between; padding: 9px 12px; margin-bottom: 6px; border-radius: 14px; background: var(--glass-2); border: 1px solid var(--stroke); font-size: 13.5px; } .bp-line b.ok { color: var(--good); } .bp-line b.bad { color: var(--bad); }
+#|.bp-need { margin: 10px 0; padding: 10px; border-radius: 14px; background: color-mix(in srgb, var(--bad) 16%, transparent); border: 1px solid color-mix(in srgb, var(--bad) 40%, transparent); font-weight: 700; }
+#|
+#|/* ═════════════ МАРКЕТ 2.0 ═════════════ */
+#|.mx-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 4px 0 12px; } .mx-top h2 { font-family: var(--display); font-size: 21px; } .mx-top p { font-size: 12px; color: var(--text-2); margin-top: 2px; }
+#|.mx-bal { display: inline-flex; align-items: center; gap: 6px; padding: 9px 14px; border-radius: 999px; font-weight: 800; color: var(--gold1); border: 1px solid rgba(255, 201, 51, .5); background: linear-gradient(135deg, rgba(255, 201, 51, .24), rgba(255, 140, 0, .1)); box-shadow: 0 0 18px -6px rgba(255, 190, 50, .7); }
+#|.mx-hero { display: flex; gap: 8px; align-items: stretch; padding: 12px; margin-bottom: 12px; border-radius: 24px; border: 1px solid var(--stroke-hi); background: radial-gradient(120% 140% at 0% 0%, color-mix(in srgb, var(--accent) 28%, transparent), transparent 60%), linear-gradient(165deg, var(--glass-3), var(--glass)); }
+#|.mx-stat { flex: 1; display: flex; flex-direction: column; justify-content: center; padding: 4px 6px; } .mx-stat b { font-family: var(--display); font-size: 22px; } .mx-stat span { font-size: 11px; color: var(--text-2); font-weight: 700; }
+#|.mx-sell { flex: none; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; min-width: 76px; padding: 8px 12px; border-radius: 18px; font-size: 20px; font-weight: 800; color: #4a2a00; background: linear-gradient(135deg, var(--gold1), var(--gold2) 55%, var(--gold3)); box-shadow: 0 12px 24px -10px rgba(255, 160, 0, .9); transition: transform .2s var(--spring); } .mx-sell span { font-size: 11.5px; } .mx-sell:active { transform: scale(.93); }
+#|.mx-tabs { display: flex; gap: 4px; padding: 4px; margin-bottom: 12px; border-radius: 18px; background: var(--glass-2); border: 1px solid var(--stroke); position: sticky; top: 0; z-index: 5; backdrop-filter: blur(14px); }
+#|.mx-tabs button { flex: 1; padding: 10px 4px; border-radius: 14px; font-weight: 800; font-size: 12.5px; color: var(--text-2); transition: background .25s, color .25s, transform .2s var(--spring); } .mx-tabs button.on { color: var(--ink); background: linear-gradient(135deg, var(--accent), var(--accent2)); box-shadow: 0 8px 18px -10px var(--accent); } .mx-tabs button:active { transform: scale(.94); }
+#|.mx-search { display: flex; align-items: center; gap: 8px; padding: 0 12px; margin-bottom: 10px; border-radius: 16px; background: var(--glass-2); border: 1px solid var(--stroke-hi); } .mx-search input { flex: 1; min-width: 0; height: 46px; background: none; border: 0; outline: 0; color: var(--text); font-size: 15px; } .mx-search button { width: 26px; height: 26px; border-radius: 50%; background: var(--glass-3); color: var(--text); font-size: 12px; }
+#|.mx-chips { display: flex; gap: 6px; overflow-x: auto; padding: 2px 0 8px; scrollbar-width: none; align-items: center; } .mx-chips::-webkit-scrollbar { display: none; }
+#|.mx-chips button, .mx-ck { flex: none; padding: 8px 13px; border-radius: 999px; background: var(--glass-2); border: 1px solid var(--stroke); font-weight: 800; font-size: 12.5px; color: var(--text); transition: transform .2s var(--spring), background .2s; white-space: nowrap; }
+#|.mx-chips button.on { color: var(--ink); background: linear-gradient(135deg, var(--accent), var(--accent2)); border-color: transparent; transform: translateY(-1px); } .mx-chips .sep { flex: none; width: 1px; height: 20px; background: var(--stroke-hi); margin: 0 2px; }
+#|.mx-chips.rar button i { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--rc); margin-right: 6px; box-shadow: 0 0 8px var(--rc); } .mx-chips.rar button.on { background: color-mix(in srgb, var(--rc) 55%, var(--glass)); color: #fff; }
+#|.mx-ck { display: inline-flex; align-items: center; gap: 6px; } .mx-ck input { accent-color: var(--accent); }
+#|#mxList.busy { opacity: .5; transition: opacity .2s; }
+#|.mx-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; } .mx-grid.sm { grid-template-columns: repeat(3, 1fr); gap: 8px; } @media (min-width: 560px) { .mx-grid { grid-template-columns: repeat(3, 1fr); } }
+#|.mx-card { position: relative; display: flex; flex-direction: column; gap: 4px; text-align: left; padding: 8px; border-radius: 22px; color: var(--text); border: 1px solid color-mix(in srgb, var(--rc) 50%, var(--stroke)); background: radial-gradient(100% 70% at 50% 0%, color-mix(in srgb, var(--rc) 26%, transparent), transparent 70%), linear-gradient(180deg, var(--glass-3), var(--glass)); animation: arIn .45s var(--spring) both; animation-delay: calc(var(--i, 0) * 40ms); transition: transform .2s var(--spring), box-shadow .25s; }
+#|.mx-card:active { transform: scale(.95); box-shadow: 0 0 0 2px var(--rc); } .mx-card.dim { opacity: .55; }
+#|.mx-img { position: relative; aspect-ratio: 1; border-radius: 16px; display: grid; place-items: center; overflow: hidden; background: radial-gradient(circle at 50% 40%, color-mix(in srgb, var(--rc) 35%, transparent), rgba(0, 0, 0, .22)); } .mx-img img { width: 100%; height: 100%; object-fit: contain; filter: drop-shadow(0 8px 10px rgba(0, 0, 0, .45)); } .mx-emo { font-size: 46px; }
+#|.mx-fl { position: absolute; left: 6px; bottom: 6px; display: flex; gap: 3px; } .mx-f { font-style: normal; width: 19px; height: 19px; border-radius: 6px; display: grid; place-items: center; font-size: 10.5px; font-weight: 800; color: #fff; background: #475569; } .mx-f.m { background: linear-gradient(135deg, #a855f7, #ec4899); } .mx-f.n { background: linear-gradient(135deg, #22d3ee, #3b82f6); } .mx-f.f { background: #0ea5e9; } .mx-f.r { background: #f97316; }
+#|.mx-deal { position: absolute; top: 6px; left: 6px; font-style: normal; font-size: 11px; font-weight: 800; padding: 3px 8px; border-radius: 999px; color: #052e16; background: linear-gradient(135deg, #86efac, #22c55e); box-shadow: 0 6px 12px -6px #22c55e; }
+#|.mx-mine, .mx-gm { position: absolute; top: 6px; right: 6px; font-style: normal; font-size: 10px; font-weight: 800; padding: 3px 8px; border-radius: 999px; background: rgba(0, 0, 0, .55); color: #fff; } .mx-gm { top: auto; bottom: 6px; background: rgba(0, 0, 0, .45); }
+#|.mx-nm { font-size: 13.5px; padding: 0 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#|.mx-pr { display: flex; align-items: baseline; gap: 6px; padding: 0 3px; } .mx-pr b { font-family: var(--display); font-size: 15px; color: var(--gold1); } .mx-pr s { font-size: 11px; color: var(--text-2); }
+#|.mx-sl { display: flex; align-items: center; gap: 6px; padding: 2px 3px 2px; font-size: 11.5px; color: var(--text-2); min-width: 0; } .mx-sl span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .mx-sl u { text-decoration: none; color: var(--good); font-weight: 800; }
+#|.mx-ava { flex: none; font-style: normal; width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; font-size: 11px; font-weight: 800; color: #fff; background: linear-gradient(135deg, var(--accent2), #7c3aed); }
+#|.mx-foot { text-align: center; color: var(--text-2); font-size: 12px; margin: 12px 0 4px; }
+#|.mx-empty { text-align: center; padding: 34px 14px; border-radius: 24px; border: 1px dashed var(--stroke-hi); background: var(--glass); } .mx-empty span { display: block; font-size: 44px; margin-bottom: 6px; } .mx-empty b { display: block; } .mx-empty small { display: block; color: var(--text-2); margin-top: 4px; font-size: 12.5px; }
+#|.mx-skel { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; } .mx-skel i { height: 190px; border-radius: 22px; background: linear-gradient(110deg, var(--glass) 30%, var(--glass-3) 50%, var(--glass) 70%); background-size: 200% 100%; animation: mxSk 1.2s linear infinite; } @keyframes mxSk { to { background-position: -200% 0; } }
+#|.mx-sec { display: flex; align-items: center; gap: 8px; margin: 18px 2px 8px; font-weight: 800; font-family: var(--display); font-size: 15px; } .mx-sec small { color: var(--text-2); font-family: inherit; }
+#|
+#|/* картка / аркуші */
+#|.mx-sheet { --rc: var(--accent); } .mx-sheet h2 { text-align: center; margin: 4px 0 8px; }
+#|.mx-hero-img { position: relative; height: 190px; border-radius: 24px; display: grid; place-items: center; overflow: hidden; background: radial-gradient(circle at 50% 45%, color-mix(in srgb, var(--rc) 45%, transparent), rgba(0, 0, 0, .3) 75%); border: 1px solid color-mix(in srgb, var(--rc) 55%, var(--stroke)); } .mx-hero-img.sm { height: 120px; }
+#|.mx-hero-img img { position: relative; max-width: 80%; max-height: 86%; object-fit: contain; filter: drop-shadow(0 14px 16px rgba(0, 0, 0, .5)); } .mx-hero-img .mx-emo { position: relative; font-size: 84px; }
+#|.mx-glow { position: absolute; inset: -30%; background: conic-gradient(from 0deg, transparent, color-mix(in srgb, var(--rc) 55%, transparent), transparent 40%, color-mix(in srgb, var(--rc) 40%, transparent), transparent 80%); } body.anim .mx-glow { animation: arSpin 9s linear infinite; }
+#|.mx-tags { display: flex; gap: 6px; flex-wrap: wrap; justify-content: center; margin-bottom: 10px; } .mx-tags span { display: inline-flex; gap: 3px; align-items: center; padding: 5px 11px; border-radius: 999px; font-size: 12px; font-weight: 800; background: var(--glass-2); border: 1px solid var(--stroke); text-transform: capitalize; } .mx-tags .r { color: #fff; background: color-mix(in srgb, var(--rc) 60%, var(--glass)); border-color: transparent; }
+#|.mx-price { display: flex; flex-direction: column; align-items: center; gap: 6px; margin: 4px 0 10px; } .mx-price > b { font-family: var(--display); font-size: 34px; background: linear-gradient(180deg, var(--gold1), var(--gold2) 60%, var(--gold3)); -webkit-background-clip: text; background-clip: text; color: transparent; }
+#|.mx-chip { padding: 4px 11px; border-radius: 999px; font-size: 12px; font-weight: 800; background: var(--glass-2); border: 1px solid var(--stroke); } .mx-chip.good { color: #4ade80; border-color: rgba(74, 222, 128, .5); } .mx-chip.warn { color: #fb923c; border-color: rgba(251, 146, 60, .5); }
+#|.mx-ref, .mx-line { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 10px 12px; margin-bottom: 6px; border-radius: 14px; background: var(--glass-2); border: 1px solid var(--stroke); font-size: 13.5px; } .mx-line b.ok { color: var(--good); } .mx-line b.bad { color: var(--bad); }
+#|.mx-seller { display: flex; align-items: center; gap: 10px; padding: 10px 12px; margin: 8px 0; border-radius: 16px; background: var(--glass-2); border: 1px solid var(--stroke); } .mx-seller .mx-ava { width: 38px; height: 38px; font-size: 16px; } .mx-seller b { display: block; } .mx-seller span { font-size: 12px; color: var(--text-2); }
+#|.mx-desc { padding: 10px 12px; border-radius: 14px; background: var(--glass); font-size: 13px; color: var(--text-2); margin-bottom: 8px; }
+#|.mx-need { margin: 10px 0 8px; padding: 10px; text-align: center; border-radius: 14px; font-weight: 700; background: color-mix(in srgb, var(--bad) 16%, transparent); border: 1px solid color-mix(in srgb, var(--bad) 40%, transparent); }
+#|.mx-safe, .mx-muted { text-align: center; font-size: 12px; color: var(--text-2); margin: 8px 0; } .mx-muted { text-align: left; }
+#|.mx-steps { display: grid; gap: 6px; margin: 8px 0 10px; } .mx-steps div { display: flex; align-items: center; gap: 10px; font-size: 12.5px; color: var(--text-2); } .mx-steps i { flex: none; width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center; font-style: normal; font-weight: 800; font-size: 12px; color: var(--ink); background: linear-gradient(135deg, var(--accent), var(--accent2)); }
+#|.mx-opt { display: flex; align-items: center; gap: 12px; width: 100%; padding: 14px; margin-bottom: 10px; text-align: left; border-radius: 20px; color: var(--text); border: 1px solid var(--stroke-hi); background: linear-gradient(160deg, var(--glass-3), var(--glass)); transition: transform .2s var(--spring); } .mx-opt:active { transform: scale(.97); }
+#|.mx-opt i { flex: none; width: 48px; height: 48px; border-radius: 16px; display: grid; place-items: center; font-style: normal; font-size: 26px; background: linear-gradient(135deg, var(--accent), var(--accent2)); } .mx-opt div { flex: 1; } .mx-opt b { display: block; } .mx-opt span { font-size: 12px; color: var(--text-2); } .mx-opt em { font-style: normal; font-size: 22px; color: var(--text-2); }
+#|.mx-field { margin-bottom: 10px; flex: 1; } .mx-field label { display: block; font-size: 12px; font-weight: 800; color: var(--text-2); margin-bottom: 5px; } .mx-row { display: flex; gap: 8px; }
+#|.mx-net { min-height: 20px; text-align: center; margin: 4px 0 10px; font-size: 13px; color: var(--text-2); } .mx-net b { color: var(--gold1); }
+#|.mx-photo { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; } .mx-photo img { width: 48px; height: 48px; border-radius: 12px; object-fit: cover; }
+#|
+#|/* мої / угоди */
+#|.mx-row2 { display: flex; align-items: center; gap: 10px; width: 100%; padding: 9px; margin-bottom: 8px; text-align: left; color: var(--text); border-radius: 18px; border: 1px solid var(--stroke); background: linear-gradient(160deg, var(--glass-3), var(--glass)); } .mx-row2 .g { flex: 1; min-width: 0; } .mx-row2 .g b { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } .mx-row2 small { color: var(--text-2); font-size: 11.5px; }
+#|.mx-th { flex: none; width: 46px; height: 46px; border-radius: 14px; display: grid; place-items: center; overflow: hidden; background: color-mix(in srgb, var(--rc, var(--accent)) 25%, rgba(0, 0, 0, .25)); } .mx-th img { width: 100%; height: 100%; object-fit: contain; } .mx-th .mx-emo { font-size: 24px; }
+#|.mx-x { flex: none; width: 34px; height: 34px; border-radius: 50%; background: color-mix(in srgb, var(--bad) 22%, transparent); color: var(--text); } .mx-pos { color: var(--good); } .mx-neg { color: var(--bad); }
+#|.mx-st { flex: none; padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 800; background: var(--glass-2); border: 1px solid var(--stroke); } .mx-st.s-active, .mx-st.s-done, .mx-st.s-sold { color: var(--good); } .mx-st.s-pending, .mx-st.s-paid, .mx-st.s-sent, .mx-st.s-reserved { color: var(--warn); } .mx-st.s-dispute, .mx-st.s-cancelled, .mx-st.s-rejected { color: var(--bad); }
+#|.mx-deal-card { padding: 12px; margin-bottom: 10px; border-radius: 20px; border: 1px solid var(--stroke-hi); background: linear-gradient(160deg, var(--glass-3), var(--glass)); } .mx-deal-card .top { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; } .mx-deal-card small { display: block; color: var(--text-2); font-size: 12px; }
+#|.mx-deal-card .tl { display: flex; gap: 4px; margin: 10px 0 4px; } .mx-deal-card .tl i { flex: 1; font-style: normal; text-align: center; font-size: 10.5px; font-weight: 800; padding: 6px 2px; border-radius: 10px; color: var(--text-2); background: var(--glass-2); } .mx-deal-card .tl i.on { color: var(--ink); background: linear-gradient(135deg, var(--accent), var(--accent2)); }
+#|.mx-acts { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; } .mx-acts .btn { flex: 1; }
+#|.mx-qh { display: flex; gap: 12px; align-items: center; padding: 12px; margin-bottom: 12px; border-radius: 20px; border: 1px solid rgba(255, 201, 51, .4); background: linear-gradient(135deg, rgba(255, 201, 51, .16), var(--glass)); } .mx-qh i { font-style: normal; font-size: 30px; } .mx-qh span { display: block; font-size: 12px; color: var(--text-2); margin-top: 2px; }
+#|.mx-qf { padding: 12px; margin-top: 8px; border-radius: 20px; border: 1px solid var(--stroke-hi); background: var(--glass); } .btnrow { cursor: pointer; }
+#|@media (prefers-reduced-motion: reduce) { .mx-card, .mx-glow, .mx-skel i { animation: none !important; } }
+#|@@END
+#|@@FILE shopbot/webapp/polish.js
+#|/* RKIFY polish: золота монета замість 🪙, живий баланс угорі (кеш + повтори + автооновлення) */
+#|(() => {
+#|  'use strict';
+#|  const $ = (s, el = document) => el.querySelector(s);
+#|  const sleep = ms => new Promise(r => setTimeout(r, ms));
+#|  const fmt = n => (Math.round(Number(n || 0) * 100) / 100).toLocaleString('uk-UA').replace(/,/g, '.');
+#|
+#|  // ───────────── золота монета ─────────────
+#|  const COIN = '\u{1FA99}';
+#|  const SKIP = new Set(['SCRIPT', 'STYLE', 'TEXTAREA', 'INPUT', 'OPTION', 'SELECT', 'TITLE', 'NOSCRIPT', 'RK-COIN']);
+#|  const coinEl = () => { const c = document.createElement('rk-coin'); c.className = 'cn'; c.setAttribute('role', 'img'); c.setAttribute('aria-label', 'coin'); return c; };
+#|  function convText(n) {
+#|    const p = n.parentNode; if (!p || SKIP.has(p.nodeName) || !n.nodeValue.includes(COIN)) return;
+#|    const parts = n.nodeValue.split(COIN), f = document.createDocumentFragment();
+#|    parts.forEach((s, i) => { if (s) f.appendChild(document.createTextNode(s)); if (i < parts.length - 1) f.appendChild(coinEl()); });
+#|    p.replaceChild(f, n);
+#|  }
+#|  function conv(root) {
+#|    if (root.nodeType === 3) return convText(root);
+#|    if (root.nodeType !== 1 || SKIP.has(root.nodeName)) return;
+#|    const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, { acceptNode: n => (n.nodeValue.includes(COIN) && n.parentNode && !SKIP.has(n.parentNode.nodeName)) ? 1 : 2 });
+#|    const list = []; while (w.nextNode()) list.push(w.currentNode);
+#|    list.forEach(convText);
+#|  }
+#|  const mo = new MutationObserver(ms => {
+#|    for (const m of ms) {
+#|      if (m.type === 'characterData') { if (m.target.nodeValue && m.target.nodeValue.includes(COIN)) convText(m.target); continue; }
+#|      m.addedNodes.forEach(conv);
+#|    }
+#|  });
+#|  const startCoins = () => { conv(document.body); mo.observe(document.body, { childList: true, subtree: true, characterData: true }); };
+#|  if (document.body) startCoins(); else document.addEventListener('DOMContentLoaded', startCoins);
+#|
+#|  // ───────────── баланс ─────────────
+#|  const uid = () => { try { return Telegram.WebApp.initDataUnsafe.user.id; } catch (e) { return 'x'; } };
+#|  const KEY = () => 'rk_bal_' + uid();
+#|  let BAL = null, shown = null, anim = 0;
+#|
+#|  function paint(animate) {
+#|    const el = $('#walBal'); if (!el || !BAL) return;
+#|    const to = BAL.balance, from = shown == null ? to : shown;
+#|    shown = to;
+#|    if (!animate || from === to || (window.RK && window.RK.reduceMotion && window.RK.reduceMotion())) { el.textContent = fmt(to); return; }
+#|    cancelAnimationFrame(anim);
+#|    const t0 = performance.now(), dur = 800, chip = $('#walletBtn');
+#|    if (chip && to > from) { chip.classList.remove('bump'); void chip.offsetWidth; chip.classList.add('bump'); }
+#|    const step = t => { const k = Math.min(1, (t - t0) / dur), e = 1 - Math.pow(1 - k, 3); el.textContent = fmt(from + (to - from) * e); if (k < 1) anim = requestAnimationFrame(step); else el.textContent = fmt(to); };
+#|    anim = requestAnimationFrame(step);
+#|  }
+#|
+#|  const RKBAL = window.RKBAL = {
+#|    get: () => BAL,
+#|    set(b, animate = true) {
+#|      if (!b || b.balance == null || isNaN(+b.balance)) return;
+#|      BAL = { balance: +b.balance, cur: b.cur || (BAL && BAL.cur) || '₴' };
+#|      paint(animate);
+#|      try { localStorage.setItem(KEY(), JSON.stringify(BAL)); } catch (e) {}
+#|      document.dispatchEvent(new CustomEvent('rk:balance', { detail: BAL }));
+#|    },
+#|    // кілька спроб: перший запит на старті може впасти, коли паралельно вантажаться пети/арена
+#|    async refresh() {
+#|      const R = window.RK; if (!R) return null;
+#|      for (let i = 0; i < 4; i++) {
+#|        try {
+#|          const r = await R.api('/vault/state');
+#|          if (r && r.ok) { this.set({ balance: r.balance, cur: r.cur }); try { window.__AR && window.__AR.setW && window.__AR.setW(r); } catch (e) {} return r; }
+#|          if (r && (r.error === 'auth' || r.error === 'banned')) return null;
+#|        } catch (e) {}
+#|        await sleep(450 * (i + 1));
+#|      }
+#|      return null;
+#|    },
+#|  };
+#|
+#|  // 1) миттєво з кешу, ще до відповіді сервера
+#|  try { const c = JSON.parse(localStorage.getItem(KEY()) || 'null'); if (c && c.balance != null) { BAL = c; paint(false); } } catch (e) {}
+#|
+#|  // 2) після старту апки, при поверненні в апку, періодично і при зміні вкладки
+#|  const hookInit = () => {
+#|    const X = window.RKX; if (!X || X.__balHook) return; X.__balHook = 1;
+#|    const oi = X.init; X.init = function (rk) { const r = oi.apply(this, arguments); RKBAL.refresh(); return r; };
+#|  };
+#|  hookInit();
+#|  document.addEventListener('visibilitychange', () => { if (!document.hidden) RKBAL.refresh(); });
+#|  window.addEventListener('focus', () => RKBAL.refresh());
+#|  setInterval(() => { if (!document.hidden && window.RK && window.RK.S && window.RK.S.me) RKBAL.refresh(); }, 25000);
+#|  document.addEventListener('click', e => { if (e.target.closest('#tabbar [data-tab]')) setTimeout(() => RKBAL.refresh(), 700); }, true);
+#|
+#|  // 3) страховка: якщо стара логіка скинула шапку в «0», повертаємо актуальний баланс
+#|  const walBal = $('#walBal');
+#|  if (walBal) new MutationObserver(() => { if (BAL && walBal.textContent === '0' && BAL.balance !== 0) walBal.textContent = fmt(BAL.balance); }).observe(walBal, { childList: true, characterData: true, subtree: true });
+#|})();
+#|@@END
+#|@@FILE shopbot/webapp/arena2.js
+#|/* Арена 2.0 — нова вкладка «Ігри»: герой-картка, бонуси, гарячі ігри, категорії.
+#|   Працює поверх arcade.js: беремо його стан (A.ST()), а малюємо по-новому. Всі data-ar обробники лишаються старі. */
+#|(() => {
+#|  'use strict';
+#|  const X = window.RKX, A = window.__AR;
+#|  if (!X || !A || X.__ax2) return; X.__ax2 = 1;
+#|  const R = () => window.RK;
+#|  const { esc, fmt, mmss } = A;
+#|  const Lg = (uk, ru) => (R().S.lang === 'ru' ? ru : uk);
+#|  const clamp = (v, a = 0, b = 100) => Math.max(a, Math.min(b, v));
+#|  const rm = () => R().reduceMotion && R().reduceMotion();
+#|
+#|  // [ключ, емодзі, uk, ru, вартість, колір, опис uk, опис ru, категорія]
+#|  const G = [
+#|    ['chests', '📦', 'Скрині', 'Сундуки', 'energy', '#f59e0b', '3 раунди — ризикуй або забирай', '3 раунда — рискуй или забирай', 'quick'],
+#|    ['hilo', '🃏', 'Hi-Lo', 'Hi-Lo', 'energy', '#38bdf8', 'Вище чи нижче? Серія множить приз', 'Выше или ниже? Серия умножает приз', 'quick'],
+#|    ['flip', '🪙', 'Монетка', 'Монетка', 'coins', '#fbbf24', 'Орел чи решка ×1.9', 'Орёл или решка ×1.9', 'quick'],
+#|    ['tap', '⚡', 'Тап-гонка', 'Тап-гонка', 'energy', '#fb923c', 'Тапай швидше за всіх', 'Тапай быстрее всех', 'quick'],
+#|    ['trivia', '❓', 'Вікторина', 'Викторина', 'free', '#60a5fa', 'Знання = монети', 'Знания = монеты', 'quick'],
+#|    ['memory', '🧠', 'Memory', 'Memory', 'coins', '#4ade80', 'Знайди всі пари', 'Найди все пары', 'quick'],
+#|    ['mines', '💣', 'Міни', 'Мины', 'coins', '#ef4444', 'Обходь міни, множ виграш', 'Обходи мины, умножай выигрыш', 'risk'],
+#|    ['crash', '🚀', 'Краш', 'Краш', 'coins', '#a78bfa', 'Забери до того, як злетить', 'Забери, пока не улетело', 'risk'],
+#|    ['plinko', '🎯', 'Плінко', 'Плинко', 'coins', '#22d3ee', 'Кулька падає — множник росте', 'Шарик падает — множитель растёт', 'risk'],
+#|    ['slots', '🎰', 'Слоти', 'Слоты', 'coins', '#f472b6', 'Збери три в ряд', 'Собери три в ряд', 'risk'],
+#|    ['jackpot', '💰', 'Джекпот', 'Джекпот', 'live', '#fde047', 'Спільний банк, один переможець', 'Общий банк, один победитель', 'risk'],
+#|    ['raffle', '🎟', 'Лотерея', 'Лотерея', 'prize', '#e879f9', 'Квитки → великий приз', 'Билеты → большой приз', 'risk'],
+#|    ['duel', '⚔️', 'Дуелі', 'Дуэли', 'pvp', '#fb7185', '1 на 1 проти гравців', '1 на 1 против игроков', 'pvp'],
+#|    ['upg', '🔼', 'Апгрейдер', 'Апгрейдер', 'hard', '#f97316', 'Апгрейдни предмет, якщо пощастить', 'Апгрейдни предмет, если повезёт', 'pvp'],
+#|    ['zoo', '🐾', 'Зоопарк', 'Зоопарк', 'passive', '#34d399', 'Пети приносять дохід самі', 'Петы приносят доход сами', 'prog'],
+#|    ['pass', '🎫', 'Батл-пас', 'Батл-пасс', 'lvl', '#c084fc', '30 рівнів нагород', '30 уровней наград', 'prog'],
+#|    ['lb', '🏆', 'Рейтинг', 'Рейтинг', 'top', '#facc15', 'Топ найкращих гравців', 'Топ лучших игроков', 'prog'],
+#|    ['gift', '🎁', 'Подарунок', 'Подарок', 'gift', '#86efac', 'Безкоштовний бонус', 'Бесплатный бонус', 'prog'],
+#|    ['cos', '🎨', 'Стиль', 'Стиль', 'style', '#f9a8d4', 'Аватари та рамки', 'Аватары и рамки', 'prog'],
+#|    ['stats', '📊', 'Статистика', 'Статистика', 'stats', '#94a3b8', 'Твої рекорди та історія', 'Твои рекорды и история', 'prog'],
+#|  ];
+#|  const BY = Object.fromEntries(G.map(g => [g[0], g]));
+#|  const SECS = [
+#|    ['quick', '⚡', 'Швидкі ігри', 'Быстрые игры', 'на пару хвилин', 'на пару минут'],
+#|    ['risk', '🎲', 'Азарт і множники', 'Азарт и множители', 'великі виграші', 'большие выигрыши'],
+#|    ['pvp', '⚔️', 'PvP та апгрейди', 'PvP и апгрейды', 'проти гравців', 'против игроков'],
+#|    ['prog', '🏆', 'Прогрес і бонуси', 'Прогресс и бонусы', 'рівні, топ, стиль', 'уровни, топ, стиль'],
+#|  ];
+#|  const FEAT = ['crash', 'mines', 'jackpot', 'duel'];
+#|
+#|  const costBadge = k => {
+#|    switch (k) {
+#|      case 'energy': return `<span class="ax-cost">⚡ ${Lg('енергія', 'энергия')}</span>`;
+#|      case 'coins': return `<span class="ax-cost">🪙 ${Lg('ставка', 'ставка')}</span>`;
+#|      case 'free': return `<span class="ax-cost free">${Lg('безкоштовно', 'бесплатно')}</span>`;
+#|      case 'passive': return `<span class="ax-cost">💤 ${Lg('дохід', 'доход')}</span>`;
+#|      case 'live': return `<span class="ax-cost live">● LIVE</span>`;
+#|      case 'pvp': return `<span class="ax-cost pvp">PvP</span>`;
+#|      case 'prize': return `<span class="ax-cost">🎁 ${Lg('приз', 'приз')}</span>`;
+#|      case 'lvl': return `<span class="ax-cost">30 ${Lg('рів.', 'ур.')}</span>`;
+#|      case 'hard': return `<span class="ax-cost live">🔥 hard</span>`;
+#|      case 'top': return `<span class="ax-cost">TOP</span>`;
+#|      default: return '';
+#|    }
+#|  };
+#|  const tile = (g, i) => `<button class="ax-t" style="--c:${g[5]};--i:${i}" data-ar="open" data-g="${g[0]}">${costBadge(g[4])}<div class="ax-orb">${g[1]}</div><b>${esc(Lg(g[2], g[3]))}</b><small>${esc(Lg(g[6], g[7]))}</small></button>`;
+#|  const feat = k => { const g = BY[k]; return `<button class="ax-fc" style="--c:${g[5]}" data-ar="open" data-g="${g[0]}">${g[4] === 'live' ? '<i class="hot">LIVE</i>' : (k === 'crash' || k === 'mines') ? '<i class="hot">HOT</i>' : ''}<b>${esc(Lg(g[2], g[3]))}</b><span>${esc(Lg(g[6], g[7]))}</span><u>${Lg('Грати', 'Играть')} ▶</u><em>${g[1]}</em></button>`; };
+#|
+#|  const floaters = () => rm() ? '' : Array.from({ length: 7 }, (_, i) => `<rk-coin class="cn" style="left:${8 + i * 13 + Math.random() * 6}%;animation-duration:${5 + Math.random() * 4}s;animation-delay:${-Math.random() * 6}s;font-size:${14 + Math.random() * 14}px"></rk-coin>`).join('');
+#|
+#|  function hub(r) {
+#|    const me = A.ME(), l = r.lvl, b = r.bonus, bal = window.RKBAL && window.RKBAL.get();
+#|    const xp = clamp((l.xp - l.xp_base) / Math.max(1, l.xp_need - l.xp_base) * 100), cap = clamp(r.stats.today / Math.max(1, r.cfg.cap) * 100);
+#|    const pips = Array.from({ length: Math.max(1, me.emax || 5) }, (_, i) => `<i class="${i < me.energy ? 'on' : ''}"></i>`).join('');
+#|    const hr = b.hourly, vip = b.vip;
+#|    return `<div class="ax">
+#|      <div class="ax-hero"><div class="ax-fl">${floaters()}</div>
+#|        <div class="ax-top">
+#|          <button class="ax-av" style="--p:${xp}" data-ar="avatar" aria-label="avatar"><span>${esc(r.eq.avatar)}</span><em>${l.level}</em></button>
+#|          <div class="ax-who"><b>${esc(l.title)}</b><span>${Lg('Рівень', 'Уровень')} ${l.level} · ${l.xp}/${l.xp_need} XP</span></div>
+#|          <span class="ax-streak">🔥 ${l.streak}</span>
+#|        </div>
+#|        <div class="ax-coins"><rk-coin class="cn spin"></rk-coin><b id="axCoins" data-to="${me.coins}">${fmt(me.coins)}</b><span>${Lg('монет', 'монет')}</span></div>
+#|        <div class="ax-pills">
+#|          <span class="ax-pill">🎟 ${me.tickets}</span>
+#|          <span class="ax-pill">⚡ <span class="ax-pips">${pips}</span> ${me.energy}/${me.emax}</span>
+#|          <button class="ax-pill" data-go="wallet">💳 <b id="axBal">${bal ? fmt(bal.balance) : '…'}</b> ${esc((bal && bal.cur) || '₴')}</button>
+#|        </div>
+#|        <div class="ax-xp"><i style="width:${xp}%"></i></div>
+#|        <div class="ax-xp cap"><i style="width:${cap}%"></i></div>
+#|        <div class="ax-sub"><span>${Lg('Досвід до наступного рівня', 'Опыт до следующего уровня')}</span><span>${Lg('Виграно сьогодні', 'Выиграно сегодня')} ${r.stats.today}/${r.cfg.cap}</span></div>
+#|      </div>
+#|      <div class="ax-bonus">
+#|        <button class="ax-bn ${hr.ready ? 'ready' : ''}" data-ar="bonus" data-k="hourly" ${hr.ready ? '' : 'disabled'}><i>⏰</i><span>${hr.ready ? Lg('Забрати бонус', 'Забрать бонус') : Lg('Наступний бонус', 'Следующий бонус')}<small id="axHr">${hr.ready ? Lg('готовий!', 'готов!') : mmss(hr.left)}</small></span></button>
+#|        ${vip.coins > 0 ? `<button class="ax-bn ${vip.ready ? 'ready' : ''}" data-ar="bonus" data-k="vip" ${vip.ready ? '' : 'disabled'}><i>${esc(vip.icon)}</i><span>VIP +${vip.coins}<small>${vip.ready ? Lg('забрати зараз', 'забрать сейчас') : Lg('вже забрано', 'уже забрано')}</small></span></button>` : ''}
+#|      </div>
+#|      <div class="ax-sec">🔥 ${Lg('Гарячі ігри', 'Горячие игры')}</div>
+#|      <div class="ax-feat">${FEAT.map(feat).join('')}</div>
+#|      ${SECS.map(s => `<div class="ax-sec">${s[1]} ${Lg(s[2], s[3])} <small>${Lg(s[4], s[5])}</small></div><div class="ax-g">${G.filter(g => g[8] === s[0]).map(tile).join('')}</div>`).join('')}
+#|    </div>`;
+#|  }
+#|
+#|  function after(r) {
+#|    // лічильник монет у герої
+#|    const c = document.getElementById('axCoins');
+#|    if (c && !rm()) {
+#|      const to = +c.dataset.to || 0, t0 = performance.now(), dur = 900;
+#|      const step = t => { const k = Math.min(1, (t - t0) / dur); c.textContent = fmt(Math.round(to * (1 - Math.pow(1 - k, 3)))); if (k < 1 && document.body.contains(c)) requestAnimationFrame(step); };
+#|      requestAnimationFrame(step);
+#|    }
+#|    // зворотний відлік погодинного бонуса
+#|    const hr = r.bonus.hourly;
+#|    if (!hr.ready) {
+#|      let s = hr.left; const id = setInterval(() => {
+#|        const el = document.getElementById('axHr'); if (!el) { clearInterval(id); return; }
+#|        s -= 1; if (s <= 0) { clearInterval(id); X.tabs.arena(); return; } el.textContent = mmss(s);
+#|      }, 1000);
+#|    }
+#|  }
+#|
+#|  document.addEventListener('rk:balance', e => { const el = document.getElementById('axBal'); if (el) el.textContent = fmt(e.detail.balance); });
+#|
+#|  const orig = X.tabs.arena;
+#|  X.tabs.arena = async function renderArena2() {
+#|    const rk = R(), sv = rk.setView; let last = '';
+#|    sv.call(rk, `<div class="ar-h"><h2>🎮 ${Lg('Арена', 'Арена')}</h2></div><div class="ar-stage pt-skel"><i></i><i></i><i></i></div>`);
+#|    rk.setView = h => { last = h; };                     // перехоплюємо старий малюнок, але стан (ST) оригінал виставляє
+#|    try { await orig.apply(this, arguments); } finally { rk.setView = sv; }
+#|    if (rk.S.tab !== 'arena') return;                    // користувач уже пішов з вкладки
+#|    if (!last.includes('ar-grid')) { sv.call(rk, last); return; }   // «Арену вимкнено» / помилка — як було
+#|    const r = A.ST(); if (!r) { sv.call(rk, last); return; }
+#|    try { sv.call(rk, hub(r)); after(r); } catch (e) { console.warn('arena2', e); sv.call(rk, last); }
+#|  };
+#|})();
+#|@@END
+#|@@FILE shopbot/webapp/market2.js
+#|/* Маркет 2.0 — єдиний маркетплейс: пети (миттєво) + предмети з гри (ескроу-угоди) + мої лоти/угоди + викуп.
+#|   Працює поверх існуючих API: /pets/*, /market/*, /vault/*. Замінює window.__marketTab після ініціалізації. */
+#|(() => {
+#|  'use strict';
+#|  const X = window.RKX; if (!X || X.__mx) return; X.__mx = 1;
+#|  const R = () => window.RK;
+#|  const $ = (s, el = document) => el.querySelector(s), $$ = (s, el = document) => [...el.querySelectorAll(s)];
+#|  const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+#|  const Lg = (uk, ru) => (R().S.lang === 'ru' ? ru : uk);
+#|  const sleep = ms => new Promise(r => setTimeout(r, ms));
+#|  const fmt = n => (Math.round(Number(n || 0) * 100) / 100).toLocaleString('uk-UA').replace(/,/g, '.');
+#|  const cur = () => (R().S.settings && R().S.settings.currency) || '₴';
+#|  const mny = v => `${fmt(v)} ${cur()}`;
+#|  const api = (p, b) => R().api(p, b);
+#|  const vpost = (a, b = {}) => api('/vault/do', { a, ...b });
+#|  const pdo = (a, b = {}) => api('/pets/do', { a, ...b });
+#|  const hap = k => { try { R().hap(k); } catch (e) {} };
+#|  const hapN = k => { try { R().hapN(k); } catch (e) {} };
+#|  const toast = (m, t) => R().toast(m, t);
+#|  const view = html => R().setView(html);
+#|  const burst = (n = 60) => { try { window.Effects && Effects.burst && Effects.burst(innerWidth / 2, innerHeight * .45, { count: n, spread: 1.5 }); } catch (e) {} };
+#|  const ago = ts => { const d = Math.floor(Date.now() / 1000 - ts); return d < 90 ? Lg('щойно', 'только что') : d < 5400 ? `${Math.round(d / 60)} ${Lg('хв', 'мин')}` : d < 129600 ? `${Math.round(d / 3600)} ${Lg('год', 'ч')}` : `${Math.round(d / 86400)} ${Lg('дн', 'дн')}`; };
+#|  const ph = s => (s && (String(s).startsWith('/') || String(s).startsWith('http'))) ? s : '';
+#|  const bal = () => (window.RKBAL && window.RKBAL.get() ? window.RKBAL.get().balance : 0);
+#|
+#|  const RAR = { common: '#9aa3b2', uncommon: '#5ad17a', rare: '#4aa3ff', ultra_rare: '#b46bff', legendary: '#ffb020', godly: '#ff4d6d', ancient: '#22e6c8', unique: '#ff7ad9', vintage: '#d9b38c', chroma: '#ff7ad9' };
+#|  const rcol = r => RAR[r] || RAR.common;
+#|  const rname = r => String(r || 'common').replace('_', ' ');
+#|  const RLIST = ['common', 'uncommon', 'rare', 'ultra_rare', 'legendary', 'godly', 'ancient', 'unique', 'vintage'];
+#|
+#|  const ERR = {
+#|    no_funds: ['Недостатньо коштів на балансі', 'Недостаточно средств на балансе'], frozen: ['Картку заморожено', 'Карта заморожена'], reg_required: ['Спершу зареєструйся', 'Сначала зарегистрируйся'],
+#|    muted: ['Ти в муті — торгівля недоступна', 'Ты в муте — торговля недоступна'], item_busy: ['Цей пет зараз зайнятий', 'Этот пет сейчас занят'], mk_gone: ['Лот вже недоступний', 'Лот уже недоступен'],
+#|    mk_own: ['Це твій лот', 'Это твой лот'], mk_price: ['Ціна поза лімітами', 'Цена вне лимитов'], mk_limit: ['Забагато активних лотів', 'Слишком много активных лотов'], mk_bad: ['Заповни назву, гру та нік', 'Заполни название, игру и ник'],
+#|    mk_off: ['Маркет вимкнено', 'Маркет выключен'], off: ['Розділ вимкнено', 'Раздел выключен'], slow: ['Не так швидко 🙂', 'Не так быстро 🙂'], nick_required: ['Вкажи нік у Roblox', 'Укажи ник в Roblox'],
+#|    qs_off: ['Викуп вимкнено', 'Выкуп выключен'], qs_limit: ['Забагато відкритих заявок', 'Слишком много открытых заявок'], qs_bad: ['Перевір дані', 'Проверь данные'], banned: ['Доступ обмежено', 'Доступ ограничен'],
+#|  };
+#|  const errText = r => { const e = ERR[r && r.error]; return e ? Lg(e[0], e[1]) : ((r && r.message) || Lg('Помилка', 'Ошибка')); };
+#|  const fail = r => { toast(errText(r), 'error'); hapN('error'); return false; };
+#|  const needFunds = () => { R().closeSheet(); toast(Lg('Поповни баланс — і купуй 💳', 'Пополни баланс — и покупай 💳'), 'warn'); setTimeout(() => R().go('wallet'), 350); };
+#|
+#|  // ───────────── стан ─────────────
+#|  const M = { tab: 'pets', game: '', q: '', sort: 'new', rarity: '', pmax: 0, mineSub: 'all',
+#|    pets: [], petMine: [], petHist: [], items: [], itemsAll: [], mine: { deals: [], listings: [], quick: [] }, st: null, cfg: null, cnt: { pets: 0, items: 0 }, photo: '' };
+#|  const fees = () => (M.st && M.st.fees) || {};
+#|  const mkOn = () => !M.cfg || M.cfg.mk_on === '1';
+#|
+#|  async function loadState() { const r = await api('/pets/state'); if (r && r.ok) M.st = r; return M.st; }
+#|  async function loadCfg() { const w = await (window.RKBAL ? window.RKBAL.refresh() : null); if (w && w.cfg) M.cfg = w.cfg; return M.cfg; }
+#|  async function loadPets() {
+#|    const q = new URLSearchParams({ game: M.game, q: M.q, sort: M.sort === 'deal' ? 'new' : M.sort, rarity: M.rarity, pmax: M.pmax || '', limit: 80 });
+#|    const r = await api('/pets/market?' + q);
+#|    if (r && r.ok) {
+#|      M.pets = r.items || []; M.petMine = r.mine || []; M.petHist = r.history || [];
+#|      if (M.sort === 'deal') M.pets.sort((a, b) => ((a.value ? a.price / a.value : 9) - (b.value ? b.price / b.value : 9)));
+#|      if (!M.game && !M.q && !M.rarity && !M.pmax) M.cnt.pets = M.pets.length;
+#|    } else if (r) { M.pets = []; M.petsErr = r; }
+#|    return r;
+#|  }
+#|  async function loadItems() {
+#|    if (!mkOn()) { M.items = []; return null; }
+#|    const sort = ['new', 'cheap', 'exp', 'hot'].includes(M.sort) ? M.sort : 'new';
+#|    const r = await api(`/market/list?game=${M.game}&q=${encodeURIComponent(M.q)}&sort=${sort}`);
+#|    if (r && r.items) {
+#|      let it = r.items;
+#|      if (!M.game && !M.q && !M.rarity && !M.pmax) M.cnt.items = it.length;
+#|      if (M.rarity) it = it.filter(x => x.rarity === M.rarity);
+#|      if (M.pmax) it = it.filter(x => x.price <= M.pmax);
+#|      M.items = it;
+#|    }
+#|    return r;
+#|  }
+#|  async function loadMine() { const r = await api('/market/mine'); if (r && r.deals) M.mine = r; return r; }
+#|
+#|  // ───────────── шматочки UI ─────────────
+#|  const flags = p => `${p.mega || p.variant === 'mega' ? '<i class="mx-f m">M</i>' : ''}${p.neon || p.variant === 'neon' ? '<i class="mx-f n">N</i>' : ''}${p.fly ? '<i class="mx-f f">F</i>' : ''}${p.ride ? '<i class="mx-f r">R</i>' : ''}`;
+#|  const gameIco = g => g === 'mm2' ? '🔪' : '🐾';
+#|  const imgTag = p => ph(p.photo) ? `<img loading="lazy" decoding="async" alt="" src="${esc(ph(p.photo))}">` : `<span class="mx-emo">${gameIco(p.game)}</span>`;
+#|  const ava = n => `<i class="mx-ava">${esc(String(n || '?').trim().charAt(0).toUpperCase() || '?')}</i>`;
+#|  const skel = () => `<div class="mx-skel"><i></i><i></i><i></i><i></i></div>`;
+#|  const empty = (e, t, s = '') => `<div class="mx-empty"><span>${e}</span><b>${esc(t)}</b>${s ? `<small>${esc(s)}</small>` : ''}</div>`;
+#|  const diffOf = l => (l.value > 0 ? Math.round((l.price - l.value) / l.value * 100) : null);
+#|
+#|  function petCard(l, i) {
+#|    const d = diffOf(l), deal = d != null && d <= -5 ? `<i class="mx-deal">${d}%</i>` : '';
+#|    return `<button class="mx-card" style="--rc:${rcol(l.rarity)};--i:${Math.min(i, 12)}" data-mx="open" data-k="pet" data-id="${l.id}">
+#|      <div class="mx-img">${imgTag(l)}${deal}<div class="mx-fl">${flags(l)}</div>${l.mine ? `<em class="mx-mine">${Lg('твій', 'твой')}</em>` : ''}</div>
+#|      <b class="mx-nm">${esc(l.name)}</b><div class="mx-pr"><b>${mny(l.price)}</b>${l.value ? `<s>${mny(l.value)}</s>` : ''}</div>
+#|      <div class="mx-sl">${ava(l.seller)}<span>@${esc(l.seller)}</span></div></button>`;
+#|  }
+#|  function itemCard(l, i) {
+#|    return `<button class="mx-card item" style="--rc:${rcol(l.rarity)};--i:${Math.min(i, 12)}" data-mx="open" data-k="item" data-id="${l.id}">
+#|      <div class="mx-img">${imgTag(l)}<div class="mx-fl">${flags(l)}</div>${l.mine ? `<em class="mx-mine">${Lg('твій', 'твой')}</em>` : ''}<em class="mx-gm">${l.game === 'mm2' ? 'MM2' : 'ADOPT'}</em></div>
+#|      <b class="mx-nm">${esc(l.name)}</b><div class="mx-pr"><b>${mny(l.price)}</b></div>
+#|      <div class="mx-sl">${ava(l.seller)}<span>@${esc(l.seller)}</span><u>✔ ${l.sdeals || 0}</u></div></button>`;
+#|  }
+#|
+#|  // ───────────── каркас ─────────────
+#|  const TABS = () => [['pets', '🐾', Lg('Пети', 'Петы')], ['items', '🎁', Lg('Предмети', 'Предметы')], ['mine', '💼', Lg('Мої', 'Мои')], ['quick', '⚡', Lg('Викуп', 'Выкуп')]];
+#|  function shell() {
+#|    const myN = (M.petMine || []).length + (M.mine.listings || []).filter(l => ['pending', 'active'].includes(l.status)).length;
+#|    return `<div class="mx">
+#|      <div class="mx-top"><div><h2>🏪 ${Lg('Маркет', 'Маркет')}</h2><p>${Lg('Гравці продають — ти купуєш безпечно', 'Игроки продают — ты покупаешь безопасно')}</p></div>
+#|        <button class="mx-bal" data-go="wallet">💳 <b id="mxBal">${fmt(bal())}</b></button></div>
+#|      <div class="mx-hero">
+#|        <div class="mx-stat"><b id="mxS1">${M.cnt.pets}</b><span>🐾 ${Lg('петів', 'петов')}</span></div>
+#|        <div class="mx-stat"><b id="mxS2">${M.cnt.items}</b><span>🎁 ${Lg('предметів', 'предметов')}</span></div>
+#|        <div class="mx-stat"><b id="mxS3">${myN}</b><span>💼 ${Lg('твоїх', 'твоих')}</span></div>
+#|        <button class="mx-sell" data-mx="sell">➕<span>${Lg('Продати', 'Продать')}</span></button></div>
+#|      <div class="mx-tabs" id="mxTabs">${TABS().map(([k, e, n]) => `<button data-mx="tab" data-k="${k}" class="${M.tab === k ? 'on' : ''}">${e} ${n}</button>`).join('')}</div>
+#|      <div id="mxBody">${skel()}</div></div>`;
+#|  }
+#|  const stats = () => {
+#|    const a = $('#mxS1'), b = $('#mxS2'), c = $('#mxS3'); if (!a) return;
+#|    a.textContent = M.cnt.pets; b.textContent = M.cnt.items;
+#|    c.textContent = (M.petMine || []).length + (M.mine.listings || []).filter(l => ['pending', 'active'].includes(l.status)).length;
+#|  };
+#|  document.addEventListener('rk:balance', e => { const el = $('#mxBal'); if (el) el.textContent = fmt(e.detail.balance); });
+#|
+#|  let token = 0;
+#|  async function hub() {
+#|    const my = ++token;
+#|    view(shell());
+#|    const first = M.tab === 'pets' ? loadPets() : M.tab === 'items' ? loadItems() : Promise.resolve();
+#|    await Promise.all([loadState(), loadCfg(), first, loadMine(), M.tab === 'items' ? loadPets() : M.tab === 'pets' ? loadItems() : Promise.all([loadPets(), loadItems()])]);
+#|    if (my !== token || !$('#mxBody')) return;
+#|    const b = $('#mxBal'); if (b) b.textContent = fmt(bal());
+#|    stats(); body();
+#|  }
+#|  function body() {
+#|    const b = $('#mxBody'); if (!b) return;
+#|    $$('#mxTabs button').forEach(x => x.classList.toggle('on', x.dataset.k === M.tab));
+#|    if (M.tab === 'pets' || M.tab === 'items') browse(b);
+#|    else if (M.tab === 'mine') mineView(b);
+#|    else quickView(b);
+#|  }
+#|
+#|  // ───────────── каталог ─────────────
+#|  const SORTS = () => M.tab === 'pets'
+#|    ? [['new', Lg('Нові', 'Новые')], ['cheap', Lg('Дешевші', 'Дешевле')], ['exp', Lg('Дорожчі', 'Дороже')], ['deal', Lg('🔥 Вигідні', '🔥 Выгодные')]]
+#|    : [['new', Lg('Нові', 'Новые')], ['cheap', Lg('Дешевші', 'Дешевле')], ['exp', Lg('Дорожчі', 'Дороже')], ['hot', '🔥 Hot']];
+#|  const PRICES = [0, 50, 150, 500, 1500];
+#|  function browse(b) {
+#|    if (M.tab === 'items' && !mkOn()) { b.innerHTML = empty('🔒', Lg('Маркет предметів вимкнено', 'Маркет предметов выключен')); return; }
+#|    if (!SORTS().some(s => s[0] === M.sort)) M.sort = 'new';
+#|    b.innerHTML = `<div class="mx-search"><span>🔎</span><input id="mxQ" placeholder="${Lg('Пошук за назвою…', 'Поиск по названию…')}" value="${esc(M.q)}" autocomplete="off"><button class="${M.q ? '' : 'hidden'}" data-mx="qclr" id="mxQc">✕</button></div>
+#|      <div class="mx-chips">${[['', '🌐 ' + Lg('Усі', 'Все')], ['adopt', '🐾 Adopt Me'], ['mm2', '🔪 MM2']].map(([k, n]) => `<button data-mx="game" data-k="${k}" class="${M.game === k ? 'on' : ''}">${n}</button>`).join('')}
+#|        <span class="sep"></span>${SORTS().map(([k, n]) => `<button data-mx="sort" data-k="${k}" class="${M.sort === k ? 'on' : ''}">${n}</button>`).join('')}</div>
+#|      <div class="mx-chips rar">${['', ...RLIST].map(k => `<button data-mx="rar" data-k="${k}" class="${M.rarity === k ? 'on' : ''}" style="--rc:${k ? rcol(k) : '#fff'}">${k ? `<i></i>${esc(rname(k))}` : Lg('Усі рідкості', 'Все редкости')}</button>`).join('')}</div>
+#|      <div class="mx-chips">${PRICES.map(v => `<button data-mx="pmax" data-v="${v}" class="${M.pmax === v ? 'on' : ''}">${v ? Lg('до', 'до') + ' ' + v : Lg('Будь-яка ціна', 'Любая цена')}</button>`).join('')}</div>
+#|      <div id="mxList">${listHTML()}</div>`;
+#|    let tm; const q = $('#mxQ');
+#|    q.addEventListener('input', e => { clearTimeout(tm); $('#mxQc').classList.toggle('hidden', !e.target.value); tm = setTimeout(async () => { M.q = e.target.value.trim(); await reload(); }, 320); });
+#|  }
+#|  const listHTML = () => {
+#|    const list = M.tab === 'pets' ? M.pets : M.items;
+#|    if (!list.length) return M.tab === 'pets'
+#|      ? empty('🔍', Lg('Нічого не знайдено', 'Ничего не найдено'), Lg('Спробуй інші фільтри — або виставляй своїх петів першим!', 'Попробуй другие фильтры — или выставляй своих петов первым!'))
+#|      : empty('🎁', Lg('Лотів поки немає', 'Лотов пока нет'), Lg('Стань першим продавцем предметів з гри!', 'Стань первым продавцом предметов из игры!'));
+#|    return `<div class="mx-grid">${list.map(M.tab === 'pets' ? petCard : itemCard).join('')}</div><div class="mx-foot">${list.length} ${Lg('лотів', 'лотов')}</div>`;
+#|  };
+#|  async function reload() {
+#|    const l = $('#mxList'); if (l) l.classList.add('busy');
+#|    await (M.tab === 'pets' ? loadPets() : loadItems());
+#|    const l2 = $('#mxList'); if (l2) { l2.classList.remove('busy'); l2.innerHTML = listHTML(); }
+#|  }
+#|
+#|  // ───────────── картка лота ─────────────
+#|  function petSheet(l) {
+#|    const have = bal(), enough = have >= l.price, d = diffOf(l);
+#|    const cmp = d == null ? '' : d <= -5 ? `<span class="mx-chip good">${d}% ${Lg('нижче орієнтиру', 'ниже ориентира')}</span>` : d >= 10 ? `<span class="mx-chip warn">+${d}% ${Lg('вище орієнтиру', 'выше ориентира')}</span>` : `<span class="mx-chip">≈ ${Lg('ринкова ціна', 'рыночная цена')}</span>`;
+#|    R().openSheet(`<div class="mx-sheet" style="--rc:${rcol(l.rarity)}">
+#|      <div class="mx-hero-img"><div class="mx-glow"></div>${imgTag(l)}</div><h2>${esc(l.name)}</h2>
+#|      <div class="mx-tags"><span class="r">${esc(rname(l.rarity))}</span><span>${gameIco(l.game)} ${l.game === 'mm2' ? 'MM2' : 'Adopt Me'}</span>${flags(l) ? `<span class="fl">${flags(l)}</span>` : ''}</div>
+#|      <div class="mx-price"><b>${mny(l.price)}</b>${cmp}</div>
+#|      ${l.value ? `<div class="mx-ref"><span>${Lg('Орієнтир вартості', 'Ориентир стоимости')}</span><b>${mny(l.value)}</b></div>` : ''}
+#|      <div class="mx-seller">${ava(l.seller)}<div><b>@${esc(l.seller)}</b><span>${Lg('виставлено', 'выставлено')} ${ago(l.created)}</span></div></div>
+#|      ${l.mine ? `<button class="btn btn-ghost btn-block" data-mx="unlist" data-k="pet" data-id="${l.id}">✕ ${Lg('Зняти з маркету', 'Снять с маркета')}</button>` : `
+#|        <div class="mx-line"><span>${Lg('Твій баланс', 'Твой баланс')}</span><b class="${enough ? 'ok' : 'bad'}">${mny(have)}</b></div>
+#|        <div class="mx-line"><span>${Lg('Після покупки', 'После покупки')}</span><b>${mny(Math.max(0, have - l.price))}</b></div>
+#|        ${enough ? `<button class="btn btn-buy btn-block" data-mx="buy" data-k="pet" data-id="${l.id}">🛒 ${Lg('Купити за', 'Купить за')} ${mny(l.price)}</button>`
+#|          : `<div class="mx-need">${Lg('Не вистачає', 'Не хватает')} <b>${mny(l.price - have)}</b></div><button class="btn btn-bal btn-block" data-mx="topup">➕ ${Lg('Поповнити баланс', 'Пополнить баланс')}</button>`}
+#|        <p class="mx-safe">🛡 ${Lg('Пет одразу потрапляє в твій інвентар після оплати.', 'Пет сразу попадает в твой инвентарь после оплаты.')}</p>`}</div>`);
+#|  }
+#|  async function itemSheet(id) {
+#|    const r = await api('/market/item?id=' + id); if (!r || !r.ok) return toast(Lg('Лот недоступний', 'Лот недоступен'), 'warn');
+#|    const it = r.item, have = bal(), enough = have >= it.price, can = it.status === 'active' && !it.mine;
+#|    const nick = esc((R().S.me && R().S.me.roblox_nick) || '');
+#|    R().openSheet(`<div class="mx-sheet" style="--rc:${rcol(it.rarity)}">
+#|      <div class="mx-hero-img"><div class="mx-glow"></div>${imgTag(it)}</div><h2>${esc(it.name)}</h2>
+#|      <div class="mx-tags"><span class="r">${esc(rname(it.rarity))}</span><span>${gameIco(it.game)} ${it.game === 'mm2' ? 'MM2' : 'Adopt Me'}</span>${flags(it) ? `<span class="fl">${flags(it)}</span>` : ''}${it.status !== 'active' ? `<span>${esc(it.status)}</span>` : ''}</div>
+#|      <div class="mx-price"><b>${mny(it.price)}</b></div>
+#|      ${it.descr ? `<div class="mx-desc">${esc(it.descr)}</div>` : ''}
+#|      <div class="mx-seller">${ava(it.seller)}<div><b>@${esc(it.seller)}</b><span>✔ ${it.sdeals || 0} ${Lg('успішних угод', 'успешных сделок')}</span></div></div>
+#|      ${it.mine ? `<button class="btn btn-ghost btn-block" data-mx="unlist" data-k="item" data-id="${it.id}">✕ ${Lg('Зняти з продажу', 'Снять с продажи')}</button>` : can ? `
+#|        <div class="mx-steps"><div><i>1</i>${Lg('Оплата — гроші в ескроу', 'Оплата — деньги в эскроу')}</div><div><i>2</i>${Lg('Продавець передає в Roblox', 'Продавец передаёт в Roblox')}</div><div><i>3</i>${Lg('Ти підтверджуєш — гроші продавцю', 'Ты подтверждаешь — деньги продавцу')}</div></div>
+#|        <div class="mx-field"><label>${Lg('Твій нік у Roblox (куди передати)', 'Твой ник в Roblox (куда передать)')}</label><input class="input" id="mxNick" maxlength="40" value="${nick}"></div>
+#|        <div class="mx-line"><span>${Lg('Твій баланс', 'Твой баланс')}</span><b class="${enough ? 'ok' : 'bad'}">${mny(have)}</b></div>
+#|        ${enough ? `<button class="btn btn-buy btn-block" data-mx="buy" data-k="item" data-id="${it.id}">🛒 ${Lg('Купити з балансу', 'Купить с баланса')} · ${mny(it.price)}</button>`
+#|          : `<div class="mx-need">${Lg('Не вистачає', 'Не хватает')} <b>${mny(it.price - have)}</b></div><button class="btn btn-bal btn-block" data-mx="topup">➕ ${Lg('Поповнити баланс', 'Пополнить баланс')}</button>`}
+#|        <p class="mx-safe">🛡 ${Lg('Якщо продавець не передав предмет — відкрий спір, і адмін поверне гроші.', 'Если продавец не передал предмет — открой спор, и админ вернёт деньги.')}</p>` : ''}</div>`);
+#|  }
+#|
+#|  async function buy(el) {
+#|    const k = el.dataset.k, id = +el.dataset.id; el.disabled = true;
+#|    if (k === 'pet') {
+#|      const r = await pdo('buy', { id });
+#|      if (!r.ok) { el.disabled = false; if (r.error === 'no_funds') return needFunds(); return fail(r); }
+#|      hapN('success'); R().closeSheet(); burst(70); toast(Lg(`Куплено: ${r.res.name} 🎉 Пет у твоєму інвентарі`, `Куплено: ${r.res.name} 🎉 Пет в твоём инвентаре`), 'success');
+#|      if (window.RKBAL) window.RKBAL.refresh(); M.tab = 'mine'; M.mineSub = 'inv'; hub();
+#|    } else {
+#|      const nick = ($('#mxNick') || {}).value || '';
+#|      if (!nick.trim()) { el.disabled = false; toast(Lg('Вкажи нік у Roblox', 'Укажи ник в Roblox'), 'warn'); return; }
+#|      const r = await vpost('mk_buy', { id, nick });
+#|      if (!r.ok) { el.disabled = false; if (r.error === 'no_funds') return needFunds(); return fail(r); }
+#|      hapN('success'); R().closeSheet(); burst(60); toast(Lg('Куплено! Продавця сповіщено — чекай предмет у Roblox', 'Куплено! Продавец уведомлён — жди предмет в Roblox'), 'success');
+#|      if (window.RKBAL) window.RKBAL.refresh(); M.tab = 'mine'; M.mineSub = 'deals'; hub();
+#|    }
+#|  }
+#|
+#|  // ───────────── продаж ─────────────
+#|  function sellMenu() {
+#|    const pf = fees().pm_fee, mf = M.cfg ? M.cfg.mk_fee : '';
+#|    R().openSheet(`<div class="mx-sheet"><h2>➕ ${Lg('Що продаємо?', 'Что продаём?')}</h2>
+#|      <button class="mx-opt" data-mx="sellpet"><i>🐾</i><div><b>${Lg('Пет з інвентаря', 'Пет из инвентаря')}</b><span>${Lg('Одразу на маркеті', 'Сразу на маркете')}${pf != null ? ` · ${Lg('комісія', 'комиссия')} ${pf}%` : ''}</span></div><em>›</em></button>
+#|      <button class="mx-opt" data-mx="sellitem"><i>🎁</i><div><b>${Lg('Предмет з гри', 'Предмет из игры')}</b><span>${Lg('Модерація, передача в Roblox', 'Модерация, передача в Roblox')}${mf !== '' ? ` · ${Lg('комісія', 'комиссия')} ${mf}%` : ''}</span></div><em>›</em></button>
+#|      <button class="mx-opt" data-mx="tab" data-k="quick"><i>⚡</i><div><b>${Lg('Швидкий викуп', 'Быстрый выкуп')}</b><span>${Lg('Магазин купує одразу — без очікування', 'Магазин покупает сразу — без ожидания')}</span></div><em>›</em></button></div>`);
+#|  }
+#|  async function sellPetPick() {
+#|    await loadState();
+#|    const own = ((M.st && M.st.inv) || []).filter(i => i.status === 'owned');
+#|    R().openSheet(`<div class="mx-sheet"><h2>🐾 ${Lg('Обери пета', 'Выбери пета')}</h2>${own.length
+#|      ? `<div class="mx-grid sm">${own.map(p => `<button class="mx-card" style="--rc:${rcol(p.rarity)}" data-mx="sellform" data-id="${p.id}"><div class="mx-img">${imgTag(p)}<div class="mx-fl">${flags(p)}</div></div><b class="mx-nm">${esc(p.name)}</b><div class="mx-pr"><b>${mny(p.value)}</b></div></button>`).join('')}</div>`
+#|      : empty('🎒', Lg('Вільних петів немає', 'Свободных петов нет'), Lg('Віддай пета адміну в грі — він з’явиться тут. Або купи пета в магазині 🛍', 'Отдай пета админу в игре — он появится здесь. Или купи пета в магазине 🛍'))}
+#|      <button class="btn btn-ghost btn-block" style="margin-top:10px" data-mx="sellmenu">←</button></div>`);
+#|  }
+#|  function sellForm(id) {
+#|    const p = ((M.st && M.st.inv) || []).find(i => i.id === id); if (!p) return;
+#|    const fee = +fees().pm_fee || 0, v = p.value || 0;
+#|    const sug = [Math.round(v * .9), Math.round(v), Math.round(v * 1.1)].filter((x, i, a) => x > 0 && a.indexOf(x) === i);
+#|    const same = (M.pets || []).filter(x => x.name === p.name && !x.mine).sort((a, b) => a.price - b.price)[0];
+#|    R().openSheet(`<div class="mx-sheet" style="--rc:${rcol(p.rarity)}"><div class="mx-hero-img sm"><div class="mx-glow"></div>${imgTag(p)}</div><h2>${esc(p.name)}</h2>
+#|      <div class="mx-ref"><span>${Lg('Орієнтир вартості', 'Ориентир стоимости')}</span><b>${mny(v)}</b></div>
+#|      ${same ? `<div class="mx-ref"><span>${Lg('Найдешевший такий лот зараз', 'Самый дешёвый такой лот сейчас')}</span><b>${mny(same.price)}</b></div>` : ''}
+#|      <div class="mx-field"><label>${Lg('Твоя ціна', 'Твоя цена')} (${cur()})</label><input class="input" id="mxPrice" type="number" inputmode="decimal" value="${v || ''}"></div>
+#|      ${sug.length ? `<div class="mx-chips">${sug.map(x => `<button data-mx="pq" data-v="${x}">${fmt(x)}</button>`).join('')}</div>` : ''}
+#|      <div class="mx-net" id="mxNet"></div>
+#|      <button class="btn btn-buy btn-block" data-mx="sellgo" data-id="${p.id}">🏪 ${Lg('Виставити на маркет', 'Выставить на маркет')}</button>
+#|      <button class="btn btn-ghost btn-block" style="margin-top:8px" data-mx="sellpet">←</button></div>`);
+#|    const upd = () => { const e = $('#mxPrice'); if (!e) return; const x = parseFloat(e.value) || 0; $('#mxNet').innerHTML = x ? `${Lg('Комісія', 'Комиссия')} ${fee}% (−${mny(x * fee / 100)}) · ${Lg('ти отримаєш', 'ты получишь')} <b>${mny(x - x * fee / 100)}</b>` : ''; };
+#|    $('#mxPrice').addEventListener('input', upd); upd(); M._fee = fee;
+#|  }
+#|
+#|  let SG = 'adopt', SV = '';
+#|  function sellItemForm() {
+#|    M.photo = ''; SG = 'adopt'; SV = '';
+#|    const c = M.cfg || {};
+#|    R().openSheet(`<div class="mx-sheet"><h2>🎁 ${Lg('Новий лот', 'Новый лот')}</h2>
+#|      <div class="mx-muted">${Lg(`Ціна ${c.mk_min_price || 10}–${c.mk_max_price || 50000} ${cur()} · комісія ${c.mk_fee || 0}% лише з продажу · оголошення перевіряє модератор`, `Цена ${c.mk_min_price || 10}–${c.mk_max_price || 50000} ${cur()} · комиссия ${c.mk_fee || 0}% только с продажи · объявление проверяет модератор`)}</div>
+#|      <div class="mx-chips" id="sgBox"><button data-mx="sg" data-v="adopt" class="on">🐾 Adopt Me</button><button data-mx="sg" data-v="mm2">🔪 MM2</button></div>
+#|      <div class="mx-field"><label>${Lg('Назва предмета', 'Название предмета')}</label><input class="input" id="sName" maxlength="60" placeholder="Neon Shadow Dragon"></div>
+#|      <div class="mx-row"><div class="mx-field"><label>${Lg('Ціна', 'Цена')} (${cur()})</label><input class="input" id="sPrice" type="number" inputmode="decimal"></div>
+#|        <div class="mx-field"><label>${Lg('Рідкість', 'Редкость')}</label><select class="select" id="sRar"><option value="">—</option>${[...RLIST, 'chroma'].map(x => `<option>${x}</option>`).join('')}</select></div></div>
+#|      <div class="mx-chips" id="svBox"><button data-mx="sv" data-v="" class="on">${Lg('Звичайний', 'Обычный')}</button><button data-mx="sv" data-v="neon">Neon</button><button data-mx="sv" data-v="mega">Mega</button>
+#|        <label class="mx-ck"><input type="checkbox" id="sFly"> Fly</label><label class="mx-ck"><input type="checkbox" id="sRide"> Ride</label></div>
+#|      <div class="mx-field"><label>${Lg('Твій нік у Roblox', 'Твой ник в Roblox')}</label><input class="input" id="sNick" maxlength="40" value="${esc((R().S.me && R().S.me.roblox_nick) || '')}"></div>
+#|      <div class="mx-field"><label>${Lg('Опис (необов’язково)', 'Описание (необязательно)')}</label><textarea class="textarea" id="sDesc" maxlength="300" style="min-height:60px"></textarea></div>
+#|      <div class="mx-photo"><label class="btn btn-ghost btn-sm">📷 ${Lg('Додати фото', 'Добавить фото')}<input type="file" accept="image/*" id="sFile" hidden></label><span id="sPh" class="mx-muted"></span><img id="sPv" class="hidden" alt=""></div>
+#|      <div class="mx-net" id="mxNet"></div>
+#|      <button class="btn btn-buy btn-block" data-mx="itemgo">${Lg('Надіслати на модерацію', 'Отправить на модерацию')}</button>
+#|      <button class="btn btn-ghost btn-block" style="margin-top:8px" data-mx="sellmenu">←</button></div>`);
+#|    const fee = +c.mk_fee || 0;
+#|    $('#sPrice').addEventListener('input', e => { const x = parseFloat(e.target.value) || 0; $('#mxNet').innerHTML = x ? `${Lg('Ти отримаєш', 'Ты получишь')} <b>${mny(x - x * fee / 100)}</b> ${Lg('після комісії', 'после комиссии')} ${fee}%` : ''; });
+#|    $('#sFile').onchange = async e => {
+#|      const f = e.target.files[0]; if (!f) return; const fd = new FormData(); fd.append('file', f); $('#sPh').textContent = '⏳';
+#|      const rs = await fetch('/api/upload', { method: 'POST', headers: { 'X-Init-Data': R().tg ? R().tg.initData : '' }, body: fd }).then(x => x.json()).catch(() => ({}));
+#|      if (rs.ok) { M.photo = rs.url; $('#sPh').textContent = '✅'; const pv = $('#sPv'); pv.src = rs.url; pv.classList.remove('hidden'); } else { $('#sPh').textContent = '❌'; toast(Lg('Не вдалося завантажити', 'Не удалось загрузить'), 'error'); }
+#|    };
+#|  }
+#|
+#|  // ───────────── мої лоти / угоди / історія ─────────────
+#|  const STAT = { pending: ['⏳', Lg => Lg('На модерації', 'На модерации')], active: ['🟢', Lg => Lg('Активний', 'Активный')], reserved: ['🔒', Lg => Lg('Зарезервовано', 'Зарезервировано')], sold: ['✔', Lg => Lg('Продано', 'Продано')],
+#|    cancelled: ['✕', Lg => Lg('Скасовано', 'Отменено')], paid: ['💳', Lg => Lg('Оплачено', 'Оплачено')], sent: ['📦', Lg => Lg('Передано', 'Передано')], done: ['✅', Lg => Lg('Завершено', 'Завершено')],
+#|    dispute: ['⚠️', Lg => Lg('Спір', 'Спор')], refunded: ['↩️', Lg => Lg('Повернено', 'Возвращено')], new: ['⏳', Lg => Lg('Нова', 'Новая')], accepted: ['👍', Lg => Lg('Прийнято', 'Принято')], rejected: ['❌', Lg => Lg('Відхилено', 'Отклонено')] };
+#|  const stat = s => { const x = STAT[s] || ['•', () => s]; return `<span class="mx-st s-${esc(s)}">${x[0]} ${esc(x[1](Lg))}</span>`; };
+#|  const dealStep = s => ({ paid: 1, sent: 2, done: 3 }[s] || 0);
+#|
+#|  function mineView(b) {
+#|    const subs = [['all', Lg('Усе', 'Всё')], ['inv', '🎒 ' + Lg('Інвентар', 'Инвентарь')], ['lots', '📋 ' + Lg('Лоти', 'Лоты')], ['deals', '🤝 ' + Lg('Угоди', 'Сделки')], ['hist', '🧾 ' + Lg('Історія', 'История')]];
+#|    const sub = M.mineSub, show = k => sub === 'all' || sub === k;
+#|    const own = ((M.st && M.st.inv) || []);
+#|    const owned = own.filter(i => i.status === 'owned');
+#|    let h = `<div class="mx-chips">${subs.map(([k, n]) => `<button data-mx="msub" data-k="${k}" class="${sub === k ? 'on' : ''}">${n}</button>`).join('')}</div>`;
+#|    if (show('inv')) h += `<div class="mx-sec">🎒 ${Lg('Мої пети', 'Мои петы')} <small>${own.length}</small></div>` + (own.length
+#|      ? `<div class="mx-grid sm">${own.map(p => `<button class="mx-card ${p.status !== 'owned' ? 'dim' : ''}" style="--rc:${rcol(p.rarity)}" ${p.status === 'owned' ? `data-mx="sellform" data-id="${p.id}"` : ''}><div class="mx-img">${imgTag(p)}<div class="mx-fl">${flags(p)}</div>${p.status !== 'owned' ? `<em class="mx-mine">${esc(p.status)}</em>` : ''}</div><b class="mx-nm">${esc(p.name)}</b><div class="mx-pr"><b>${mny(p.value)}</b></div></button>`).join('')}</div><div class="mx-foot">${Lg('Тапни пета, щоб виставити на продаж', 'Тапни пета, чтобы выставить на продажу')}</div>`
+#|      : empty('🎒', Lg('Інвентар порожній', 'Инвентарь пуст'), Lg('Купи пета в магазині або віддай адміну в грі', 'Купи пета в магазине или отдай админу в игре')));
+#|    if (show('lots')) {
+#|      const ls = (M.mine.listings || []).filter(l => ['pending', 'active', 'reserved'].includes(l.status));
+#|      h += `<div class="mx-sec">📋 ${Lg('Мої оголошення', 'Мои объявления')} <small>${(M.petMine || []).length + ls.length}</small></div>`;
+#|      h += (M.petMine || []).map(l => `<div class="mx-row2" style="--rc:${rcol(l.rarity)}"><div class="mx-th">${imgTag(l)}</div><div class="g"><b>${esc(l.name)}</b><small>🐾 ${mny(l.price)} · ${ago(l.created)}</small></div>${stat('active')}<button class="mx-x" data-mx="unlist" data-k="pet" data-id="${l.id}">✕</button></div>`).join('');
+#|      h += ls.map(l => `<div class="mx-row2"><div class="mx-th"><span class="mx-emo">🎁</span></div><div class="g"><b>${esc(l.name)}</b><small>🎁 ${mny(l.price)} · 👁 ${l.views || 0}</small></div>${stat(l.status)}${l.status !== 'reserved' ? `<button class="mx-x" data-mx="unlist" data-k="item" data-id="${l.id}">✕</button>` : ''}</div>`).join('');
+#|      if (!(M.petMine || []).length && !ls.length) h += empty('📋', Lg('Активних лотів немає', 'Активных лотов нет'));
+#|    }
+#|    if (show('deals')) {
+#|      const ds = M.mine.deals || [];
+#|      h += `<div class="mx-sec">🤝 ${Lg('Угоди з предметами', 'Сделки с предметами')} <small>${ds.length}</small></div>`;
+#|      h += ds.map(d => {
+#|        const st = dealStep(d.status), seller = d.role === 'seller';
+#|        const act = d.status === 'paid' && seller ? `<button class="btn btn-sm" data-mx="dl_sent" data-id="${d.id}">📦 ${Lg('Я передав предмет', 'Я передал предмет')}</button>` : d.status === 'sent' && !seller ? `<button class="btn btn-sm btn-buy" data-mx="dl_ok" data-id="${d.id}">✅ ${Lg('Отримав — підтвердити', 'Получил — подтвердить')}</button>` : '';
+#|        const dis = ['paid', 'sent'].includes(d.status) ? `<button class="btn btn-sm btn-ghost" data-mx="dl_bad" data-id="${d.id}">⚠️ ${Lg('Спір', 'Спор')}</button>` : '';
+#|        return `<div class="mx-deal-card"><div class="top"><b>${esc(d.name)}</b>${stat(d.status)}</div>
+#|          <small>${seller ? Lg('Ти продаєш → ', 'Ты продаёшь → ') + esc(d.buyer_nick) + ' · ' + Lg('отримаєш', 'получишь') + ' ' + mny(d.get) : Lg('Ти купуєш', 'Ты покупаешь') + ' · ' + mny(d.price)} · ${ago(d.created)}</small>
+#|          <div class="tl"><i class="${st >= 1 ? 'on' : ''}">${Lg('Оплата', 'Оплата')}</i><i class="${st >= 2 ? 'on' : ''}">${Lg('Передано', 'Передано')}</i><i class="${st >= 3 ? 'on' : ''}">${Lg('Готово', 'Готово')}</i></div>
+#|          ${act || dis ? `<div class="mx-acts">${act}${dis}</div>` : ''}</div>`;
+#|      }).join('') || empty('🤝', Lg('Угод ще немає', 'Сделок ещё нет'));
+#|    }
+#|    if (show('hist')) {
+#|      h += `<div class="mx-sec">🧾 ${Lg('Історія петів', 'История петов')}</div>` + ((M.petHist || []).map(x => `<div class="mx-row2" style="--rc:${rcol(x.rarity)}"><div class="mx-th">${imgTag(x)}</div><div class="g"><b>${esc(x.name)}</b><small>${x.bought ? Lg('Куплено у', 'Куплено у') + ' @' + esc(x.seller) : Lg('Продано', 'Продано') + (x.fee ? ` · ${Lg('комісія', 'комиссия')} ${mny(x.fee)}` : '')} · ${ago(x.created)}</small></div><b class="${x.bought ? 'mx-neg' : 'mx-pos'}">${x.bought ? '−' : '+'}${mny(x.price)}</b></div>`).join('') || empty('🧾', Lg('Угод ще не було', 'Сделок ещё не было')));
+#|      const q = M.mine.quick || [];
+#|      if (q.length) h += `<div class="mx-sec">⚡ ${Lg('Викуп магазином', 'Выкуп магазином')}</div>` + q.map(x => `<div class="mx-row2"><div class="mx-th"><span class="mx-emo">⚡</span></div><div class="g"><b>${esc(x.name)}</b><small>${x.payout === 'coins' ? x.offer + ' 🪙' : mny(x.offer)} · ${ago(x.created)}</small></div>${stat(x.status)}</div>`).join('');
+#|    }
+#|    b.innerHTML = h;
+#|  }
+#|
+#|  // ───────────── швидкий викуп ─────────────
+#|  let QS = { pid: 0, payout: 'coins', t: 0 };
+#|  function quickView(b) {
+#|    const c = M.cfg || {};
+#|    if (c.qs_on !== '1') { b.innerHTML = empty('🔒', Lg('Викуп вимкнено', 'Выкуп выключен')); return; }
+#|    QS = { pid: 0, payout: 'coins', t: 0 };
+#|    b.innerHTML = `<div class="mx-qs"><div class="mx-qh"><i>⚡</i><div><b>${Lg('Швидкий викуп', 'Быстрый выкуп')}</b><span>${Lg(`Магазин купує одразу: монетами 🪙 (${c.qs_rate_coins}% ціни) або на баланс (${c.qs_rate_wallet}%)`, `Магазин покупает сразу: монетами 🪙 (${c.qs_rate_coins}% цены) или на баланс (${c.qs_rate_wallet}%)`)}</span></div></div>
+#|      <div class="mx-search"><span>🔎</span><input id="qsQ" placeholder="Shadow Dragon…" autocomplete="off"></div><div id="qsList"></div><div id="qsForm"></div></div>`;
+#|    $('#qsQ').addEventListener('input', e => { clearTimeout(QS.t); QS.t = setTimeout(async () => {
+#|      const v = e.target.value.trim(); const l = $('#qsList'); if (!l) return; if (!v) { l.innerHTML = ''; return; }
+#|      const r = await api(`/products?q=${encodeURIComponent(v)}&limit=6`);
+#|      l.innerHTML = (r.items || []).map(p => `<button class="mx-row2 btnrow" data-mx="qs_pick" data-id="${p.id}"><div class="g"><b>${esc(p.name)}</b></div><b class="mx-pos">${mny(p.price)}</b></button>`).join('') || `<button class="btn btn-ghost btn-block" data-mx="qs_custom">✍️ ${Lg('Немає в каталозі — вказати вручну', 'Нет в каталоге — указать вручную')}</button>`;
+#|    }, 320); });
+#|  }
+#|  const nickVal = () => esc((R().S.me && R().S.me.roblox_nick) || '');
+#|  const payChips = (o) => `<div class="mx-chips" id="qsPay"><button data-mx="qs_pay" data-v="coins" class="on">🪙 ${o ? o.coins.offer : Lg('монети', 'монеты')}</button><button data-mx="qs_pay" data-v="wallet">💳 ${o ? mny(o.wallet.offer) : cur()}</button></div>`;
+#|
+#|  // ───────────── обробники ─────────────
+#|  const H = {
+#|    tab: el => { R().closeSheet(); M.tab = el.dataset.k; hub(); },
+#|    msub: el => { M.mineSub = el.dataset.k; mineView($('#mxBody')); },
+#|    game: async el => { M.game = el.dataset.k; await refilter(); },
+#|    sort: async el => { M.sort = el.dataset.k; await refilter(); },
+#|    rar: async el => { M.rarity = el.dataset.k; await refilter(); },
+#|    pmax: async el => { M.pmax = +el.dataset.v; await refilter(); },
+#|    qclr: async () => { M.q = ''; await refilter(); },
+#|    open: el => { const id = +el.dataset.id; hap('light'); if (el.dataset.k === 'pet') { const l = M.pets.find(x => x.id === id); if (l) petSheet(l); } else itemSheet(id); },
+#|    buy,
+#|    topup: () => needFunds(),
+#|    unlist: async el => {
+#|      const id = +el.dataset.id, ok = el.dataset.k === 'pet' ? (await pdo('unlist', { id })).ok : (await vpost('mk_cancel', { id })).ok;
+#|      R().closeSheet(); toast(ok ? Lg('Лот знято', 'Лот снят') : Lg('Не вдалося', 'Не удалось'), ok ? 'success' : 'error'); hub();
+#|    },
+#|    sell: sellMenu, sellmenu: sellMenu, sellpet: sellPetPick, sellitem: sellItemForm,
+#|    sellform: el => sellForm(+el.dataset.id),
+#|    pq: el => { const e = $('#mxPrice'); e.value = el.dataset.v; e.dispatchEvent(new Event('input')); hap('light'); },
+#|    sellgo: async el => {
+#|      el.disabled = true; const r = await pdo('sell', { item: +el.dataset.id, price: ($('#mxPrice') || {}).value });
+#|      if (!r.ok) { el.disabled = false; return fail(r); }
+#|      hapN('success'); R().closeSheet(); burst(30); toast(Lg('Пета виставлено на маркет 🏪', 'Пет выставлен на маркет 🏪'), 'success'); M.tab = 'mine'; M.mineSub = 'lots'; hub();
+#|    },
+#|    sg: el => { SG = el.dataset.v; $$('#sgBox button').forEach(b => b.classList.toggle('on', b === el)); },
+#|    sv: el => { SV = el.dataset.v; $$('#svBox button[data-mx=sv]').forEach(b => b.classList.toggle('on', b === el)); },
+#|    itemgo: async el => {
+#|      el.disabled = true;
+#|      const r = await vpost('mk_create', { game: SG, name: $('#sName').value, price: $('#sPrice').value, rarity: $('#sRar').value, fly: $('#sFly').checked, ride: $('#sRide').checked, variant: SV, nick: $('#sNick').value, descr: $('#sDesc').value, photo: M.photo });
+#|      if (!r.ok) { el.disabled = false; return fail(r); }
+#|      hapN('success'); R().closeSheet(); burst(40);
+#|      toast(r.item && r.item.status === 'pending' ? Lg('Надіслано на модерацію ✅', 'Отправлено на модерацию ✅') : Lg('Опубліковано! 🎉', 'Опубликовано! 🎉'), 'success'); M.tab = 'mine'; M.mineSub = 'lots'; hub();
+#|    },
+#|    dl_sent: el => deal('deal_sent', +el.dataset.id, Lg('Покупця сповіщено', 'Покупатель уведомлён')),
+#|    dl_ok: el => deal('deal_confirm', +el.dataset.id, Lg('Угоду завершено 🎉', 'Сделка завершена 🎉')),
+#|    dl_bad: el => deal('deal_dispute', +el.dataset.id, Lg('Спір відкрито — адмін розбереться', 'Спор открыт — админ разберётся')),
+#|    qs_pick: async el => {
+#|      QS.pid = +el.dataset.id; const r = await vpost('qs_quote', { product_id: QS.pid }); if (!r.ok) return fail(r);
+#|      const o = r.q, nm = (o.coins || o.wallet).name; $('#qsList').innerHTML = '';
+#|      $('#qsForm').innerHTML = `<div class="mx-qf"><b>${esc(nm)}</b>${payChips(o)}<div class="mx-field"><label>${Lg('Твій нік у Roblox', 'Твой ник в Roblox')}</label><input class="input" id="qsNick" maxlength="40" value="${nickVal()}"></div><button class="btn btn-buy btn-block" data-mx="qs_go">⚡ ${Lg('Продати магазину', 'Продать магазину')}</button></div>`;
+#|    },
+#|    qs_pay: el => { QS.payout = el.dataset.v; $$('#qsPay button').forEach(b => b.classList.toggle('on', b === el)); },
+#|    qs_custom: () => {
+#|      QS.pid = 0; $('#qsList').innerHTML = '';
+#|      $('#qsForm').innerHTML = `<div class="mx-qf"><div class="mx-chips" id="sgBox"><button data-mx="sg" data-v="adopt" class="on">🐾 Adopt</button><button data-mx="sg" data-v="mm2">🔪 MM2</button></div><div class="mx-field"><label>${Lg('Назва', 'Название')}</label><input class="input" id="qsName" maxlength="60"></div>${payChips(null)}
+#|        <div class="mx-field"><label>${Lg('Бажана ціна (адмін може змінити)', 'Желаемая цена (админ может изменить)')}</label><input class="input" id="qsAsk" type="number"></div><div class="mx-field"><label>Roblox</label><input class="input" id="qsNick" maxlength="40" value="${nickVal()}"></div><button class="btn btn-buy btn-block" data-mx="qs_go">⚡ ${Lg('Надіслати', 'Отправить')}</button></div>`;
+#|      SG = 'adopt';
+#|    },
+#|    qs_go: async el => {
+#|      el.disabled = true; const b = { product_id: QS.pid, payout: QS.payout, nick: ($('#qsNick') || {}).value || '' };
+#|      if (!QS.pid) { b.name = ($('#qsName') || {}).value; b.ask = ($('#qsAsk') || {}).value; b.game = SG; }
+#|      const r = await vpost('qs_create', b); if (!r.ok) { el.disabled = false; return fail(r); }
+#|      hapN('success'); toast(Lg('Заявку надіслано адміну ⚡', 'Заявка отправлена админу ⚡'), 'success'); M.tab = 'mine'; M.mineSub = 'hist'; hub();
+#|    },
+#|  };
+#|  async function refilter() {
+#|    const b = $('#mxBody'); if (!b) return;
+#|    const l = $('#mxList'); if (l) l.classList.add('busy');
+#|    await (M.tab === 'pets' ? loadPets() : loadItems()); browse(b);
+#|  }
+#|  async function deal(a, id, okMsg) {
+#|    const r = await vpost(a, { id }); toast(r.ok ? okMsg : Lg('Не вдалося', 'Не удалось'), r.ok ? 'success' : 'error');
+#|    if (r.ok) { hapN('success'); if (a === 'deal_confirm') burst(40); } if (window.RKBAL) window.RKBAL.refresh(); hub();
+#|  }
+#|  document.addEventListener('click', async e => {
+#|    const el = e.target.closest('[data-mx]'); if (!el || !H[el.dataset.mx]) return;
+#|    e.preventDefault(); if (el.dataset.busy) return; el.dataset.busy = '1';
+#|    try { await H[el.dataset.mx](el); } catch (err) { console.warn('market2', err); toast(Lg('Помилка', 'Ошибка'), 'error'); } finally { delete el.dataset.busy; }
+#|  });
+#|
+#|  // ───────────── підключення (після ініціалізації пет-модуля, який ставить свій __marketTab) ─────────────
+#|  const oi = X.init;
+#|  X.init = function () { const r = oi.apply(this, arguments); window.__marketTab = hub; return r; };
+#|  window.__marketHub = hub;
 #|})();
 #|@@END
