@@ -15,7 +15,7 @@ import shutil
 import sys
 from pathlib import Path
 
-VERSION = "2026-12-15.2"
+VERSION = "2026-12-16.1"
 ROOT = Path(__file__).resolve().parent
 APP = ROOT / "shopbot"
 P = "#|"
@@ -1297,9 +1297,19 @@ if __name__ == "__main__":
 #|                log.warning("revoke_order failed: %s", e)
 #|            for it in order["items"]:
 #|                await db.execute("UPDATE products SET sold=MAX(0,sold-?) WHERE id=?", (it["qty"], it["id"]))
+#|            try:
+#|                import pets
+#|                await pets.on_order_revoked(oid)        # заберемо видані пети, якщо замовлення скасовано після оплати
+#|            except Exception as e:
+#|                log.warning("pets.on_order_revoked failed: %s", e)
 #|            await db.execute("UPDATE users SET orders_count=MAX(0,orders_count-1), spent=MAX(0,spent-?) WHERE id=?",
 #|                             (order["total"], order["user_id"]))
 #|    if new in paid_states and old not in paid_states:
+#|        try:
+#|            import pets
+#|            await pets.on_order_paid(order)             # куплені пети → в інвентар покупця
+#|        except Exception as e:
+#|            log.warning("pets.on_order_paid failed: %s", e)
 #|        for it in order["items"]:
 #|            await db.execute("UPDATE products SET sold=sold+? WHERE id=?", (it["qty"], it["id"]))
 #|        await db.execute("UPDATE users SET orders_count=orders_count+1, spent=spent+? WHERE id=?",
@@ -6192,6 +6202,8 @@ if __name__ == "__main__":
 #|<link rel="stylesheet" href="/arcade.css">
 #|<link rel="stylesheet" href="/pets.css">
 #|<link rel="stylesheet" href="/polish.css">
+#|<link rel="stylesheet" href="/inv2.css">
+#|<link rel="stylesheet" href="/arena3.css">
 #|<script src="https://telegram.org/js/telegram-web-app.js"></script>
 #|<script>window.__petsReady=new Promise(function(r){window.__petsResolve=r;});</script>
 #|</head>
@@ -6201,6 +6213,7 @@ if __name__ == "__main__":
 #|
 #|<header class="top">
 #|  <div class="brand"><span id="logo" class="logo">⭐</span><b id="shopName">RKEFY Shop</b></div>
+#|  <button id="nickChip" class="nick-chip hidden" data-go="inv" aria-label="Inventory"><i id="nickAv">?</i><b id="nickTxt"></b></button>
 #|  <div class="top-actions">
 #|    <button id="walletBtn" class="chip chip-wal" data-go="wallet" aria-label="Wallet">💳 <b id="walBal">0</b></button>
 #|    <button id="cartTop" class="chip" data-go="cart" aria-label="Cart">🛒<b id="cartTopN" class="hidden"></b></button>
@@ -6214,13 +6227,14 @@ if __name__ == "__main__":
 #|
 #|<button id="cartBar" class="cartbar" data-go="cart" aria-live="polite"><span id="cartBarN" class="num"></span><b id="cartBarSum" class="num"></b></button>
 #|
-#|<nav class="tabbar" id="tabbar">
+#|<nav class="tabbar many" id="tabbar">
 #|  <i class="tab-ind" id="tabInd" aria-hidden="true"></i>
 #|  <button data-tab="home"><span>🏠</span><em id="t_home"></em></button>
 #|  <button data-tab="adopt"><span>🐾</span><em id="t_adopt"></em></button>
 #|  <button data-tab="mm2"><span>🔪</span><em id="t_mm2"></em></button>
 #|  <button data-tab="arena"><span>🎮</span><em id="t_arena">Арена</em></button>
 #|  <button data-tab="market"><span>🏪</span><em id="t_market">Маркет</em></button>
+#|  <button data-tab="inv"><span>🎒</span><em id="t_inv">Інвентар</em></button>
 #|  <button data-tab="upg"><span>⚔️</span><em id="t_upg"></em></button>
 #|  <button data-tab="cart" class="hidden"><span>🛒<b id="cartBadge" class="badge hidden">0</b></span><em id="t_cart"></em></button>
 #|  <button data-tab="profile"><span>👤</span><em id="t_profile"></em></button>
@@ -6236,6 +6250,8 @@ if __name__ == "__main__":
 #|<script src="/polish.js"></script>
 #|<script src="/arena2.js"></script>
 #|<script src="/market2.js"></script>
+#|<script src="/crash_fx.js"></script>
+#|<script src="/inv2.js"></script>
 #|</body>
 #|</html>
 #|@@END
@@ -6249,6 +6265,7 @@ if __name__ == "__main__":
 #|<link href="https://fonts.googleapis.com/css2?family=Unbounded:wght@500;700&family=Manrope:wght@400;600;700;800&display=swap" rel="stylesheet">
 #|<link rel="stylesheet" href="/style.css">
 #|<link rel="stylesheet" href="/admin2.css">
+#|<link rel="stylesheet" href="/admin3.css">
 #|<script src="https://telegram.org/js/telegram-web-app.js"></script>
 #|<style>
 #|  body { padding-bottom: 40px; }
@@ -6300,6 +6317,7 @@ if __name__ == "__main__":
 #|<div id="toast" class="toast"></div>
 #|<script src="/effects.js"></script>
 #|<script src="/admin.js"></script>
+#|<script src="/admin_items.js"></script>
 #|<script src="/admin_p.js"></script>
 #|</body>
 #|</html>
@@ -11134,25 +11152,27 @@ if __name__ == "__main__":
 #|
 #|  // ───────────── КРАШ ─────────────
 #|  SCREENS.crash = () => {
-#|    let sid = 0, t0 = 0, raf = 0, bet = 0, ended = false, pts = [];
-#|    const draw = (msg, crashed) => { view(`${head('🚀 Crash')}<div class="panel"><canvas id="crC" class="ar-canvas" width="640" height="300"></canvas><div class="ar-mult ${crashed ? 'crashed' : ''}" id="crM">×1.00</div><div class="ar-center ar-muted" style="min-height:20px" id="crMsg">${msg || ''}</div>
-#|      ${sid ? `<button class="btn btn-buy btn-block" data-ar="cr_cash">💰 ${Lg('Забрати', 'Забрать')} <span id="crW">${bet}</span> 🪙</button>` : `${betBox()}<button class="btn btn-buy btn-block" data-ar="cr_start">🚀 ${Lg('Запуск', 'Запуск')} · ${A.BET()} 🪙</button>`}</div>`); paint(1); };
+#|    let sid = 0, t0 = 0, raf = 0, bet = 0, ended = false, curM = 1;
+#|    const FX = () => window.CrashFX;
+#|    const draw = (msg, crashed, mode) => {
+#|      view(`${head('🚀 Crash')}<div class="panel cr-panel"><div class="cr-stage"><canvas id="crC" class="ar-canvas" width="640" height="360"></canvas><div class="ar-mult ${crashed ? 'crashed' : ''}" id="crM">×${curM.toFixed(2)}</div></div><div class="ar-center ar-muted" style="min-height:20px" id="crMsg">${msg || ''}</div>
+#|      ${sid ? `<button class="btn btn-buy btn-block" data-ar="cr_cash">💰 ${Lg('Забрати', 'Забрать')} <span id="crW">${Math.floor(bet * curM)}</span> 🪙</button>` : `${betBox()}<button class="btn btn-buy btn-block" data-ar="cr_start">🚀 ${Lg('Запуск', 'Запуск')} · ${A.BET()} 🪙</button>`}</div>`);
+#|      const c = $('#crC'); if (c && FX()) { FX().mount(c); FX().set(c, mode || (crashed ? 'boom' : sid ? 'fly' : 'idle'), curM); }
+#|    };
 #|    const paint = m => {
-#|      const c = $('#crC'); if (!c) return; const g = c.getContext('2d'), w = c.width, h = c.height; g.clearRect(0, 0, w, h);
-#|      g.strokeStyle = 'rgba(255,255,255,.07)'; for (let i = 1; i < 5; i++) { g.beginPath(); g.moveTo(0, h * i / 5); g.lineTo(w, h * i / 5); g.stroke(); }
-#|      const T = Math.max(8, Math.log(m) / GROW * 1.15), top = Math.max(2, m * 1.2); g.beginPath(); g.lineWidth = 5; g.lineCap = 'round'; g.strokeStyle = '#FFD60A';
-#|      for (let s = 0; s <= 60; s++) { const tt = T * s / 60, mm = Math.exp(GROW * tt); if (mm > m * 1.001) break; const x = tt / T * (w - 30) + 8, y = h - 14 - (mm - 1) / (top - 1) * (h - 40); s ? g.lineTo(x, y) : g.moveTo(x, y); }
-#|      g.stroke(); const x = Math.min(w - 22, Math.log(m) / GROW / T * (w - 30) + 8), y = h - 14 - (m - 1) / (top - 1) * (h - 40); g.font = '30px serif'; g.fillText('🚀', x - 14, y + 8);
-#|      const el = $('#crM'); if (el) el.textContent = '×' + m.toFixed(2); const wn = $('#crW'); if (wn) wn.textContent = Math.floor(bet * m);
+#|      curM = m; const c = $('#crC'); if (!c) return;
+#|      if (FX()) FX().set(c, 'fly', m);
+#|      const el = $('#crM'); if (el) { el.textContent = '×' + m.toFixed(2); el.style.setProperty('--hot', Math.min(1, Math.log(m) / Math.log(10))); }
+#|      const wn = $('#crW'); if (wn) wn.textContent = Math.floor(bet * m);
 #|    };
 #|    const tick = () => { if (!sid || ended || !$('#crC')) return; paint(Math.exp(GROW * (performance.now() / 1000 - t0))); raf = requestAnimationFrame(tick); };
 #|    const poll = async () => {
 #|      if (!sid || ended) return; const r = await post('crash', 'poll', { sid }); if (!r.ok) return;
-#|      if (r.crashed) { ended = true; sid = 0; cancelAnimationFrame(raf); R().hapN('error'); draw(Lg(`💥 Крах на ×${r.cp}`, `💥 Крах на ×${r.cp}`), true); const e = $('#crM'); if (e) e.textContent = '×' + Number(r.cp).toFixed(2); return; }
+#|      if (r.crashed) { ended = true; sid = 0; cancelAnimationFrame(raf); R().hapN('error'); curM = Number(r.cp); draw(Lg(`💥 Крах на ×${r.cp}`, `💥 Крах на ×${r.cp}`), true); const e = $('#crM'); if (e) e.textContent = '×' + curM.toFixed(2); return; }
 #|      t0 = performance.now() / 1000 - Math.log(r.m) / GROW;
 #|    };
-#|    H.cr_start = async () => { const r = await post('crash', 'start', { bet: A.BET() }); if (!r.ok) return fail(r); sid = r.sid; bet = r.bet; ended = false; t0 = performance.now() / 1000; draw(Lg('Забери до краху!', 'Забери до краха!')); R().hap('heavy'); tick(); loop(poll, 700, 'crC'); };
-#|    H.cr_cash = async () => { const r = await post('crash', 'cash', { sid }); if (!r.ok) return fail(r); ended = true; cancelAnimationFrame(raf); sid = 0; if (r.crashed) { draw(Lg(`💥 Крах на ×${r.cp}`, `💥 Крах на ×${r.cp}`), true); R().hapN('error'); return; } winFx(r.pay, r.m >= 3); draw(Lg(`🎉 ×${r.m} · +${r.pay} 🪙 (крах був би на ×${r.cp})`, `🎉 ×${r.m} · +${r.pay} 🪙 (крах был бы на ×${r.cp})`)); const e = $('#crM'); if (e) e.textContent = '×' + r.m.toFixed(2); };
+#|    H.cr_start = async () => { const r = await post('crash', 'start', { bet: A.BET() }); if (!r.ok) return fail(r); sid = r.sid; bet = r.bet; ended = false; curM = 1; t0 = performance.now() / 1000; draw(Lg('Забери до краху!', 'Забери до краха!')); R().hap('heavy'); tick(); loop(poll, 700, 'crC'); };
+#|    H.cr_cash = async () => { const r = await post('crash', 'cash', { sid }); if (!r.ok) return fail(r); ended = true; cancelAnimationFrame(raf); sid = 0; if (r.crashed) { curM = Number(r.cp); draw(Lg(`💥 Крах на ×${r.cp}`, `💥 Крах на ×${r.cp}`), true); R().hapN('error'); return; } curM = Number(r.m); winFx(r.pay, r.m >= 3); draw(Lg(`🎉 ×${r.m} · +${r.pay} 🪙 (крах був би на ×${r.cp})`, `🎉 ×${r.m} · +${r.pay} 🪙 (крах был бы на ×${r.cp})`), false, 'win'); const e = $('#crM'); if (e) e.textContent = '×' + curM.toFixed(2); };
 #|    draw();
 #|  };
 #|
@@ -11617,16 +11637,21 @@ if __name__ == "__main__":
 #|CREATE INDEX IF NOT EXISTS idx_po_battle ON pb_offers(battle_id, status);
 #|CREATE TABLE IF NOT EXISTS pet_wd (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, item_id INTEGER, nick TEXT, fee INTEGER DEFAULT 0,
 #|    status TEXT DEFAULT 'new', created INTEGER, updated INTEGER);
+#|CREATE TABLE IF NOT EXISTS pet_dep (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, cat_id INTEGER, nick TEXT DEFAULT '', fly INTEGER DEFAULT 0, ride INTEGER DEFAULT 0,
+#|    neon INTEGER DEFAULT 0, mega INTEGER DEFAULT 0, note TEXT DEFAULT '', status TEXT DEFAULT 'new', created INTEGER, updated INTEGER);
+#|CREATE INDEX IF NOT EXISTS idx_dep_user ON pet_dep(user_id, status);
 #|"""
 #|
 #|PDEF = {
 #|    "pm_on": "1", "pm_fee": "4", "pm_min": "1", "pm_max": "100000", "pm_max_listings": "20",
 #|    "pb_on": "1", "pb_fee": "0", "pb_max_open": "5", "pb_max_offers": "15", "pb_min_money": "1", "pb_expire_hours": "72",
-#|    "pet_wd_fee": "0", "reg_required": "1",
+#|    "pet_wd_fee": "0", "reg_required": "1", "dep_on": "1", "dep_max_open": "5", "dep_admin_nick": "",
 #|}
 #|USER_COLS = (("reg_done", "INTEGER DEFAULT 0"), ("reg_ts", "INTEGER DEFAULT 0"), ("pl_name", "TEXT DEFAULT ''"),
 #|             ("muted_until", "INTEGER DEFAULT 0"), ("mute_reason", "TEXT DEFAULT ''"))
-#|RARITY = ("common", "uncommon", "rare", "ultra_rare", "legendary", "godly", "ancient", "unique", "vintage")
+#|RARITY = ("common", "uncommon", "rare", "ultra_rare", "legendary", "godly", "ancient", "unique", "vintage", "chroma")
+#|CATEGORIES = ("pet", "potion", "egg", "knife", "gun", "set", "other")
+#|CAT_COLS = (("desc_uk", "TEXT DEFAULT ''"), ("desc_ru", "TEXT DEFAULT ''"), ("category", "TEXT DEFAULT ''"))
 #|NAME_RE = re.compile(r"^[A-Za-z0-9_]{3,20}$")
 #|
 #|
@@ -11649,6 +11674,14 @@ if __name__ == "__main__":
 #|        if c not in cols:
 #|            await db._db.execute(f"ALTER TABLE users ADD COLUMN {c} {ddl}")
 #|    await db._db.execute("CREATE INDEX IF NOT EXISTS idx_users_pl ON users(pl_name)")
+#|    ccols = {r["name"] for r in await db.fetchall("PRAGMA table_info(pet_catalog)")}
+#|    for c, ddl in CAT_COLS:
+#|        if c not in ccols:
+#|            await db._db.execute(f"ALTER TABLE pet_catalog ADD COLUMN {c} {ddl}")
+#|    pcols = {r["name"] for r in await db.fetchall("PRAGMA table_info(products)")}
+#|    if "cat_id" not in pcols:
+#|        await db._db.execute("ALTER TABLE products ADD COLUMN cat_id INTEGER DEFAULT 0")
+#|    await db._db.execute("CREATE INDEX IF NOT EXISTS idx_products_cat ON products(cat_id)")
 #|    for k, v in PDEF.items():
 #|        await db._db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (k, v))
 #|    await db._db.execute("UPDATE settings SET value='0' WHERE key='upg_on'")      # старий платний апгрейдер вимкнено назавжди
@@ -11711,7 +11744,7 @@ if __name__ == "__main__":
 #|# ───────────── каталог ─────────────
 #|def cat_public(r: dict) -> dict:
 #|    return {"id": r["id"], "game": r["game"], "name": r["name"], "photo": r["photo"], "rarity": r["rarity"], "value": U(r["value"]),
-#|            "active": r["active"], "sort": r["sort"]}
+#|            "active": r["active"], "sort": r["sort"], "desc_uk": r.get("desc_uk") or "", "desc_ru": r.get("desc_ru") or "", "category": r.get("category") or ""}
 #|
 #|
 #|async def cat_list(active_only=True, game="", q="") -> list[dict]:
@@ -11742,14 +11775,57 @@ if __name__ == "__main__":
 #|    rar = d.get("rarity") if d.get("rarity") in RARITY else "common"
 #|    if len(name) < 2:
 #|        return 0, "bad"
+#|    cat = d.get("category") if d.get("category") in CATEGORIES else ("pet" if game == "adopt" else "knife")
+#|    du, dr = (d.get("desc_uk") or "").strip()[:600], (d.get("desc_ru") or "").strip()[:600]
 #|    val, photo = K(d.get("value")), photo_ok(d.get("photo"))
 #|    act, sort = 1 if d.get("active", 1) in (1, "1", True) else 0, int(d.get("sort") or 0)
 #|    cid = int(d.get("id") or 0)
 #|    if cid and await cat_get(cid):
-#|        await db.execute("UPDATE pet_catalog SET game=?,name=?,photo=?,rarity=?,value=?,active=?,sort=? WHERE id=?", (game, name, photo, rar, val, act, sort, cid))
+#|        await db.execute("UPDATE pet_catalog SET game=?,name=?,photo=?,rarity=?,value=?,active=?,sort=?,desc_uk=?,desc_ru=?,category=? WHERE id=?",
+#|                         (game, name, photo, rar, val, act, sort, du, dr, cat, cid))
+#|        await sync_products(cid)
 #|        return cid, ""
-#|    cid = await db.execute("INSERT INTO pet_catalog(game,name,photo,rarity,value,active,sort,created) VALUES(?,?,?,?,?,?,?,?)", (game, name, photo, rar, val, act, sort, db.now()))
+#|    cid = await db.execute("INSERT INTO pet_catalog(game,name,photo,rarity,value,active,sort,created,desc_uk,desc_ru,category) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+#|                           (game, name, photo, rar, val, act, sort, db.now(), du, dr, cat))
 #|    return cid, ""
+#|
+#|
+#|async def sync_products(cid: int):
+#|    """Фото, назва, опис, рідкість товарів магазину беруться з каталогу — змінив у каталозі, оновилось скрізь."""
+#|    c = await cat_get(cid)
+#|    if not c:
+#|        return
+#|    await db.execute("UPDATE products SET name=?, photo=?, desc_uk=?, desc_ru=?, rarity=?, game=?, category=? WHERE cat_id=?",
+#|                     (c["name"], c["photo"], c.get("desc_uk") or "", c.get("desc_ru") or "", c["rarity"], c["game"], c.get("category") or "pet", cid))
+#|
+#|
+#|async def shop_links(cid: int) -> list[dict]:
+#|    rows = await db.fetchall("SELECT id, price, old_price, stock, variant, fly, ride, active, hot, sold FROM products WHERE cat_id=? ORDER BY id", (cid,))
+#|    return rows
+#|
+#|
+#|async def shop_publish(d: dict) -> tuple[int, str]:
+#|    """Вибрав пета з каталогу → ціна + наявність → товар у магазині (фото/назва/опис підтягуються самі)."""
+#|    c = await cat_get(int(d.get("cat_id") or 0))
+#|    if not c:
+#|        return 0, "nocat"
+#|    try:
+#|        price = float(d.get("price") or 0)
+#|    except (TypeError, ValueError):
+#|        price = 0
+#|    if price <= 0:
+#|        return 0, "price"
+#|    variant = d.get("variant") if d.get("variant") in ("normal", "neon", "mega") else "normal"
+#|    data = {"game": c["game"], "category": c.get("category") or ("pet" if c["game"] == "adopt" else "knife"), "name": c["name"], "desc_uk": c.get("desc_uk") or "",
+#|            "desc_ru": c.get("desc_ru") or "", "photo": c["photo"], "rarity": c["rarity"], "variant": variant, "price": price, "old_price": float(d.get("old_price") or 0),
+#|            "fly": 1 if d.get("fly") in (1, "1", True) else 0, "ride": 1 if d.get("ride") in (1, "1", True) else 0,
+#|            "stock": max(0, int(d.get("stock") or 0)), "active": 1 if d.get("active", 1) in (1, "1", True) else 0, "hot": 1 if d.get("hot") in (1, "1", True) else 0}
+#|    pid = int(d.get("product_id") or 0)
+#|    if pid and await db.get_product(pid):
+#|        data["id"] = pid
+#|    pid = await db.save_product(data)
+#|    await db.execute("UPDATE products SET cat_id=? WHERE id=?", (c["id"], pid))
+#|    return pid, ""
 #|
 #|
 #|async def cat_delete(cid: int) -> str:
@@ -11762,12 +11838,13 @@ if __name__ == "__main__":
 #|
 #|
 #|# ───────────── предмети ─────────────
-#|ITEM_SQL = ("SELECT i.*, c.name, c.photo, c.rarity, c.game, c.value FROM pet_items i JOIN pet_catalog c ON c.id=i.cat_id ")
+#|ITEM_SQL = ("SELECT i.*, c.name, c.photo, c.rarity, c.game, c.value, c.desc_uk, c.desc_ru, c.category FROM pet_items i JOIN pet_catalog c ON c.id=i.cat_id ")
 #|
 #|
 #|def item_public(r: dict) -> dict:
 #|    return {"id": r["id"], "cat_id": r["cat_id"], "name": r["name"], "photo": r["photo"], "rarity": r["rarity"], "game": r["game"], "value": U(r["value"]),
-#|            "fly": r["fly"], "ride": r["ride"], "neon": r["neon"], "mega": r["mega"], "status": r["status"], "created": r["created"]}
+#|            "fly": r["fly"], "ride": r["ride"], "neon": r["neon"], "mega": r["mega"], "status": r["status"], "created": r["created"],
+#|            "desc_uk": r.get("desc_uk") or "", "desc_ru": r.get("desc_ru") or "", "category": r.get("category") or "", "source": r.get("source") or ""}
 #|
 #|
 #|async def inventory(uid: int) -> list[dict]:
@@ -11794,6 +11871,119 @@ if __name__ == "__main__":
 #|
 #|async def _release(item_id: int):
 #|    await db.execute("UPDATE pet_items SET status='owned', updated=? WHERE id=? AND status IN ('listed','battle','offered','wd')", (db.now(), item_id))
+#|
+#|
+#|# ───────────── куплені товари → інвентар ─────────────
+#|async def on_order_paid(order: dict) -> int:
+#|    """Оплачене замовлення: кожен товар, привʼязаний до пета з каталогу, потрапляє в інвентар покупця (один раз на замовлення)."""
+#|    src = f"order#{order['id']}"
+#|    if await db.fetchone("SELECT id FROM pet_items WHERE source=? LIMIT 1", (src,)):
+#|        return 0
+#|    n = 0
+#|    for it in order.get("items") or []:
+#|        pr = await db.get_product(it["id"]) or {}
+#|        cid = int(pr.get("cat_id") or 0)
+#|        if not cid:
+#|            continue
+#|        var = pr.get("variant") or "normal"
+#|        flags = {"fly": pr.get("fly"), "ride": pr.get("ride"), "neon": var == "neon", "mega": var == "mega"}
+#|        n += len(await give(order["user_id"], cid, int(it.get("qty") or 1), flags, src))
+#|    return n
+#|
+#|
+#|async def on_order_revoked(oid: int) -> int:
+#|    src = f"order#{oid}"
+#|    rows = await db.fetchall("SELECT id FROM pet_items WHERE source=? AND status='owned'", (src,))
+#|    for r in rows:
+#|        await db.execute("UPDATE pet_items SET status='out', updated=? WHERE id=?", (db.now(), r["id"]))
+#|    return len(rows)
+#|
+#|
+#|# ───────────── «ввести пета» (депозит) ─────────────
+#|def dep_public(r: dict) -> dict:
+#|    return {"id": r["id"], "cat_id": r["cat_id"], "name": r.get("name"), "photo": r.get("photo"), "rarity": r.get("rarity"), "game": r.get("game"), "nick": r["nick"],
+#|            "fly": r["fly"], "ride": r["ride"], "neon": r["neon"], "mega": r["mega"], "status": r["status"], "created": r["created"]}
+#|
+#|
+#|DEP_SQL = "SELECT d.*, c.name, c.photo, c.rarity, c.game FROM pet_dep d JOIN pet_catalog c ON c.id=d.cat_id "
+#|
+#|
+#|async def dep_mine(uid: int, limit=12) -> list[dict]:
+#|    return [dep_public(r) for r in await db.fetchall(DEP_SQL + "WHERE d.user_id=? ORDER BY d.id DESC LIMIT ?", (uid, limit))]
+#|
+#|
+#|async def dep_request(bot, user: dict, cat_id: int, nick: str, flags: dict) -> tuple[int, str]:
+#|    e = gate(user, need_trade=False)
+#|    if e:
+#|        return 0, e
+#|    if not await on("dep_on"):
+#|        return 0, "off"
+#|    c = await cat_get(cat_id)
+#|    if not c or not c["active"]:
+#|        return 0, "bad"
+#|    nick = (nick or user.get("pl_name") or user.get("roblox_nick") or "").strip()[:40]
+#|    if len(nick) < 3:
+#|        return 0, "nick_required"
+#|    s = await db.settings()
+#|    if (await db.fetchone("SELECT COUNT(*) c FROM pet_dep WHERE user_id=? AND status='new'", (user["id"],)))["c"] >= int(fnum(s, "dep_max_open", 5)):
+#|        return 0, "dep_many"
+#|    f = flags or {}
+#|    fl = [1 if f.get(k) in (1, "1", True) else 0 for k in ("fly", "ride", "neon", "mega")]
+#|    did = await db.execute("INSERT INTO pet_dep(user_id,cat_id,nick,fly,ride,neon,mega,created,updated) VALUES(?,?,?,?,?,?,?,?,?)",
+#|                           (user["id"], c["id"], nick, *fl, db.now(), db.now()))
+#|    tags = "".join(t for t, v in zip(("F", "R", "N", "M"), fl) if v)
+#|    await vault.tell_admin(bot, f"📥 <b>Ввести пета #{did}</b>\n👤 {esc(display(user))} · ID <code>{user['id']}</code>\n🐾 {esc(c['name'])}{' [' + tags + ']' if tags else ''} ({U(c['value'])})\n🎮 Roblox: <code>{esc(nick)}</code>\n"
+#|                                "Гравець передає пета тобі в Adopt Me. Коли отримав — натисни «Додати в інвентар».",
+#|                           vault.kb([[("✅ Додати в інвентар", f"pd:ok:{did}"), ("✖ Відхилити", f"pd:no:{did}")]]))
+#|    return did, ""
+#|
+#|
+#|async def dep_resolve(bot, did: int, ok: bool) -> bool:
+#|    async with _L:
+#|        d = await db.fetchone("SELECT * FROM pet_dep WHERE id=?", (int(did or 0),))
+#|        if not d or await db.execute_rc("UPDATE pet_dep SET status=?, updated=? WHERE id=? AND status='new'", ("done" if ok else "rejected", db.now(), d["id"])) != 1:
+#|            return False
+#|    c = await cat_get(d["cat_id"])
+#|    u = await db.get_user(d["user_id"]) or {"lang": "uk"}
+#|    if ok:
+#|        await give(d["user_id"], d["cat_id"], 1, {k: d[k] for k in ("fly", "ride", "neon", "mega")}, "deposit")
+#|    nm = c["name"] if c else "пет"
+#|    await vault.tell(bot, d["user_id"], vault.L(u, f"✅ Пета <b>{esc(nm)}</b> додано в твій інвентар!" if ok else f"✖ Заявку на пета <b>{esc(nm)}</b> відхилено.",
+#|                                                f"✅ Пет <b>{esc(nm)}</b> добавлен в твой инвентарь!" if ok else f"✖ Заявка на пета <b>{esc(nm)}</b> отклонена."))
+#|    return True
+#|
+#|
+#|# ───────────── пошук гравця: ID / @юзер / нік / номер картки ─────────────
+#|async def find_users(q: str, limit=8) -> list[dict]:
+#|    q = (q or "").strip()
+#|    if not q:
+#|        return []
+#|    digits = "".join(ch for ch in q if ch.isdigit())
+#|    out, seen = [], set()
+#|
+#|    async def add(rows):
+#|        for r in rows:
+#|            if r["id"] not in seen:
+#|                seen.add(r["id"])
+#|                out.append(r)
+#|    base = "SELECT u.id, u.username, u.first_name, u.pl_name, u.roblox_nick, w.card_no FROM users u LEFT JOIN wallets w ON w.user_id=u.id WHERE "
+#|    if len(digits) >= 12 and digits == "".join(q.split()):
+#|        await add(await db.fetchall(base + "w.card_no=?", (digits,)))
+#|    if q.isdigit():
+#|        await add(await db.fetchall(base + "u.id=?", (int(q),)))
+#|    n = q.lstrip("@").strip()
+#|    if n:
+#|        await add(await db.fetchall(base + "LOWER(u.username)=LOWER(?) OR LOWER(u.pl_name)=LOWER(?) OR LOWER(u.roblox_nick)=LOWER(?)", (n, n, n)))
+#|        await add(await db.fetchall(base + "u.username LIKE ? OR u.pl_name LIKE ? OR u.roblox_nick LIKE ? OR u.first_name LIKE ? ORDER BY u.last_seen DESC LIMIT ?",
+#|                                    (f"%{n}%", f"%{n}%", f"%{n}%", f"%{n}%", limit)))
+#|    for r in out:
+#|        r["name"] = (r.get("pl_name") or r.get("first_name") or f"#{r['id']}")[:30]
+#|    return out[:limit]
+#|
+#|
+#|async def find_user_id(q) -> int:
+#|    r = await find_users(str(q or ""), 1)
+#|    return r[0]["id"] if r else 0
 #|
 #|
 #|# ───────────── маркет ─────────────
@@ -12188,8 +12378,8 @@ if __name__ == "__main__":
 #|    q = (q or "").strip()
 #|    if q:
 #|        digits = "".join(ch for ch in q if ch.isdigit())
-#|        sql += " AND (u.username LIKE ? OR u.first_name LIKE ? OR u.pl_name LIKE ? OR CAST(u.id AS TEXT)=?" + (" OR w.card_no=?" if len(digits) >= 12 else "") + ")"
-#|        p += [f"%{q.lstrip('@')}%", f"%{q}%", f"%{q}%", q]
+#|        sql += " AND (u.username LIKE ? OR u.first_name LIKE ? OR u.pl_name LIKE ? OR u.roblox_nick LIKE ? OR CAST(u.id AS TEXT)=?" + (" OR w.card_no=?" if len(digits) >= 12 else "") + ")"
+#|        p += [f"%{q.lstrip('@')}%", f"%{q}%", f"%{q}%", f"%{q}%", q]
 #|        if len(digits) >= 12:
 #|            p.append(digits)
 #|    rows = await db.fetchall(sql + " ORDER BY u.last_seen DESC LIMIT ? OFFSET ?", (*p, min(int(limit), 200), max(0, int(offset))))
@@ -12239,7 +12429,7 @@ if __name__ == "__main__":
 #|    bt = await f("SELECT COUNT(*) c FROM pb_battles WHERE status='done'")
 #|    return {"users": users, "regs": regs, "pets": pets, "catalog": (await f("SELECT COUNT(*) c FROM pet_catalog WHERE active=1"))["c"], "sold_n": sold["c"], "sold_sum": U(sold["s"]),
 #|            "fees": U(sold["f"]), "battles_done": bt["c"], "battles_open": (await f("SELECT COUNT(*) c FROM pb_battles WHERE status='open'"))["c"],
-#|            "wd_open": (await f("SELECT COUNT(*) c FROM pet_wd WHERE status='new'"))["c"], "muted": (await f("SELECT COUNT(*) c FROM users WHERE muted_until=-1 OR muted_until>?" .replace("?", str(db.now()))))["c"]}
+#|            "wd_open": (await f("SELECT COUNT(*) c FROM pet_wd WHERE status='new'"))["c"], "dep_open": (await f("SELECT COUNT(*) c FROM pet_dep WHERE status='new'"))["c"], "muted": (await f("SELECT COUNT(*) c FROM users WHERE muted_until=-1 OR muted_until>?" .replace("?", str(db.now()))))["c"]}
 #|@@END
 #|@@FILE shopbot/pets_api.py
 #|"""HTTP-роути: реєстрація, інвентар петів, маркет, батли + адмін-API (каталог, гравці, мʼют, баланс за карткою)."""
@@ -12297,8 +12487,9 @@ if __name__ == "__main__":
 #|    u = await fresh(request)
 #|    s = await db.settings()
 #|    inv = await pets.inventory(u["id"])
-#|    return j({"ok": True, "me": {"id": u["id"], "name": pets.display(u), "muted": pets.muted(u), "muted_until": u.get("muted_until", 0), "reason": u.get("mute_reason", "")},
-#|              "inv": inv, "fees": fees(s), "wallet": await vault.wallet_public(u["id"]), "rarities": list(pets.RARITY),
+#|    return j({"ok": True, "me": {"id": u["id"], "name": pets.display(u), "muted": pets.muted(u), "muted_until": u.get("muted_until", 0), "reason": u.get("mute_reason", ""),
+#|                     "nick": u.get("pl_name") or u.get("roblox_nick") or "", "tg": u.get("username") or "", "joined": u.get("joined", 0), "reg": bool(pets.registered(u))},
+#|              "inv": inv, "dep": await pets.dep_mine(u["id"]), "dep_on": await pets.on("dep_on"), "dep_nick": s.get("dep_admin_nick", ""), "fees": fees(s), "wallet": await vault.wallet_public(u["id"]), "rarities": list(pets.RARITY),
 #|              "catalog": await pets.cat_list(True)})
 #|
 #|
@@ -12355,6 +12546,9 @@ if __name__ == "__main__":
 #|    if a == "bt_accept":
 #|        res, e = await pets.pb_accept(bot, u, i("id"))
 #|        return j({"ok": bool(res), "error": e, "res": res})
+#|    if a == "dep":
+#|        did, e = await pets.dep_request(bot, u, i("cat"), str(b.get("nick") or ""), {k: b.get(k) for k in ("fly", "ride", "neon", "mega")})
+#|        return j({"ok": bool(did), "error": e, "id": did})
 #|    if a == "rename":
 #|        ok, e = await pets.rename(u, str(b.get("name") or ""))
 #|        return j({"ok": ok, "error": e})
@@ -12372,7 +12566,22 @@ if __name__ == "__main__":
 #|
 #|
 #|async def adm_cat(request):
-#|    return j({"ok": True, "items": await pets.cat_list(False, request.query.get("game", ""), request.query.get("q", "")), "rarities": list(pets.RARITY)})
+#|    items = await pets.cat_list(False, request.query.get("game", ""), request.query.get("q", ""))
+#|    for it in items:
+#|        it["shop"] = await pets.shop_links(it["id"])
+#|    return j({"ok": True, "items": items, "rarities": list(pets.RARITY), "categories": list(pets.CATEGORIES)})
+#|
+#|
+#|async def adm_shop_publish(request):
+#|    b = await body(request)
+#|    pid, e = await pets.shop_publish(b)
+#|    if pid:
+#|        await db.log(request["user"]["id"], "shop_publish", f"p#{pid} cat{b.get('cat_id')}")
+#|    return j({"ok": bool(pid), "error": e, "id": pid})
+#|
+#|
+#|async def adm_find(request):
+#|    return j({"ok": True, "items": await pets.find_users(request.query.get("q", ""), 8)})
 #|
 #|
 #|async def adm_cat_save(request):
@@ -12392,7 +12601,7 @@ if __name__ == "__main__":
 #|
 #|
 #|async def adm_user(request):
-#|    d = await pets.admin_user(to_int(request.match_info["id"]))
+#|    d = await pets.admin_user(to_int(request.match_info["id"]) or request["user"]["id"])
 #|    return j({"ok": True, **d}) if d else err("nouser", 404)
 #|
 #|
@@ -12402,6 +12611,10 @@ if __name__ == "__main__":
 #|    uid = to_int(b.get("uid"))
 #|    if b.get("card"):
 #|        uid = await pets.admin_find_card(str(b.get("card")))
+#|    if not uid and b.get("user"):
+#|        uid = await pets.find_user_id(str(b.get("user")))
+#|    if b.get("self"):
+#|        uid = admin                         # «собі» — тестовий інвентар адміна
 #|    if a in ("give_pet", "money", "mute", "ban", "unban", "msg") and not (uid and await db.get_user(uid)):
 #|        return err("nouser")
 #|    if a == "give_pet":
@@ -12446,6 +12659,8 @@ if __name__ == "__main__":
 #|        return j({"ok": await pets.pm_cancel({"id": 0}, to_int(b.get("id")), force=True)})
 #|    if a == "wd":
 #|        return j({"ok": await pets.pet_wd_resolve(bot, to_int(b.get("id")), b.get("act") == "ok")})
+#|    if a == "dep":
+#|        return j({"ok": await pets.dep_resolve(bot, to_int(b.get("id")), b.get("act") == "ok")})
 #|    return err("bad", 400)
 #|
 #|
@@ -12455,6 +12670,10 @@ if __name__ == "__main__":
 #|        return j({"ok": True, "items": await pets.pb_list(0, request.query.get("scope", "open"), limit=60)})
 #|    if k == "market":
 #|        return j({"ok": True, "items": await pets.pm_list(limit=80)})
+#|    if k == "dep":
+#|        rows = await db.fetchall("SELECT d.*, c.name, c.photo, c.rarity, c.game, COALESCE(NULLIF(u.pl_name,''),u.first_name) uname FROM pet_dep d JOIN pet_catalog c ON c.id=d.cat_id "
+#|                                 "LEFT JOIN users u ON u.id=d.user_id WHERE d.status='new' ORDER BY d.id DESC LIMIT 60")
+#|        return j({"ok": True, "items": rows})
 #|    if k == "wd":
 #|        rows = await db.fetchall("SELECT w.*, c.name, c.photo, COALESCE(NULLIF(u.pl_name,''),u.first_name) uname FROM pet_wd w JOIN pet_items i ON i.id=w.item_id JOIN pet_catalog c ON c.id=i.cat_id "
 #|                                 "LEFT JOIN users u ON u.id=w.user_id WHERE w.status='new' ORDER BY w.id DESC LIMIT 60")
@@ -12475,6 +12694,8 @@ if __name__ == "__main__":
 #|    r.add_get("/api/admin/p/cat", adm_cat)
 #|    r.add_post("/api/admin/p/cat", adm_cat_save)
 #|    r.add_post("/api/admin/p/cat/del", adm_cat_del)
+#|    r.add_post("/api/admin/p/shop", adm_shop_publish)
+#|    r.add_get("/api/admin/p/find", adm_find)
 #|    r.add_get("/api/admin/p/users", adm_users)
 #|    r.add_get("/api/admin/p/user/{id}", adm_user)
 #|    r.add_post("/api/admin/p/do", adm_do)
@@ -12565,6 +12786,18 @@ if __name__ == "__main__":
 #|        except TelegramBadRequest:
 #|            pass
 #|    await c.answer("Готово" if ok else "Вже оброблено")
+#|
+#|
+#|@admin.callback_query(F.data.startswith("pd:"))
+#|async def pet_dep(c: CallbackQuery):
+#|    _, act, did = c.data.split(":")
+#|    ok = await pets.dep_resolve(c.bot, int(did), act == "ok")
+#|    if ok:
+#|        try:
+#|            await c.message.edit_text(c.message.html_text + ("\n\n✅ Додано в інвентар" if act == "ok" else "\n\n✖ Відхилено"), reply_markup=None)
+#|        except TelegramBadRequest:
+#|            pass
+#|    await c.answer("Готово" if ok else "Вже оброблено")
 #|@@END
 #|@@FILE shopbot/webapp/admin2.css
 #|/* Адмінка 2.0 — сучасний вигляд */
@@ -12634,12 +12867,13 @@ if __name__ == "__main__":
 #|  const RC = { common: '#9aa3b2', uncommon: '#5ad17a', rare: '#4aa3ff', ultra_rare: '#b46bff', legendary: '#ffb020', godly: '#ff4d6d', ancient: '#22e6c8', unique: '#ff7ad9', vintage: '#d9b38c' };
 #|  const thumb = (p, cls = '') => `<div class="ap-th ${cls}" style="--rc:${RC[p.rarity] || '#999'}">${p.photo ? `<img loading="lazy" alt="" src="${esc(p.photo)}">` : '🐾'}</div>`;
 #|
-#|  const TABS = [['p_dash', '🏠 Центр'], ['p_users', '👥 Гравці'], ['p_cat', '🐾 Каталог петів'], ['p_card', '💳 На картку'], ['p_bt', '⚔️ Батли'], ['p_mk', '🏪 Маркет петів'], ['p_wd', '📤 Виведення']];
+#|  const TABS = [['p_dash', '🏠 Центр'], ['p_cat', '🧸 Предмети'], ['p_me', '🎒 Мій інвентар'], ['p_card', '💸 Видати'], ['p_dep', '📥 Ввід петів'], ['p_users', '👥 Гравці'], ['p_bt', '⚔️ Батли'], ['p_mk', '🏪 Маркет петів'], ['p_wd', '📤 Виведення']];
 #|  const tabsEl = $('#tabs');
 #|  // прибираємо старий апгрейдер, додаємо нові вкладки першими
 #|  const oldUpg = tabsEl.querySelector('[data-tab="upg"]'); if (oldUpg) oldUpg.remove();
 #|  tabsEl.insertAdjacentHTML('afterbegin', TABS.map(([k, l]) => `<button class="pill pnew" data-tab="${k}">${l}</button>`).join(''));
-#|  const SEC = { p_dash: dash, p_users: users, p_cat: catalog, p_card: cardTop, p_bt: battles, p_mk: market, p_wd: withdrawals };
+#|  const AI = k => () => (window.AdmItems ? window.AdmItems[k]() : main.innerHTML = '<div class="empty">Не завантажився admin_items.js — онови сторінку</div>');
+#|  const SEC = { p_dash: dash, p_users: users, p_cat: AI('items'), p_me: AI('myInv'), p_card: AI('give'), p_dep: AI('deposits'), p_bt: battles, p_mk: market, p_wd: withdrawals };
 #|  tabsEl.addEventListener('click', e => {
 #|    const b = e.target.closest('[data-tab]'); if (!b || !SEC[b.dataset.tab]) return;
 #|    e.stopImmediatePropagation(); e.preventDefault();
@@ -12651,16 +12885,18 @@ if __name__ == "__main__":
 #|  // ───────── центр ─────────
 #|  const SET = [['pm_on', 'Маркет петів увімкнено', 'bool'], ['pm_fee', 'Комісія маркету, %', 'num'], ['pm_min', 'Мін. ціна', 'num'], ['pm_max', 'Макс. ціна', 'num'], ['pm_max_listings', 'Макс. лотів на гравця', 'num'],
 #|    ['pb_on', 'Батли увімкнено', 'bool'], ['pb_fee', 'Комісія батлу з грошової ставки, %', 'num'], ['pb_max_open', 'Макс. відкритих батлів на гравця', 'num'], ['pb_max_offers', 'Макс. пропозицій у батлі', 'num'],
-#|    ['pb_min_money', 'Мін. грошова ставка', 'num'], ['pb_expire_hours', 'Автоскасування батлу через, год (0 = ні)', 'num'], ['pet_wd_fee', 'Комісія виведення пета в гру, %', 'num'], ['reg_required', 'Обовʼязкова реєстрація', 'bool']];
+#|    ['pb_min_money', 'Мін. грошова ставка', 'num'], ['pb_expire_hours', 'Автоскасування батлу через, год (0 = ні)', 'num'], ['pet_wd_fee', 'Комісія виведення пета в гру, %', 'num'], ['reg_required', 'Обовʼязкова реєстрація', 'bool'],
+#|    ['dep_on', 'Гравці можуть вводити своїх петів', 'bool'], ['dep_max_open', 'Макс. відкритих заявок на ввід від гравця', 'num'], ['dep_admin_nick', 'Твій нік у Roblox (куди гравці передають пета)', 'str']];
 #|  async function dash() {
 #|    const [o, s] = await Promise.all([api('p/overview'), api('settings')]);
 #|    const k = (v, l, c = '') => `<div class="kpi ${c}"><b>${v}</b><span>${l}</span></div>`;
 #|    main.innerHTML = `<div class="ap-hero"><h2>Центр керування</h2><p>Гравці, пети, маркет, батли — все в одному місці</p></div>
 #|      <div class="kpis ap-kpis">${k(o.regs + ' / ' + o.users, 'Зареєстровано / усього')}${k(o.pets, 'Петів у гравців')}${k(o.catalog, 'Петів у каталозі')}${k(o.battles_open, 'Відкритих батлів', 'hot')}${k(o.battles_done, 'Завершених батлів')}
-#|        ${k(o.sold_n + ' · ' + fmt(o.sold_sum), 'Продажів · обіг')}${k(fmt(o.fees), 'Твоя комісія 💰', 'gold')}${k(o.wd_open, 'Виведення в черзі', o.wd_open ? 'hot' : '')}${k(o.muted, 'У муті')}</div>
-#|      <div class="ap-actions"><button class="ap-btn" data-go="p_users">👥 Гравці</button><button class="ap-btn" data-go="p_card">💳 Закинути на картку</button><button class="ap-btn" data-go="p_cat">➕ Новий пет</button></div>
+#|        ${k(o.sold_n + ' · ' + fmt(o.sold_sum), 'Продажів · обіг')}${k(fmt(o.fees), 'Твоя комісія 💰', 'gold')}${k(o.wd_open, 'Виведення в черзі', o.wd_open ? 'hot' : '')}${k(o.dep_open || 0, 'Заявки на ввід петів', o.dep_open ? 'hot' : '')}${k(o.muted, 'У муті')}</div>
+#|      <div class="ap-actions"><button class="ap-btn" data-go="p_users">👥 Гравці</button><button class="ap-btn" data-go="p_card">💸 Видати гроші / пета</button><button class="ap-btn" data-go="p_cat">🧸 Предмети</button><button class="ap-btn" data-go="p_me">🎒 Мій інвентар</button><button class="ap-btn" data-go="p_dep">📥 Ввід петів</button></div>
 #|      <h3 class="ap-h">⚙️ Налаштування</h3><div class="ap-card" id="apSet">${SET.map(([key, l, t]) => t === 'bool'
 #|        ? `<label class="ap-sw"><span>${l}</span><input type="checkbox" data-k="${key}" ${s[key] === '1' ? 'checked' : ''}></label>`
+#|        : t === 'str' ? `<label class="ap-in"><span>${l}</span><input class="input" type="text" maxlength="40" data-k="${key}" value="${esc(s[key] ?? '')}"></label>`
 #|        : `<label class="ap-in"><span>${l}</span><input type="number" step="any" data-k="${key}" value="${esc(s[key] ?? '')}"></label>`).join('')}
 #|        <button class="ap-btn solid" id="apSave">💾 Зберегти</button></div>`;
 #|    $$('[data-go]').forEach(b => b.onclick = () => $(`#tabs [data-tab="${b.dataset.go}"]`).click());
@@ -12969,6 +13205,7 @@ if __name__ == "__main__":
 #|    mk_price: ['Ціна поза лімітами', 'Цена вне лимитов'], mk_limit: ['Забагато активних лотів', 'Слишком много активных лотов'], no_funds: ['Недостатньо коштів на картці', 'Недостаточно средств на карте'],
 #|    pb_gone: ['Батл вже недоступний', 'Батл уже недоступен'], pb_dup: ['Ти вже зробив пропозицію', 'Ты уже сделал предложение'], pb_full: ['У батлі забагато пропозицій', 'В батле слишком много предложений'],
 #|    pb_many: ['Забагато відкритих батлів', 'Слишком много открытых батлов'], off: ['Розділ вимкнено', 'Раздел выключен'], slow: ['Не так швидко 🙂', 'Не так быстро 🙂'],
+#|    dep_many: ['Забагато відкритих заявок — дочекайся відповіді адміна', 'Слишком много открытых заявок — дождись ответа админа'],
 #|    reg_name: ['Нік: 3–20 символів, англ. літери, цифри, _', 'Ник: 3–20 символов, англ. буквы, цифры, _'], reg_taken: ['Цей нік уже зайнятий', 'Этот ник уже занят'],
 #|    nick_required: ['Вкажи нік у Roblox', 'Укажи ник в Roblox'], tr_amount: ['Сума поза лімітами', 'Сумма вне лимитов'], bad: ['Перевір дані', 'Проверь данные'], banned: ['Доступ обмежено', 'Доступ ограничен'],
 #|  };
@@ -12998,6 +13235,7 @@ if __name__ == "__main__":
 #|
 #|  // ───────────── реєстрація ─────────────
 #|  let regResolve = null;
+#|  P.load = load; P.st = () => ST; P.invOpen = id => invOpen(id); P.refresh = () => refreshTab(); P.err = errText; P.fail = fail; P.doit = (a, b) => doit(a, b);
 #|  P.ensureReg = async () => {
 #|    const rg = await api('/reg/state');
 #|    if (!rg || !rg.ok || rg.registered || !rg.required) return true;
@@ -13048,7 +13286,7 @@ if __name__ == "__main__":
 #|  function invOpen(id) {
 #|    const p = ST.inv.find(i => i.id === id); if (!p) return;
 #|    const fee = (ST.fees && ST.fees.pm_fee) || 0, own = p.status === 'owned';
-#|    R.openSheet(`<div class="pt-sheet"><div class="pt-hero" style="--rc:${rcol(p.rarity)}">${img(p, 'lg')}<h2>${esc(p.name)}</h2><div class="pt-rar">${esc(p.rarity.replace('_', ' '))} · ${mny(p.value)}</div>${badge(p.status)}</div>
+#|    R.openSheet(`<div class="pt-sheet"><div class="pt-hero" style="--rc:${rcol(p.rarity)}">${img(p, 'lg')}<h2>${esc(p.name)}</h2><div class="pt-rar">${esc(p.rarity.replace('_', ' '))} · ${mny(p.value)}</div>${badge(p.status)}${(R.S.lang === 'ru' ? p.desc_ru || p.desc_uk : p.desc_uk || p.desc_ru) ? `<p class="pt-desc">${esc(R.S.lang === 'ru' ? p.desc_ru || p.desc_uk : p.desc_uk || p.desc_ru)}</p>` : ''}</div>
 #|      ${own ? `<div class="pt-field"><label>💰 ${Lg('Продати на маркеті', 'Продать на маркете')} (${cur()})</label><input class="input" id="ptPrice" type="number" inputmode="decimal" value="${p.value || ''}" data-fee="${fee}">
 #|        <div class="pt-muted" id="ptGet"></div></div>
 #|        <button class="pt-btn big" data-pt="sell" data-id="${p.id}">🏪 ${Lg('Виставити на маркет', 'Выставить на маркет')}</button>
@@ -13643,8 +13881,8 @@ if __name__ == "__main__":
 #|      default: return '';
 #|    }
 #|  };
-#|  const tile = (g, i) => `<button class="ax-t" style="--c:${g[5]};--i:${i}" data-ar="open" data-g="${g[0]}">${costBadge(g[4])}<div class="ax-orb">${g[1]}</div><b>${esc(Lg(g[2], g[3]))}</b><small>${esc(Lg(g[6], g[7]))}</small></button>`;
-#|  const feat = k => { const g = BY[k]; return `<button class="ax-fc" style="--c:${g[5]}" data-ar="open" data-g="${g[0]}">${g[4] === 'live' ? '<i class="hot">LIVE</i>' : (k === 'crash' || k === 'mines') ? '<i class="hot">HOT</i>' : ''}<b>${esc(Lg(g[2], g[3]))}</b><span>${esc(Lg(g[6], g[7]))}</span><u>${Lg('Грати', 'Играть')} ▶</u><em>${g[1]}</em></button>`; };
+#|  const tile = (g, i) => `<button class="ax-t" style="--c:${g[5]};--i:${i}" data-ar="open" data-g="${g[0]}">${costBadge(g[4])}<i class="ax-gl"></i><div class="ax-orb ax-a-${g[0]}"><span>${g[1]}</span></div><b>${esc(Lg(g[2], g[3]))}</b><small>${esc(Lg(g[6], g[7]))}</small></button>`;
+#|  const feat = k => { const g = BY[k]; return `<button class="ax-fc" style="--c:${g[5]}" data-ar="open" data-g="${g[0]}">${g[4] === 'live' ? '<i class="hot">LIVE</i>' : (k === 'crash' || k === 'mines') ? '<i class="hot">HOT</i>' : ''}<b>${esc(Lg(g[2], g[3]))}</b><span>${esc(Lg(g[6], g[7]))}</span><u>${Lg('Грати', 'Играть')} ▶</u><em class="ax-a-${g[0]}">${g[1]}</em><i class="ax-fs"></i></button>`; };
 #|
 #|  const floaters = () => rm() ? '' : Array.from({ length: 7 }, (_, i) => `<rk-coin class="cn" style="left:${8 + i * 13 + Math.random() * 6}%;animation-duration:${5 + Math.random() * 4}s;animation-delay:${-Math.random() * 6}s;font-size:${14 + Math.random() * 14}px"></rk-coin>`).join('');
 #|
@@ -14129,5 +14367,924 @@ if __name__ == "__main__":
 #|  const oi = X.init;
 #|  X.init = function () { const r = oi.apply(this, arguments); window.__marketTab = hub; return r; };
 #|  window.__marketHub = hub;
+#|})();
+#|@@END
+#|@@FILE shopbot/webapp/inv2.css
+#|/* Інвентар 2.0: чіп із ніком, герой-картка, сітка петів, «Ввести пета» */
+#|.tma .tabbar.many { padding: 5px 4px; left: 8px; right: 8px; }
+#|.tma .tabbar.many button span { font-size: 19px; }
+#|.tma .tabbar.many button em { font-size: 9.5px; letter-spacing: -.1px; }
+#|.tma .tabbar.many button { min-height: 50px; }
+#|
+#|/* ── чіп із ніком у шапці ── */
+#|.nick-chip { display: inline-flex; align-items: center; gap: 7px; max-width: 150px; height: 36px; padding: 0 12px 0 4px; border-radius: 999px; font-weight: 800; font-size: 12.5px; color: var(--text, #fff);
+#|  background: linear-gradient(135deg, rgba(255, 255, 255, .14), rgba(255, 255, 255, .05)); border: 1px solid rgba(255, 255, 255, .2); position: relative; overflow: hidden; transition: transform .25s var(--spring, ease), box-shadow .25s; }
+#|.nick-chip:active { transform: scale(.94); }
+#|.nick-chip::after { content: ""; position: absolute; inset: 0; background: linear-gradient(110deg, transparent 35%, rgba(255, 255, 255, .28) 50%, transparent 65%); transform: translateX(-130%); animation: ivSweep 4.5s ease-in-out infinite; pointer-events: none; }
+#|.nick-chip i { flex: none; width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; font-style: normal; font-size: 13px; font-weight: 900; color: #1a1030;
+#|  background: linear-gradient(135deg, var(--accent, #ffd60a), var(--accent2, #ff9f0a)); box-shadow: 0 0 0 2px rgba(255, 255, 255, .25), 0 4px 10px -3px rgba(0, 0, 0, .6); }
+#|.nick-chip b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#|.nick-chip.hidden { display: none; }
+#|@media (max-width: 440px) { .tma .brand b#shopName { display: none; } .nick-chip { max-width: 124px; } }
+#|@keyframes ivSweep { 0%, 55% { transform: translateX(-130%); } 100% { transform: translateX(130%); } }
+#|
+#|/* ── герой ── */
+#|.iv { padding-bottom: 6px; }
+#|.iv-hero { position: relative; overflow: hidden; border-radius: 30px; padding: 18px 16px 16px; margin-bottom: 12px; color: #fff; isolation: isolate;
+#|  background: radial-gradient(120% 90% at 0% 0%, color-mix(in srgb, var(--hc, #ffb020) 55%, #1a0f2e) 0%, transparent 60%), linear-gradient(160deg, #241446 0%, #120a26 100%);
+#|  border: 1px solid color-mix(in srgb, var(--hc, #ffb020) 55%, rgba(255, 255, 255, .2)); box-shadow: 0 26px 50px -24px color-mix(in srgb, var(--hc, #ffb020) 80%, #000), inset 0 1px 0 rgba(255, 255, 255, .25); animation: ivPop .6s var(--spring, ease) both; }
+#|.iv-aur { position: absolute; inset: -40%; z-index: -1; opacity: .55; filter: blur(30px);
+#|  background: conic-gradient(from 0deg, var(--hc, #ffb020), #7c3aed, #22d3ee, var(--hc, #ffb020)); animation: ivSpin 16s linear infinite; }
+#|.iv-sp { position: absolute; inset: 0; z-index: -1; pointer-events: none; }
+#|.iv-sp i { position: absolute; bottom: -12px; width: 6px; height: 6px; border-radius: 50%; background: #fff; opacity: 0; box-shadow: 0 0 10px 2px color-mix(in srgb, var(--hc, #ffb020) 70%, #fff); animation: ivRise linear infinite; }
+#|.iv-who { display: flex; align-items: center; gap: 13px; }
+#|.iv-av { position: relative; flex: none; width: 66px; height: 66px; display: grid; place-items: center; }
+#|.iv-av span { width: 54px; height: 54px; border-radius: 50%; display: grid; place-items: center; font: 900 26px var(--display, inherit); color: #1a1030;
+#|  background: linear-gradient(135deg, #fff, var(--hc, #ffb020)); box-shadow: 0 8px 20px -6px rgba(0, 0, 0, .7), inset 0 -4px 8px rgba(0, 0, 0, .15); }
+#|.iv-av svg { position: absolute; inset: 0; width: 100%; height: 100%; transform: rotate(-90deg); }
+#|.iv-av circle { fill: none; stroke-width: 3.5; stroke-linecap: round; }
+#|.iv-av .bg { stroke: rgba(255, 255, 255, .15); }
+#|.iv-av .fg { stroke: #fff; stroke-dasharray: 190; stroke-dashoffset: 190; animation: ivRing 1.4s .3s var(--ease, ease) forwards; filter: drop-shadow(0 0 5px var(--hc, #ffb020)); }
+#|.iv-who small { display: block; font-size: 10.5px; font-weight: 800; letter-spacing: 1.6px; opacity: .75; }
+#|.iv-who h2 { font: 800 22px/1.15 var(--display, inherit); margin: 1px 0 2px; word-break: break-all; text-shadow: 0 2px 12px rgba(0, 0, 0, .45); }
+#|.iv-who .iv-tg { font-size: 12px; opacity: .75; font-weight: 700; }
+#|.iv-who > div { min-width: 0; flex: 1; }
+#|.iv-copy { flex: none; width: 38px; height: 38px; border-radius: 13px; background: rgba(255, 255, 255, .14); border: 1px solid rgba(255, 255, 255, .22); color: #fff; font-size: 16px; }
+#|.iv-copy:active { transform: scale(.88); }
+#|.iv-stats { display: grid; grid-template-columns: 1fr 1.35fr 1.2fr; gap: 8px; margin-top: 14px; }
+#|.iv-st { padding: 10px 10px 9px; border-radius: 18px; background: rgba(0, 0, 0, .28); border: 1px solid rgba(255, 255, 255, .12); -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); min-width: 0; }
+#|.iv-st b { display: block; font: 800 17px var(--display, inherit); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#|.iv-st span { display: block; font-size: 10.5px; font-weight: 700; opacity: .72; margin-top: 2px; }
+#|.iv-st.rare b { font-size: 13.5px; text-transform: capitalize; color: var(--rc, #fff); text-shadow: 0 0 14px var(--rc, #fff); }
+#|.iv-bar { display: flex; height: 8px; border-radius: 99px; overflow: hidden; margin-top: 13px; background: rgba(255, 255, 255, .1); }
+#|.iv-bar i { height: 100%; width: 0; background: var(--rc); transition: width 1s var(--ease, ease); box-shadow: 0 0 10px var(--rc); }
+#|.iv-leg { display: flex; flex-wrap: wrap; gap: 5px 10px; margin-top: 8px; font-size: 10.5px; font-weight: 700; opacity: .9; }
+#|.iv-leg span { display: inline-flex; align-items: center; gap: 4px; text-transform: capitalize; }
+#|.iv-leg span::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--rc); box-shadow: 0 0 6px var(--rc); }
+#|
+#|/* ── кнопки дій ── */
+#|.iv-dep { position: relative; overflow: hidden; width: 100%; display: flex; align-items: center; justify-content: center; gap: 10px; padding: 16px; border-radius: 22px; font: 800 16px var(--display, inherit); color: #1a1030;
+#|  background: linear-gradient(135deg, var(--accent, #ffd60a), var(--accent2, #ff9f0a)); box-shadow: 0 16px 30px -12px color-mix(in srgb, var(--accent, #ffd60a) 85%, transparent), inset 0 2px 0 rgba(255, 255, 255, .55); margin-bottom: 9px; }
+#|.iv-dep::after { content: ""; position: absolute; inset: 0; background: linear-gradient(110deg, transparent 35%, rgba(255, 255, 255, .55) 50%, transparent 65%); transform: translateX(-130%); animation: ivSweep 3.2s ease-in-out infinite; }
+#|.iv-dep:active { transform: scale(.97); }
+#|.iv-dep em { font-style: normal; font-size: 22px; animation: ivBob 2.2s ease-in-out infinite; }
+#|.iv-acts { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 14px; }
+#|.iv-acts button { padding: 11px 4px; border-radius: 16px; font-weight: 800; font-size: 12px; color: var(--text, #fff); background: var(--card, rgba(255, 255, 255, .07)); border: 1px solid var(--stroke, rgba(255, 255, 255, .14)); display: flex; flex-direction: column; align-items: center; gap: 3px; }
+#|.iv-acts button span { font-size: 20px; }
+#|.iv-acts button:active { transform: scale(.94); }
+#|
+#|/* ── заявки ── */
+#|.iv-reqs { display: flex; gap: 8px; overflow-x: auto; padding: 2px 1px 10px; scrollbar-width: none; margin-bottom: 4px; } .iv-reqs::-webkit-scrollbar { display: none; }
+#|.iv-rq { flex: none; display: flex; align-items: center; gap: 8px; padding: 6px 12px 6px 6px; border-radius: 16px; font-size: 11.5px; font-weight: 700; background: var(--card, rgba(255, 255, 255, .07)); border: 1px solid var(--stroke, rgba(255, 255, 255, .14)); }
+#|.iv-rq .ph { width: 34px; height: 34px; border-radius: 11px; overflow: hidden; display: grid; place-items: center; background: color-mix(in srgb, var(--rc, #999) 25%, transparent); } .iv-rq .ph img { width: 100%; height: 100%; object-fit: contain; }
+#|.iv-rq b { display: block; max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+#|.iv-rq.new { border-color: #fbbf24; animation: ivPulse 2s ease-in-out infinite; } .iv-rq.new span { color: #fbbf24; }
+#|.iv-rq.done span { color: #4ade80; } .iv-rq.rejected span { color: #f87171; opacity: .9; }
+#|
+#|/* ── фільтри ── */
+#|.iv-tools { display: flex; gap: 8px; margin-bottom: 9px; }
+#|.iv-tools input, .iv-tools select { height: 42px; border-radius: 14px; padding: 0 12px; font-weight: 700; font-size: 13.5px; background: var(--card, rgba(255, 255, 255, .07)); border: 1px solid var(--stroke, rgba(255, 255, 255, .14)); color: var(--text, #fff); }
+#|.iv-tools input { flex: 1; min-width: 0; } .iv-tools select { flex: none; max-width: 118px; }
+#|.iv-seg { display: flex; gap: 6px; margin-bottom: 9px; } .iv-seg button { flex: 1; padding: 9px 4px; border-radius: 13px; font-weight: 800; font-size: 12.5px; color: var(--text-2, #bbb); background: var(--card, rgba(255, 255, 255, .06)); border: 1px solid var(--stroke, rgba(255, 255, 255, .12)); transition: all .25s; }
+#|.iv-seg button.on { color: #1a1030; background: linear-gradient(135deg, var(--accent, #ffd60a), var(--accent2, #ff9f0a)); border-color: transparent; box-shadow: 0 8px 18px -8px var(--accent, #ffd60a); }
+#|.iv-chips { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 10px; scrollbar-width: none; } .iv-chips::-webkit-scrollbar { display: none; }
+#|.iv-chips button { flex: none; padding: 6px 11px; border-radius: 99px; font-size: 11.5px; font-weight: 800; text-transform: capitalize; color: var(--rc, #fff); border: 1px solid color-mix(in srgb, var(--rc, #fff) 50%, transparent); background: color-mix(in srgb, var(--rc, #fff) 12%, transparent); }
+#|.iv-chips button.on { color: #14091f; background: var(--rc, #fff); box-shadow: 0 0 14px -2px var(--rc, #fff); }
+#|
+#|/* ── сітка ── */
+#|.iv-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 9px; }
+#|@media (min-width: 520px) { .iv-grid { grid-template-columns: repeat(4, 1fr); } }
+#|@media (min-width: 760px) { .iv-grid { grid-template-columns: repeat(5, 1fr); } }
+#|.iv-tile { --rx: 0deg; --ry: 0deg; position: relative; text-align: center; padding: 8px 6px 9px; border-radius: 20px; color: var(--text, #fff); overflow: hidden; transform: perspective(600px) rotateX(var(--rx)) rotateY(var(--ry));
+#|  background: linear-gradient(170deg, color-mix(in srgb, var(--rc) 22%, rgba(255, 255, 255, .06)), rgba(255, 255, 255, .03) 70%); border: 1px solid color-mix(in srgb, var(--rc) 55%, transparent);
+#|  box-shadow: 0 12px 22px -14px var(--rc); animation: ivTile .5s calc(var(--i, 0) * 45ms) var(--spring, ease) both; transition: transform .18s ease-out, box-shadow .25s; will-change: transform; }
+#|.iv-tile:active { transform: scale(.94); }
+#|.iv-tile .iv-glow { position: absolute; left: 50%; top: 32%; width: 86%; aspect-ratio: 1; transform: translate(-50%, -50%); border-radius: 50%; background: radial-gradient(circle, var(--rc) 0%, transparent 68%); opacity: .38; animation: ivBreath 3.6s ease-in-out infinite; pointer-events: none; }
+#|.iv-tile.r-godly .iv-glow, .iv-tile.r-ancient .iv-glow, .iv-tile.r-unique .iv-glow, .iv-tile.r-legendary .iv-glow, .iv-tile.r-chroma .iv-glow { opacity: .6; }
+#|.iv-tile::after { content: ""; position: absolute; inset: 0; border-radius: inherit; background: linear-gradient(115deg, transparent 38%, rgba(255, 255, 255, .22) 50%, transparent 62%); transform: translateX(-140%); pointer-events: none; }
+#|.iv-tile:hover::after, .iv-tile.shine::after { transform: translateX(140%); transition: transform .9s ease; }
+#|.iv-ph { position: relative; aspect-ratio: 1; display: grid; place-items: center; font-size: 34px; }
+#|.iv-ph img { width: 92%; height: 92%; object-fit: contain; filter: drop-shadow(0 8px 8px rgba(0, 0, 0, .5)); animation: ivFloat 4.2s ease-in-out infinite; animation-delay: calc(var(--i, 0) * -.4s); }
+#|.iv-tile b { display: block; font-size: 11.5px; line-height: 1.2; min-height: 27px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; margin-top: 2px; }
+#|.iv-tile .iv-v { display: block; font-size: 11px; font-weight: 800; color: var(--rc); margin-top: 2px; }
+#|.iv-fl { position: absolute; left: 0; top: 0; display: flex; gap: 2px; } .iv-fl i { font-style: normal; font-size: 9px; font-weight: 900; padding: 2px 5px; border-radius: 7px; color: #14091f; background: #fff; }
+#|.iv-fl i.m { background: linear-gradient(135deg, #f472b6, #a78bfa); } .iv-fl i.n { background: #4ade80; } .iv-fl i.f { background: #7dd3fc; } .iv-fl i.r { background: #fbbf24; }
+#|.iv-new { position: absolute; right: -2px; top: 0; font-size: 8.5px; font-weight: 900; letter-spacing: .6px; padding: 2px 6px; border-radius: 99px; background: #ef4444; color: #fff; animation: ivPulse 1.8s infinite; }
+#|.iv-st2 { position: absolute; left: 4px; right: 4px; bottom: 4px; font-size: 9px; font-weight: 800; padding: 2px 4px; border-radius: 9px; background: rgba(0, 0, 0, .72); color: #fff; z-index: 2; }
+#|.iv-tile.busy .iv-ph { opacity: .55; }
+#|.iv-empty { text-align: center; padding: 34px 18px 26px; border-radius: 28px; background: var(--card, rgba(255, 255, 255, .05)); border: 1px dashed var(--stroke-hi, rgba(255, 255, 255, .25)); }
+#|.iv-empty .big { display: block; font-size: 64px; animation: ivBob 2.6s ease-in-out infinite; filter: drop-shadow(0 12px 14px rgba(0, 0, 0, .45)); }
+#|.iv-empty h3 { font: 800 17px var(--display, inherit); margin: 10px 0 5px; } .iv-empty p { font-size: 13px; color: var(--text-2, #bbb); line-height: 1.45; margin-bottom: 14px; }
+#|.iv-note { margin-top: 14px; font-size: 12px; line-height: 1.45; color: var(--text-2, #bbb); padding: 11px 13px; border-radius: 16px; background: var(--card, rgba(255, 255, 255, .05)); }
+#|
+#|/* ── «Ввести пета» ── */
+#|.ivd h2 { font: 800 20px var(--display, inherit); margin-bottom: 4px; } .ivd > .sub { font-size: 12.5px; color: var(--text-2, #bbb); margin-bottom: 12px; line-height: 1.4; }
+#|.ivd-steps { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-bottom: 12px; }
+#|.ivd-steps div { text-align: center; padding: 8px 4px; border-radius: 14px; font-size: 10.5px; font-weight: 800; background: var(--card, rgba(255, 255, 255, .06)); border: 1px solid var(--stroke, rgba(255, 255, 255, .12)); transition: all .3s; }
+#|.ivd-steps div span { display: grid; place-items: center; width: 22px; height: 22px; margin: 0 auto 3px; border-radius: 50%; background: rgba(255, 255, 255, .14); font-size: 11px; }
+#|.ivd-steps div.on { border-color: var(--accent, #ffd60a); background: color-mix(in srgb, var(--accent, #ffd60a) 18%, transparent); } .ivd-steps div.on span { background: var(--accent, #ffd60a); color: #1a1030; }
+#|.ivd-steps div.ok span { background: #4ade80; color: #052e16; }
+#|.ivd-list { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; max-height: 38vh; overflow-y: auto; padding: 3px; margin: 0 -3px 10px; -webkit-overflow-scrolling: touch; overscroll-behavior: contain; }
+#|.ivd-it { position: relative; padding: 6px 4px 7px; border-radius: 16px; text-align: center; font-size: 10.5px; font-weight: 800; color: var(--text, #fff); background: color-mix(in srgb, var(--rc) 14%, rgba(255, 255, 255, .04)); border: 1.5px solid color-mix(in srgb, var(--rc) 40%, transparent); transition: transform .2s var(--spring, ease), box-shadow .2s; }
+#|.ivd-it .ph { aspect-ratio: 1; display: grid; place-items: center; font-size: 26px; } .ivd-it img { width: 88%; height: 88%; object-fit: contain; filter: drop-shadow(0 5px 5px rgba(0, 0, 0, .45)); }
+#|.ivd-it b { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; line-height: 1.2; min-height: 25px; }
+#|.ivd-it.sel { transform: scale(1.04); border-color: #fff; box-shadow: 0 0 0 2px var(--rc), 0 10px 22px -8px var(--rc); }
+#|.ivd-it.sel::after { content: "✓"; position: absolute; right: 4px; top: 4px; width: 20px; height: 20px; border-radius: 50%; display: grid; place-items: center; font-size: 12px; color: #052e16; background: #4ade80; animation: ivPop .3s var(--spring, ease); }
+#|.ivd-flags { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+#|.ivd-flags button { padding: 8px 13px; border-radius: 99px; font-weight: 800; font-size: 12.5px; color: var(--text, #fff); background: var(--card, rgba(255, 255, 255, .07)); border: 1px solid var(--stroke, rgba(255, 255, 255, .15)); }
+#|.ivd-flags button.on { color: #1a1030; background: var(--accent, #ffd60a); border-color: transparent; }
+#|.ivd-pick { display: flex; align-items: center; gap: 10px; padding: 9px 12px; margin-bottom: 10px; border-radius: 16px; font-size: 12.5px; font-weight: 700; background: color-mix(in srgb, var(--rc, #999) 16%, transparent); border: 1px solid color-mix(in srgb, var(--rc, #999) 45%, transparent); }
+#|.ivd-pick img { width: 40px; height: 40px; object-fit: contain; }
+#|.ivd-adm { font-size: 12.5px; padding: 10px 12px; border-radius: 14px; margin-bottom: 10px; background: rgba(251, 191, 36, .12); border: 1px dashed rgba(251, 191, 36, .55); line-height: 1.4; }
+#|.ivd-adm code { font-weight: 900; color: #fbbf24; user-select: all; }
+#|.ivd .iv-send { width: 100%; padding: 15px; border-radius: 18px; font: 800 15px var(--display, inherit); color: #1a1030; background: linear-gradient(135deg, var(--accent, #ffd60a), var(--accent2, #ff9f0a)); box-shadow: 0 14px 26px -12px var(--accent, #ffd60a); }
+#|.ivd .iv-send:disabled { opacity: .4; box-shadow: none; filter: grayscale(.5); }
+#|.pt-desc { font-size: 12.5px; line-height: 1.45; margin: 8px 6px 2px; color: var(--text-2, #bbb); }
+#|
+#|/* ── анімації ── */
+#|@keyframes ivPop { from { opacity: 0; transform: scale(.92) translateY(10px); } to { opacity: 1; transform: none; } }
+#|@keyframes ivTile { from { opacity: 0; transform: translateY(18px) scale(.9); } to { opacity: 1; } }
+#|@keyframes ivFloat { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-4px); } }
+#|@keyframes ivBob { 0%, 100% { transform: translateY(0) rotate(-4deg); } 50% { transform: translateY(-6px) rotate(4deg); } }
+#|@keyframes ivBreath { 0%, 100% { transform: translate(-50%, -50%) scale(.92); } 50% { transform: translate(-50%, -50%) scale(1.08); } }
+#|@keyframes ivSpin { to { transform: rotate(360deg); } }
+#|@keyframes ivRise { 0% { transform: translateY(0) scale(.6); opacity: 0; } 15% { opacity: .9; } 100% { transform: translateY(-190px) scale(1.2); opacity: 0; } }
+#|@keyframes ivRing { to { stroke-dashoffset: var(--off, 60); } }
+#|@keyframes ivPulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(251, 191, 36, .5); } 50% { box-shadow: 0 0 0 6px rgba(251, 191, 36, 0); } }
+#|@media (prefers-reduced-motion: reduce) { .iv *, .iv-hero *, .nick-chip::after, .iv-dep::after, .ivd * { animation: none !important; } }
+#|body.tma.lite .iv-aur, body.tma.lite .iv-sp, body.tma.lite .iv-tile .iv-glow, body.tma.lite .nick-chip::after { display: none; }
+#|@@END
+#|@@FILE shopbot/webapp/inv2.js
+#|/* Інвентар 2.0 — красива вкладка (відкривається з чіпа з ніком Roblox або з нижнього меню) + «Ввести пета».
+#|   Працює поверх pets.js (window.PETS) і app.js (window.RK). Дії над петом (маркет/батл/виведення) беремо з pets.js. */
+#|(() => {
+#|  'use strict';
+#|  const P = window.PETS;
+#|  let R = null;
+#|  const $ = (s, el = document) => el.querySelector(s), $$ = (s, el = document) => [...el.querySelectorAll(s)];
+#|  const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+#|  const Lg = (uk, ru) => (R && R.S.lang === 'ru') ? ru : uk;
+#|  const rm = () => R && R.reduceMotion && R.reduceMotion();
+#|  const fmt = n => (Math.round(Number(n || 0) * 100) / 100).toLocaleString('uk-UA').replace(/,/g, '.');
+#|  const cur = () => (R && R.S.settings && R.S.settings.currency) || '₴';
+#|  const mny = v => `${fmt(v)} ${cur()}`;
+#|  const hap = k => { try { R.hap(k); } catch (e) {} };
+#|  const photo = p => (p ? R.photoUrl(typeof p === 'string' ? { photo: p } : p) : '');
+#|  const RAR = { common: '#9aa3b2', uncommon: '#5ad17a', rare: '#4aa3ff', ultra_rare: '#b46bff', legendary: '#ffb020', godly: '#ff4d6d', ancient: '#22e6c8', unique: '#ff7ad9', vintage: '#d9b38c', chroma: '#f472b6' };
+#|  const ORDER = ['common', 'uncommon', 'rare', 'ultra_rare', 'legendary', 'godly', 'ancient', 'unique', 'vintage', 'chroma'];
+#|  const rc = r => RAR[r] || RAR.common, rn = r => String(r || 'common').replace('_', ' ');
+#|  const rank = r => Math.max(0, ORDER.indexOf(r));
+#|  const STATUS = { listed: ['🏪', 'На маркеті', 'На маркете'], battle: ['⚔️', 'У батлі', 'В батле'], offered: ['🤝', 'Запропоновано', 'Предложено'], wd: ['📤', 'Виведення', 'Вывод'] };
+#|  const view = html => R.setView(html);
+#|
+#|  let ST = { inv: [], dep: [], me: {}, catalog: [] };
+#|  const IV = { f: '', q: '', sort: 'value', rar: '' };
+#|  const DP = { game: 'adopt', q: '', cat: 0, fly: 0, ride: 0, neon: 0, mega: 0 };
+#|
+#|  // ───────────── чіп із ніком ─────────────
+#|  function nickOf() { return (ST.me && ST.me.nick) || (R && R.S.me && (R.S.me.roblox_nick || R.S.me.first_name)) || ''; }
+#|  function setChip() {
+#|    const c = $('#nickChip'); if (!c) return;
+#|    const n = nickOf(); if (!n) { c.classList.add('hidden'); return; }
+#|    c.classList.remove('hidden'); $('#nickTxt').textContent = n; $('#nickAv').textContent = n[0].toUpperCase();
+#|  }
+#|
+#|  // ───────────── вкладка ─────────────
+#|  const skeleton = () => `<div class="iv"><div class="iv-hero" style="min-height:230px"><div class="iv-aur"></div></div><div class="pt-skel"><i></i><i></i><i></i><i></i><i></i><i></i></div></div>`;
+#|
+#|  async function invTab() {
+#|    view(skeleton());
+#|    const st = await P.load(); if (st) ST = st;
+#|    setChip();
+#|    if (R.S.tab !== 'inv') return;
+#|    render();
+#|  }
+#|
+#|  function stats() {
+#|    const inv = ST.inv || [], sum = inv.reduce((a, i) => a + (+i.value || 0), 0);
+#|    const by = {}; inv.forEach(i => { by[i.rarity] = (by[i.rarity] || 0) + 1; });
+#|    const top = inv.slice().sort((a, b) => rank(b.rarity) - rank(a.rarity) || b.value - a.value)[0];
+#|    return { n: inv.length, sum, by, top };
+#|  }
+#|
+#|  function heroHTML() {
+#|    const s = stats(), nick = nickOf() || 'PLAYER', hc = s.top ? rc(s.top.rarity) : '#ffb020';
+#|    const rar = Object.keys(s.by).sort((a, b) => rank(b) - rank(a));
+#|    const total = Math.max(1, s.n);
+#|    const lvl = Math.min(1, s.n / 30), off = (190 * (1 - Math.max(.08, lvl))).toFixed(0);
+#|    const sparks = rm() ? '' : Array.from({ length: 14 }, (_, i) => `<i style="left:${(i * 7.3 + Math.random() * 5).toFixed(1)}%;animation-duration:${(3.2 + Math.random() * 3.4).toFixed(1)}s;animation-delay:${(-Math.random() * 5).toFixed(1)}s"></i>`).join('');
+#|    return `<section class="iv-hero" style="--hc:${hc};--off:${off}"><div class="iv-aur"></div><div class="iv-sp">${sparks}</div>
+#|      <div class="iv-who"><div class="iv-av"><svg viewBox="0 0 66 66"><circle class="bg" cx="33" cy="33" r="30"/><circle class="fg" cx="33" cy="33" r="30" style="--off:${off}"/></svg><span>${esc(nick[0].toUpperCase())}</span></div>
+#|        <div><small>🎮 ROBLOX</small><h2>${esc(nick)}</h2>${ST.me && ST.me.tg ? `<span class="iv-tg">@${esc(ST.me.tg)}</span>` : ''}</div>
+#|        <button class="iv-copy" data-iv="copy" data-t="${esc(nick)}" aria-label="copy">⧉</button></div>
+#|      <div class="iv-stats">
+#|        <div class="iv-st"><b data-n="${s.n}">0</b><span>🐾 ${Lg('петів', 'петов')}</span></div>
+#|        <div class="iv-st"><b data-n="${s.sum}" data-m="1">0</b><span>💎 ${Lg('вартість', 'стоимость')}</span></div>
+#|        <div class="iv-st rare" style="--rc:${hc}"><b>${s.top ? esc(rn(s.top.rarity)) : '—'}</b><span>👑 ${Lg('найрідкісніший', 'самый редкий')}</span></div></div>
+#|      <div class="iv-bar">${rar.map(r => `<i style="--rc:${rc(r)}" data-w="${(s.by[r] / total * 100).toFixed(1)}"></i>`).join('')}</div>
+#|      <div class="iv-leg">${rar.map(r => `<span style="--rc:${rc(r)}">${esc(rn(r))} ${s.by[r]}</span>`).join('')}</div></section>`;
+#|  }
+#|
+#|  function reqsHTML() {
+#|    const now = Date.now() / 1000;
+#|    const list = (ST.dep || []).filter(d => d.status === 'new' || now - d.created < 172800).slice(0, 8);
+#|    if (!list.length) return '';
+#|    const L = { new: ['⏳', 'Чекає адміна', 'Ждёт админа'], done: ['✅', 'Додано', 'Добавлено'], rejected: ['✖', 'Відхилено', 'Отклонено'] };
+#|    return `<div class="iv-reqs">${list.map(d => `<div class="iv-rq ${d.status}" style="--rc:${rc(d.rarity)}"><div class="ph">${d.photo ? `<img alt="" src="${esc(photo(d.photo))}">` : '🐾'}</div><div><b>${esc(d.name)}</b><span>${L[d.status][0]} ${Lg(L[d.status][1], L[d.status][2])}</span></div></div>`).join('')}</div>`;
+#|  }
+#|
+#|  function filtered() {
+#|    let l = (ST.inv || []).slice();
+#|    if (IV.f) l = l.filter(i => i.game === IV.f);
+#|    if (IV.rar) l = l.filter(i => i.rarity === IV.rar);
+#|    if (IV.q) { const q = IV.q.toLowerCase(); l = l.filter(i => i.name.toLowerCase().includes(q)); }
+#|    const cmp = { value: (a, b) => b.value - a.value, new: (a, b) => b.id - a.id, rarity: (a, b) => rank(b.rarity) - rank(a.rarity) || b.value - a.value, name: (a, b) => a.name.localeCompare(b.name) }[IV.sort] || (() => 0);
+#|    return l.sort(cmp);
+#|  }
+#|
+#|  function tileHTML(p, i) {
+#|    const fl = `${p.mega ? '<i class="m">M</i>' : ''}${p.neon ? '<i class="n">N</i>' : ''}${p.fly ? '<i class="f">F</i>' : ''}${p.ride ? '<i class="r">R</i>' : ''}`;
+#|    const isNew = Date.now() / 1000 - p.created < 86400 && p.status === 'owned';
+#|    const st = STATUS[p.status];
+#|    return `<button class="iv-tile r-${esc(p.rarity)} ${st ? 'busy' : ''}" style="--rc:${rc(p.rarity)};--i:${Math.min(i, 14)}" data-iv="open" data-id="${p.id}"><span class="iv-glow"></span>
+#|      <div class="iv-ph">${p.photo ? `<img loading="lazy" decoding="async" alt="" src="${esc(photo(p.photo))}">` : '🐾'}<div class="iv-fl">${fl}</div>${isNew ? '<span class="iv-new">NEW</span>' : ''}</div>
+#|      <b>${esc(p.name)}</b><span class="iv-v">${mny(p.value)}</span>${st ? `<span class="iv-st2">${st[0]} ${Lg(st[1], st[2])}</span>` : ''}</button>`;
+#|  }
+#|
+#|  function gridHTML() {
+#|    const l = filtered();
+#|    if (!(ST.inv || []).length) return `<div class="iv-empty"><span class="big">🥚</span><h3>${Lg('Інвентар поки порожній', 'Инвентарь пока пуст')}</h3>
+#|      <p>${Lg('Купи пета в магазині — він з’явиться тут одразу після підтвердження оплати. Або введи свого пета з Adopt Me.', 'Купи пета в магазине — он появится здесь сразу после подтверждения оплаты. Или введи своего пета из Adopt Me.')}</p>
+#|      <button class="pt-btn big" data-iv="dep">📥 ${Lg('Ввести пета', 'Ввести пета')}</button></div>`;
+#|    if (!l.length) return `<div class="iv-empty"><span class="big">🔎</span><h3>${Lg('Нічого не знайдено', 'Ничего не найдено')}</h3><p>${Lg('Спробуй інший фільтр або пошук.', 'Попробуй другой фильтр или поиск.')}</p></div>`;
+#|    return `<div class="iv-grid">${l.map(tileHTML).join('')}</div>`;
+#|  }
+#|
+#|  function chipsHTML() {
+#|    const have = [...new Set((ST.inv || []).map(i => i.rarity))].sort((a, b) => rank(b) - rank(a));
+#|    if (have.length < 2) return '';
+#|    return `<div class="iv-chips">${have.map(r => `<button style="--rc:${rc(r)}" class="${IV.rar === r ? 'on' : ''}" data-iv="rar" data-k="${r}">${esc(rn(r))}</button>`).join('')}</div>`;
+#|  }
+#|
+#|  function render() {
+#|    view(`<div class="iv">${heroHTML()}
+#|      <button class="iv-dep" data-iv="dep"><em>📥</em>${Lg('Ввести пета', 'Ввести пета')}</button>
+#|      <div class="iv-acts"><button data-iv="go" data-to="market"><span>🏪</span>${Lg('Маркет', 'Маркет')}</button><button data-iv="go" data-to="upg"><span>⚔️</span>${Lg('Батли', 'Батлы')}</button><button data-iv="go" data-to="wallet"><span>💳</span>${Lg('Гаманець', 'Кошелёк')}</button></div>
+#|      ${reqsHTML()}
+#|      <div class="iv-seg">${[['', '🌐 ' + Lg('Усі', 'Все')], ['adopt', '🐾 Adopt Me'], ['mm2', '🔪 MM2']].map(([k, n]) => `<button data-iv="game" data-k="${k}" class="${IV.f === k ? 'on' : ''}">${n}</button>`).join('')}</div>
+#|      <div class="iv-tools"><input id="ivQ" type="search" placeholder="🔎 ${Lg('Пошук пета', 'Поиск пета')}" value="${esc(IV.q)}" autocomplete="off">
+#|        <select id="ivSort" aria-label="sort">${[['value', Lg('Дорогі', 'Дорогие')], ['rarity', Lg('Рідкість', 'Редкость')], ['new', Lg('Нові', 'Новые')], ['name', 'A–Z']].map(([k, n]) => `<option value="${k}" ${IV.sort === k ? 'selected' : ''}>${n}</option>`).join('')}</select></div>
+#|      ${chipsHTML()}<div id="ivGrid">${gridHTML()}</div>
+#|      <div class="iv-note">ℹ️ ${Lg('Куплені пети додаються сюди автоматично. Свого пета з гри спершу «введи» — адмін підтвердить, і він з’явиться в інвентарі. Продавати можна на маркеті, виводити — назад у Roblox.', 'Купленные петы добавляются сюда автоматически. Своего пета из игры сначала «введи» — админ подтвердит, и он появится в инвентаре. Продавать можно на маркете, выводить — обратно в Roblox.')}</div></div>`);
+#|    animate();
+#|    const q = $('#ivQ'); if (q) q.addEventListener('input', e => { IV.q = e.target.value; const g = $('#ivGrid'); if (g) g.innerHTML = gridHTML(); tiltInit(); });
+#|    const so = $('#ivSort'); if (so) so.addEventListener('change', e => { IV.sort = e.target.value; const g = $('#ivGrid'); if (g) g.innerHTML = gridHTML(); tiltInit(); });
+#|    tiltInit();
+#|  }
+#|
+#|  function animate() {
+#|    $$('.iv-bar i').forEach((el, i) => setTimeout(() => { el.style.width = el.dataset.w + '%'; }, 120 + i * 90));
+#|    $$('.iv-st b[data-n]').forEach(el => {
+#|      const to = +el.dataset.n, m = el.dataset.m, t0 = performance.now(), put = v => { el.textContent = m ? mny(v) : String(Math.round(v)); };
+#|      if (rm()) return put(to);
+#|      const step = t => { const k = Math.min(1, (t - t0) / 1000); put(to * (1 - Math.pow(1 - k, 3))); if (k < 1 && document.body.contains(el)) requestAnimationFrame(step); };
+#|      requestAnimationFrame(step);
+#|    });
+#|  }
+#|
+#|  // 3D-нахил плиток за пальцем / мишею
+#|  function tiltInit() {
+#|    if (rm()) return;
+#|    $$('.iv-tile').forEach(t => {
+#|      if (t.__t) return; t.__t = 1;
+#|      const set = e => { const r = t.getBoundingClientRect(), x = (e.clientX - r.left) / r.width - .5, y = (e.clientY - r.top) / r.height - .5; t.style.setProperty('--ry', (x * 14).toFixed(1) + 'deg'); t.style.setProperty('--rx', (-y * 14).toFixed(1) + 'deg'); t.classList.add('shine'); };
+#|      const off = () => { t.style.setProperty('--rx', '0deg'); t.style.setProperty('--ry', '0deg'); t.classList.remove('shine'); };
+#|      t.addEventListener('pointermove', set); t.addEventListener('pointerleave', off); t.addEventListener('pointerup', off); t.addEventListener('pointercancel', off);
+#|    });
+#|  }
+#|
+#|  // ───────────── «Ввести пета» ─────────────
+#|  function depList() {
+#|    let l = (ST.catalog || []).filter(c => c.game === DP.game);
+#|    if (DP.q) { const q = DP.q.toLowerCase(); l = l.filter(c => c.name.toLowerCase().includes(q)); }
+#|    return l.slice(0, 90);
+#|  }
+#|  const depItems = () => { const l = depList(); return l.length ? l.map(c => `<button class="ivd-it ${DP.cat === c.id ? 'sel' : ''}" style="--rc:${rc(c.rarity)}" data-iv="pick" data-id="${c.id}"><div class="ph">${c.photo ? `<img loading="lazy" alt="" src="${esc(photo(c.photo))}">` : '🐾'}</div><b>${esc(c.name)}</b></button>`).join('')
+#|    : `<div class="pt-muted" style="grid-column:1/-1;text-align:center;padding:18px">${Lg('У каталозі ще немає таких предметів — напиши адміну.', 'В каталоге пока нет таких предметов — напиши админу.')}</div>`; };
+#|  function depState() {
+#|    const c = (ST.catalog || []).find(x => x.id === DP.cat);
+#|    const steps = $$('.ivd-steps div'); if (steps.length) { const nick = ($('#dpNick') || {}).value || ''; steps[0].className = c ? 'ok' : 'on'; steps[1].className = c ? (nick.trim().length >= 3 ? 'ok' : 'on') : ''; steps[2].className = c && nick.trim().length >= 3 ? 'on' : ''; }
+#|    const pk = $('#dpPick'); if (pk) pk.innerHTML = c ? `<div class="ivd-pick" style="--rc:${rc(c.rarity)}">${c.photo ? `<img alt="" src="${esc(photo(c.photo))}">` : '🐾'}<div><b>${esc(c.name)}</b><br><span style="opacity:.75">${esc(rn(c.rarity))} · ${mny(c.value)}</span></div></div>` : '';
+#|    const go = $('#dpGo'); if (go) go.disabled = !(c && (($('#dpNick') || {}).value || '').trim().length >= 3);
+#|    const fl = $('#dpFlags'); if (fl) fl.style.display = DP.game === 'adopt' && c ? '' : 'none';
+#|  }
+#|  function depOpen() {
+#|    if (ST.dep_on === false) { R.toast(Lg('Введення петів вимкнено', 'Ввод петов выключен'), 'error'); return; }
+#|    DP.cat = 0; DP.q = ''; DP.fly = DP.ride = DP.neon = DP.mega = 0;
+#|    const an = ST.dep_nick;
+#|    R.openSheet(`<div class="ivd"><h2>📥 ${Lg('Ввести пета', 'Ввести пета')}</h2><div class="sub">${Lg('Обери пета, якого передаєш, — адмін підтвердить, і він з’явиться в твоєму інвентарі.', 'Выбери пета, которого передаёшь, — админ подтвердит, и он появится в твоём инвентаре.')}</div>
+#|      <div class="ivd-steps"><div class="on"><span>1</span>${Lg('Обери пета', 'Выбери пета')}</div><div><span>2</span>${Lg('Свій нік', 'Свой ник')}</div><div><span>3</span>${Lg('Передай в грі', 'Передай в игре')}</div></div>
+#|      <div class="iv-seg" id="dpGame">${[['adopt', '🐾 Adopt Me'], ['mm2', '🔪 MM2']].map(([k, n]) => `<button data-iv="dgame" data-k="${k}" class="${DP.game === k ? 'on' : ''}">${n}</button>`).join('')}</div>
+#|      <div class="iv-tools"><input id="dpQ" type="search" placeholder="🔎 ${Lg('Знайти пета', 'Найти пета')}" autocomplete="off"></div>
+#|      <div class="ivd-list" id="dpList">${depItems()}</div><div id="dpPick"></div>
+#|      <div class="ivd-flags" id="dpFlags" style="display:none">${[['mega', 'M Mega'], ['neon', 'N Neon'], ['fly', 'F Fly'], ['ride', 'R Ride']].map(([k, n]) => `<button data-iv="flag" data-k="${k}">${n}</button>`).join('')}</div>
+#|      <div class="pt-field"><label>${Lg('Твій нік у Roblox (з якого передаєш)', 'Твой ник в Roblox (с которого передаёшь)')}</label><input class="input" id="dpNick" maxlength="40" value="${esc(nickOf())}" autocomplete="off"></div>
+#|      ${an ? `<div class="ivd-adm">🎮 ${Lg('Передай пета в Adopt Me гравцю', 'Передай пета в Adopt Me игроку')} <code>${esc(an)}</code></div>` : `<div class="ivd-adm">🎮 ${Lg('Після заявки адмін напише тобі, кому передати пета в грі.', 'После заявки админ напишет тебе, кому передать пета в игре.')}</div>`}
+#|      <button class="iv-send" id="dpGo" data-iv="send" disabled>📨 ${Lg('Надіслати заявку', 'Отправить заявку')}</button></div>`);
+#|    const q = $('#dpQ'); if (q) q.addEventListener('input', e => { DP.q = e.target.value; $('#dpList').innerHTML = depItems(); });
+#|    const n = $('#dpNick'); if (n) n.addEventListener('input', depState);
+#|    depState();
+#|  }
+#|
+#|  // ───────────── обробники ─────────────
+#|  const H = {
+#|    open: el => { hap('light'); P.invOpen(+el.dataset.id); },
+#|    dep: () => { hap('medium'); depOpen(); },
+#|    go: el => R.go(el.dataset.to),
+#|    game: el => { IV.f = el.dataset.k; render(); },
+#|    rar: el => { IV.rar = IV.rar === el.dataset.k ? '' : el.dataset.k; render(); },
+#|    copy: el => { const t = el.dataset.t; (navigator.clipboard ? navigator.clipboard.writeText(t) : Promise.reject()).catch(() => {}); R.toast(Lg('Нік скопійовано ✅', 'Ник скопирован ✅'), 'success'); hap('light'); },
+#|    dgame: el => { DP.game = el.dataset.k; DP.cat = 0; $$('#dpGame button').forEach(b => b.classList.toggle('on', b === el)); $('#dpList').innerHTML = depItems(); depState(); },
+#|    pick: el => { DP.cat = +el.dataset.id; hap('light'); $$('#dpList .ivd-it').forEach(b => b.classList.toggle('sel', b === el)); depState(); },
+#|    flag: el => { const k = el.dataset.k; DP[k] = DP[k] ? 0 : 1; el.classList.toggle('on', !!DP[k]); hap('light'); },
+#|    send: async el => {
+#|      el.disabled = true;
+#|      const r = await P.doit('dep', { cat: DP.cat, nick: $('#dpNick').value, fly: DP.fly, ride: DP.ride, neon: DP.neon, mega: DP.mega });
+#|      if (!r.ok) { el.disabled = false; return; }
+#|      hap('success'); R.closeSheet(); R.toast(Lg('Заявку надіслано адміну 📨', 'Заявка отправлена админу 📨'), 'success');
+#|      try { Effects.burst(innerWidth / 2, innerHeight * .5, { count: 40 }); } catch (e) {}
+#|      invTab();
+#|    },
+#|  };
+#|  document.addEventListener('click', e => { const el = e.target.closest('[data-iv]'); if (!el || !H[el.dataset.iv]) return; e.preventDefault(); H[el.dataset.iv](el); });
+#|
+#|  // профіль: шапка з аватаркою відкриває інвентар
+#|  new MutationObserver(() => {
+#|    const ph = $('.profile-head'); if (!ph || ph.dataset.iv2) return; ph.dataset.iv2 = 1; ph.setAttribute('data-go', 'inv'); ph.style.cursor = 'pointer';
+#|    ph.insertAdjacentHTML('beforeend', `<span class="chip" style="margin-left:auto">🎒 ${Lg('Інвентар', 'Инвентарь')}</span>`);
+#|  }).observe(document.body, { childList: true, subtree: true });
+#|
+#|  // ───────────── підключення ─────────────
+#|  function boot() {
+#|    R = window.RK; const X = window.RKX;
+#|    const lab = $('#t_inv'); if (lab) lab.textContent = Lg('Інвентар', 'Инвентарь');
+#|    X.tabs.inv = invTab;
+#|    window.INV2 = { tab: invTab, deposit: depOpen };
+#|    P.load().then(st => { if (st) { ST = st; setChip(); } });
+#|    setChip();
+#|  }
+#|  R = window.RK;
+#|  if (window.RKX) { const oi = window.RKX.init; window.RKX.init = function (rk) { oi.call(this, rk); try { boot(); } catch (e) { console.warn('inv2 boot', e); } }; }
+#|})();
+#|@@END
+#|@@FILE shopbot/webapp/admin3.css
+#|/* Адмінка 3.0: Предмети (каталог + магазин), Мій інвентар, Видати, Ввід петів */
+#|.ai-hero { position: relative; overflow: hidden; padding: 16px; margin-bottom: 12px; border-radius: 24px; color: #fff; background: radial-gradient(circle at 90% 0, #ff4d8d66, transparent 55%), linear-gradient(135deg, #2b1760, #0f0a2a); box-shadow: 0 18px 40px -16px #2b1760aa; }
+#|.ai-hero h2 { margin: 0 0 4px; font-size: 18px; } .ai-hero p { margin: 0; font-size: 12.5px; opacity: .8; line-height: 1.4; }
+#|.ai-hero .row { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; } .ai-hero .row b { padding: 5px 11px; border-radius: 99px; background: #ffffff22; font-size: 12px; }
+#|.ai-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(128px, 1fr)); gap: 10px; }
+#|.ai-tile { position: relative; display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 9px 7px 10px; border-radius: 20px; text-align: center; overflow: hidden;
+#|  background: linear-gradient(180deg, color-mix(in srgb, var(--rc) 20%, var(--card)), var(--card) 75%); border: 1.5px solid color-mix(in srgb, var(--rc) 55%, transparent); transition: transform .2s, box-shadow .25s; }
+#|.ai-tile:active { transform: scale(.95); } .ai-tile:hover { box-shadow: 0 14px 26px -14px var(--rc); transform: translateY(-2px); }
+#|.ai-tile.off { opacity: .5; filter: grayscale(.6); } .ai-tile.sel { outline: 3px solid var(--ink); outline-offset: 1px; transform: scale(1.03); }
+#|.ai-tile .th { width: 100%; aspect-ratio: 1; border-radius: 14px; display: grid; place-items: center; font-size: 34px; overflow: hidden; background: radial-gradient(circle at 50% 40%, color-mix(in srgb, var(--rc) 38%, transparent), transparent 72%); }
+#|.ai-tile .th img { width: 90%; height: 90%; object-fit: contain; filter: drop-shadow(0 6px 6px #0006); }
+#|.ai-tile b { font-size: 12.5px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .ai-tile span { font-size: 11px; opacity: .7; }
+#|.ai-tile em { font-style: normal; font-size: 9.5px; font-weight: 900; padding: 2px 8px; border-radius: 99px; background: var(--ink); color: var(--accent); margin-top: 2px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#|.ai-tile em.no { background: #8884; color: inherit; font-weight: 700; } .ai-tile em.low { background: #ff9f0a; color: #2b1700; } .ai-tile em.out { background: #ff3b30; color: #fff; }
+#|.ai-tile .gm { position: absolute; left: 7px; top: 7px; font-size: 9px; font-weight: 900; padding: 2px 6px; border-radius: 7px; background: #0008; color: #fff; }
+#|.ai-tile .rr { position: absolute; right: 7px; top: 7px; font-size: 8.5px; font-weight: 900; padding: 2px 6px; border-radius: 7px; background: var(--rc); color: #14091f; text-transform: uppercase; }
+#|.ai-rar { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 8px; scrollbar-width: none; } .ai-rar::-webkit-scrollbar { display: none; }
+#|.ai-rar button { flex: none; padding: 5px 11px; border-radius: 99px; font-size: 11px; font-weight: 800; text-transform: capitalize; color: var(--rc); border: 1.5px solid color-mix(in srgb, var(--rc) 55%, transparent); background: color-mix(in srgb, var(--rc) 10%, transparent); }
+#|.ai-rar button.on { background: var(--rc); color: #14091f; }
+#|.ai-upl { display: flex; gap: 12px; align-items: center; margin-bottom: 8px; padding: 10px; border-radius: 18px; background: color-mix(in srgb, var(--accent) 14%, transparent); border: 1.5px dashed color-mix(in srgb, var(--ink) 35%, transparent); }
+#|.ai-upl .big { width: 92px; height: 92px; flex: none; border-radius: 18px; display: grid; place-items: center; font-size: 40px; overflow: hidden; background: radial-gradient(circle, #fff3, #0002); } .ai-upl .big img { width: 92%; height: 92%; object-fit: contain; }
+#|.ai-sec { margin: 16px 0 6px; padding-top: 12px; border-top: 1px solid var(--line); font-weight: 800; font-size: 14px; }
+#|.ai-ta { width: 100%; min-height: 70px; padding: 10px 12px; border-radius: 12px; border: 1.5px solid var(--line); background: var(--card); color: inherit; font: inherit; font-size: 14px; resize: vertical; }
+#|.ai-link { display: grid; grid-template-columns: 1fr 78px 64px auto; gap: 6px; align-items: center; padding: 9px; margin: 6px 0; border-radius: 14px; background: var(--card); border: 1px solid var(--line); }
+#|.ai-link .nm { font-size: 12px; font-weight: 800; line-height: 1.25; } .ai-link .nm small { display: block; opacity: .6; font-weight: 600; }
+#|.ai-link input { width: 100%; min-height: 36px; padding: 0 8px; border-radius: 10px; border: 1.5px solid var(--line); background: #fff; font-weight: 800; }
+#|.ai-link.off { opacity: .55; }
+#|.ai-tp { position: relative; } .ai-tp-res { display: flex; flex-direction: column; gap: 5px; margin-top: 6px; }
+#|.ai-tpu { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 14px; text-align: left; background: var(--card); border: 1.5px solid var(--line); width: 100%; }
+#|.ai-tpu .av { width: 36px; height: 36px; font-size: 15px; } .ai-tpu b { display: block; font-size: 13.5px; } .ai-tpu span { font-size: 11.5px; opacity: .65; }
+#|.ai-tpu:active { transform: scale(.98); }
+#|.ai-sel { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 16px; margin-top: 6px; background: #34c75922; border: 1.5px solid #34c75988; font-size: 13px; }
+#|.ai-sel .av { width: 38px; height: 38px; font-size: 16px; } .ai-sel button { margin-left: auto; font-size: 18px; }
+#|.ai-pp { max-height: 300px; overflow-y: auto; padding: 3px; margin: 6px -3px; -webkit-overflow-scrolling: touch; }
+#|.ai-pp .ai-grid { grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 8px; } .ai-pp .ai-tile { padding: 6px 4px 7px; border-radius: 16px; } .ai-pp .ai-tile b { font-size: 11px; } .ai-pp .ai-tile .th { font-size: 26px; }
+#|.ai-bar { position: sticky; bottom: 8px; z-index: 5; display: flex; gap: 8px; align-items: center; padding: 10px; margin-top: 10px; border-radius: 20px; background: var(--ink); color: var(--accent); box-shadow: 0 14px 30px -10px #000a; }
+#|.ai-bar .pk { flex: 1; min-width: 0; font-size: 12.5px; font-weight: 800; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #fff; }
+#|.ai-bar input[type=number] { width: 58px; min-height: 38px; border-radius: 10px; border: 0; text-align: center; font-weight: 900; }
+#|.ai-bar .ap-btn { min-height: 38px; }
+#|.ai-fl { display: flex; gap: 4px; } .ai-fl label { position: relative; } .ai-fl input { position: absolute; opacity: 0; } .ai-fl span { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 9px; font-weight: 900; font-size: 12px; background: #ffffff22; color: #fff; } .ai-fl input:checked + span { background: var(--accent); color: var(--ink); }
+#|.ai-del { position: absolute; right: 5px; bottom: 5px; width: 28px; height: 28px; border-radius: 9px; background: #ff3b30; color: #fff; font-size: 13px; }
+#|.ai-dep { display: flex; align-items: center; gap: 12px; padding: 10px; margin: 8px 0; border-radius: 18px; background: var(--card); border: 1px solid var(--line); box-shadow: var(--shadow); }
+#|.ai-dep .ap-th { width: 64px; height: 64px; flex: none; } .ai-dep .mid { flex: 1; min-width: 0; font-size: 12px; } .ai-dep .mid b { display: block; font-size: 14px; }
+#|.ai-dep .tags i { font-style: normal; font-size: 10px; font-weight: 900; padding: 1px 6px; border-radius: 6px; background: var(--ink); color: var(--accent); margin-right: 3px; }
+#|@media (max-width: 420px) { .ai-link { grid-template-columns: 1fr 70px 56px auto; } }
+#|@@END
+#|@@FILE shopbot/webapp/admin_items.js
+#|/* Адмінка: «🧸 Предмети» (фото + опис один раз → в магазин одним кліком), «🎒 Мій інвентар» (тест), «💸 Видати» (за @юзером/ніком/ID/карткою), «📥 Ввід петів» */
+#|(() => {
+#|  'use strict';
+#|  const tg = window.Telegram && window.Telegram.WebApp;
+#|  const $ = (s, el = document) => el.querySelector(s), $$ = (s, el = document) => [...el.querySelectorAll(s)];
+#|  const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+#|  const fmt = n => (Math.round(Number(n || 0) * 100) / 100).toLocaleString('uk-UA').replace(/,/g, '.');
+#|  const dt = ts => ts ? new Date(ts * 1000).toLocaleString('uk-UA', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : '—';
+#|  const hdr = () => ({ 'X-Init-Data': tg ? tg.initData : '' });
+#|  async function api(path, body) {
+#|    const o = { headers: hdr() };
+#|    if (body !== undefined) { o.method = 'POST'; o.headers['Content-Type'] = 'application/json'; o.body = JSON.stringify(body); }
+#|    const r = await fetch('/api/admin/' + path, o);
+#|    return r.json().catch(() => ({}));
+#|  }
+#|  const toast = m => { const el = $('#toast'); if (!el) return; el.textContent = m; el.classList.add('show'); clearTimeout(toast.t); toast.t = setTimeout(() => el.classList.remove('show'), 2400); };
+#|  const sheet = html => { $('#sheetBody').innerHTML = `<div class="grab"></div>${html}`; $('#sheet').classList.remove('hidden'); };
+#|  const close = () => $('#sheet').classList.add('hidden');
+#|  const ask = m => (tg && tg.showConfirm) ? new Promise(r => tg.showConfirm(m, r)) : Promise.resolve(confirm(m));
+#|  const main = $('#main');
+#|  const RC = { common: '#9aa3b2', uncommon: '#5ad17a', rare: '#4aa3ff', ultra_rare: '#b46bff', legendary: '#ffb020', godly: '#ff4d6d', ancient: '#22e6c8', unique: '#ff7ad9', vintage: '#d9b38c', chroma: '#f472b6' };
+#|  const RAR = Object.keys(RC);
+#|  const CATS = [['pet', '🐾 Пет'], ['potion', '🧪 Зілля'], ['egg', '🥚 Яйце'], ['knife', '🔪 Ніж'], ['gun', '🔫 Пістолет'], ['set', '🎁 Набір'], ['other', '📦 Інше']];
+#|  const GM = g => g === 'mm2' ? 'MM2' : 'Adopt';
+#|  const th = (p, cls = '') => `<div class="ap-th ${cls}" style="--rc:${RC[p.rarity] || '#999'}">${p.photo ? `<img loading="lazy" alt="" src="${esc(p.photo)}">` : '🐾'}</div>`;
+#|  const rn = r => String(r || '').replace('_', ' ');
+#|
+#|  // ───────── спільні компоненти ─────────
+#|  async function upload(file) {
+#|    const fd = new FormData(); fd.append('file', file);
+#|    return (await fetch('/api/admin/upload', { method: 'POST', headers: hdr(), body: fd })).json().catch(() => ({}));
+#|  }
+#|  let CATL = [];
+#|  async function loadCat() { const r = await api('p/cat'); CATL = r.items || []; return r; }
+#|
+#|  // пошук гравця: ID / @юзер / нік Roblox / номер картки
+#|  function targetPicker(box, onChange) {
+#|    let sel = null, tm;
+#|    box.innerHTML = `<div class="ai-tp"><input class="input" inputmode="text" autocomplete="off" placeholder="@юзер, нік Roblox, ID або номер картки"><div class="ai-tp-res"></div><div class="ai-tsel"></div></div>`;
+#|    const inp = $('input', box), res = $('.ai-tp-res', box), out = $('.ai-tsel', box);
+#|    const pick = u => {
+#|      sel = u; res.innerHTML = ''; inp.value = '';
+#|      out.innerHTML = u ? `<div class="ai-sel"><div class="av">${esc((u.name || '?')[0].toUpperCase())}</div><div><b>${esc(u.name)}</b> ${u.username ? '· @' + esc(u.username) : ''}<br><small>ID ${u.id}${u.roblox_nick ? ' · Roblox: ' + esc(u.roblox_nick) : ''}</small></div><button type="button" aria-label="x">✖</button></div>` : '';
+#|      inp.style.display = u ? 'none' : '';
+#|      const x = $('.ai-sel button', out); if (x) x.onclick = () => { pick(null); inp.focus(); };
+#|      onChange && onChange(sel);
+#|    };
+#|    const list = us => { res.innerHTML = us.map(u => `<button type="button" class="ai-tpu" data-u="${u.id}"><div class="av">${esc((u.name || '?')[0].toUpperCase())}</div><div><b>${esc(u.name)} ${u.username ? '<i style="opacity:.6;font-style:normal">@' + esc(u.username) + '</i>' : ''}</b><span>ID ${u.id}${u.roblox_nick ? ' · 🎮 ' + esc(u.roblox_nick) : ''}${u.card_no ? ' · 💳 …' + String(u.card_no).slice(-4) : ''}</span></div></button>`).join('') || '<div class="ap-muted">Нікого не знайдено — перевір юз / нік / ID</div>'; $$('[data-u]', res).forEach(b => b.onclick = () => pick(us.find(u => u.id === +b.dataset.u))); };
+#|    const run = async () => { const q = inp.value.trim(); if (q.length < 2) { res.innerHTML = ''; return; } const r = await api('p/find?q=' + encodeURIComponent(q)); const us = r.items || []; if (us.length === 1 && q.replace(/\D/g, '').length >= 16) return pick(us[0]); list(us); };
+#|    inp.addEventListener('input', () => { clearTimeout(tm); tm = setTimeout(run, 250); });
+#|    inp.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); const b = $('[data-u]', res); if (b) b.click(); } });
+#|    return { get: () => sel, focus: () => inp.focus() };
+#|  }
+#|
+#|  // вибір пета з каталогу (фото вже є — нічого вставляти не треба)
+#|  function petPicker(box, onPick, opts = {}) {
+#|    let game = '', q = '', cur = 0;
+#|    box.innerHTML = `<div class="ap-seg">${[['', '🌐 Усі'], ['adopt', '🐾 Adopt Me'], ['mm2', '🔪 MM2']].map(([k, n]) => `<button type="button" data-g="${k}" class="${k === '' ? 'on' : ''}">${n}</button>`).join('')}</div>
+#|      <input class="input" type="search" placeholder="🔎 Знайти предмет" style="width:100%;margin-bottom:6px"><div class="ai-pp"></div>`;
+#|    const grid = $('.ai-pp', box), inp = $('input', box);
+#|    const draw = () => {
+#|      let l = CATL.filter(c => (opts.all || c.active) && (!game || c.game === game));
+#|      if (q) l = l.filter(c => c.name.toLowerCase().includes(q.toLowerCase()));
+#|      grid.innerHTML = `<div class="ai-grid">${l.map(c => `<button type="button" class="ai-tile ${cur === c.id ? 'sel' : ''}" data-id="${c.id}" style="--rc:${RC[c.rarity]}"><span class="rr">${esc(rn(c.rarity))}</span><div class="th">${c.photo ? `<img loading="lazy" alt="" src="${esc(c.photo)}">` : '🐾'}</div><b>${esc(c.name)}</b><span>${fmt(c.value)} ₴</span></button>`).join('') || '<div class="ap-muted" style="grid-column:1/-1;text-align:center;padding:16px">Каталог порожній — додай предмети у вкладці «🧸 Предмети»</div>'}</div>`;
+#|      $$('.ai-tile', grid).forEach(b => b.onclick = () => { cur = +b.dataset.id; $$('.ai-tile', grid).forEach(x => x.classList.toggle('sel', x === b)); onPick(CATL.find(c => c.id === cur)); });
+#|    };
+#|    $$('[data-g]', box).forEach(b => b.onclick = () => { game = b.dataset.g; $$('[data-g]', box).forEach(x => x.classList.toggle('on', x === b)); draw(); });
+#|    inp.addEventListener('input', e => { q = e.target.value; draw(); });
+#|    draw();
+#|    return { reset: () => { cur = 0; draw(); } };
+#|  }
+#|  const flagsHTML = () => `<div class="ai-fl">${[['mega', 'M'], ['neon', 'N'], ['fly', 'F'], ['ride', 'R']].map(([k, l]) => `<label><input type="checkbox" data-f="${k}"><span>${l}</span></label>`).join('')}</div>`;
+#|  const readFlags = el => { const f = {}; $$('[data-f]', el).forEach(i => { f[i.dataset.f] = i.checked ? 1 : 0; }); return f; };
+#|
+#|  // ───────── 🧸 ПРЕДМЕТИ ─────────
+#|  const CF = { game: '', q: '', rar: '' };
+#|  async function items() {
+#|    const r = await loadCat(); const all = CATL;
+#|    let l = all.filter(c => (!CF.game || c.game === CF.game) && (!CF.rar || c.rarity === CF.rar) && (!CF.q || c.name.toLowerCase().includes(CF.q.toLowerCase())));
+#|    const inShop = all.filter(c => (c.shop || []).some(s => s.active)).length;
+#|    main.innerHTML = `<div class="ai-hero"><h2>🧸 Предмети</h2><p>Додаєш кожного пета / годлі <b>один раз</b>: фото, опис, рідкість. Потім у магазин ставиш одним кліком — лише ціна й наявність. Клієнти й ти більше не вставляєте фото.</p><div class="row"><b>📦 ${all.length} предметів</b><b>🛒 ${inShop} у магазині</b></div></div>
+#|      <div class="ap-bar"><input class="input" id="iq" type="search" placeholder="🔎 Пошук" value="${esc(CF.q)}"><button class="ap-btn solid" id="iNew">➕ Новий</button><button class="ap-btn" id="iBulk" title="Завантажити багато фото одразу">📷</button><input type="file" id="iFiles" accept="image/*" multiple hidden></div>
+#|      <div class="ap-seg">${[['', '🌐 Усі'], ['adopt', '🐾 Adopt Me'], ['mm2', '🔪 MM2']].map(([k, n]) => `<button data-g="${k}" class="${CF.game === k ? 'on' : ''}">${n}</button>`).join('')}</div>
+#|      <div class="ai-rar">${RAR.map(x => `<button style="--rc:${RC[x]}" data-r="${x}" class="${CF.rar === x ? 'on' : ''}">${rn(x)}</button>`).join('')}</div>
+#|      <div class="ai-grid">${l.map(tileHTML).join('') || '<div class="empty">Нічого немає — натисни «➕ Новий» або «📷» щоб завантажити багато фото одразу</div>'}</div>`;
+#|    $('#iNew').onclick = () => itemEdit({});
+#|    $('#iBulk').onclick = () => $('#iFiles').click();
+#|    $('#iFiles').onchange = bulk;
+#|    $$('[data-g]').forEach(b => b.onclick = () => { CF.game = b.dataset.g; items(); });
+#|    $$('[data-r]').forEach(b => b.onclick = () => { CF.rar = CF.rar === b.dataset.r ? '' : b.dataset.r; items(); });
+#|    $$('.ai-tile').forEach(b => b.onclick = () => itemEdit(CATL.find(c => c.id === +b.dataset.id)));
+#|    let tm; $('#iq').addEventListener('input', e => { CF.q = e.target.value; clearTimeout(tm); tm = setTimeout(() => { items().then(() => { const i = $('#iq'); if (i) { i.focus(); i.setSelectionRange(i.value.length, i.value.length); } }); }, 400); });
+#|  }
+#|  function shopBadge(c) {
+#|    const s = (c.shop || []).filter(x => x.active);
+#|    if (!s.length) return '<em class="no">не в магазині</em>';
+#|    const stock = s.reduce((a, x) => a + x.stock, 0), min = Math.min(...s.map(x => x.price));
+#|    return `<em class="${stock === 0 ? 'out' : stock <= 2 ? 'low' : ''}">🛒 ${s.length > 1 ? 'від ' : ''}${fmt(min)} ₴ · ${stock} шт</em>`;
+#|  }
+#|  const tileHTML = c => `<button class="ai-tile ${c.active ? '' : 'off'}" data-id="${c.id}" style="--rc:${RC[c.rarity]}"><span class="gm">${GM(c.game)}</span><span class="rr">${esc(rn(c.rarity))}</span><div class="th">${c.photo ? `<img loading="lazy" alt="" src="${esc(c.photo)}">` : '🐾'}</div><b>${esc(c.name)}</b><span>≈ ${fmt(c.value)} ₴${c.active ? '' : ' · сховано'}</span>${shopBadge(c)}</button>`;
+#|
+#|  async function bulk(e) {
+#|    const files = [...e.target.files]; if (!files.length) return;
+#|    toast(`Завантажую ${files.length} фото…`); let ok = 0;
+#|    for (const f of files) {
+#|      const u = await upload(f); if (!u.ok) continue;
+#|      const name = f.name.replace(/\.[^.]+$/, '').replace(/[_\-]+/g, ' ').replace(/\s+/g, ' ').trim().replace(/\b\w/g, m => m.toUpperCase()).slice(0, 60) || 'New item';
+#|      const r = await api('p/cat', { name, game: CF.game || 'adopt', rarity: 'common', value: 0, active: 1, photo: u.url }); if (r.ok) ok++;
+#|    }
+#|    toast(`✅ Додано ${ok} з ${files.length}. Відкрий кожен і вкажи рідкість/ціну/опис`); items();
+#|  }
+#|
+#|  function itemEdit(c) {
+#|    const isNew = !c.id;
+#|    sheet(`<h2>${isNew ? '➕ Новий предмет' : '✏️ ' + esc(c.name)}</h2>
+#|      <div class="ai-upl"><div class="big" id="cPrev">${c.photo ? `<img alt="" src="${esc(c.photo)}">` : '📷'}</div><div><input type="file" id="cFile" accept="image/*" hidden><button class="ap-btn solid" id="cPick">📷 ${c.photo ? 'Замінити фото' : 'Завантажити фото'}</button><div class="ap-muted">PNG з прозорим фоном виглядає найкраще. Фото додається один раз — потім скрізь підставляється саме.</div></div></div>
+#|      <label class="ap-in"><span>Назва</span><input class="input" id="cName" maxlength="60" value="${esc(c.name || '')}" placeholder="Shadow Dragon"></label>
+#|      <div class="ap-two"><label class="ap-in"><span>Гра</span><select class="select" id="cGame"><option value="adopt">🐾 Adopt Me</option><option value="mm2">🔪 MM2</option></select></label>
+#|        <label class="ap-in"><span>Тип</span><select class="select" id="cCat">${CATS.map(([k, n]) => `<option value="${k}">${n}</option>`).join('')}</select></label></div>
+#|      <div class="ap-two"><label class="ap-in"><span>Рідкість</span><select class="select" id="cRar">${RAR.map(r => `<option value="${r}">${rn(r)}</option>`).join('')}</select></label>
+#|        <label class="ap-in"><span>Орієнтовна ціна (₴)</span><input class="input" id="cVal" type="number" step="any" inputmode="decimal" value="${c.value || ''}"></label></div>
+#|      <label class="ap-in"><span>Опис 🇺🇦</span><textarea class="ai-ta" id="cDu" maxlength="600" placeholder="Легендарний пет з Halloween-події…">${esc(c.desc_uk || '')}</textarea></label>
+#|      <label class="ap-in"><span>Опис 🇷🇺</span><textarea class="ai-ta" id="cDr" maxlength="600" placeholder="Легендарный пет из Halloween-события…">${esc(c.desc_ru || '')}</textarea></label>
+#|      <div class="ap-two"><label class="ap-in"><span>Порядок (більше = вище)</span><input class="input" id="cSort" type="number" value="${c.sort || 0}"></label><label class="ap-sw" style="border:0;align-self:end"><span>Показувати гравцям</span><input type="checkbox" id="cAct" ${c.active === 0 ? '' : 'checked'}></label></div>
+#|      <button class="ap-btn solid wide" id="cSave">💾 Зберегти</button>
+#|      ${isNew ? '' : `<div class="ai-sec">🛒 Магазин</div><button class="ap-btn solid wide" id="cShop" style="margin-top:0">🛒 ${(c.shop || []).length ? 'Ціна й наявність у магазині' : 'Додати в магазин'}</button>
+#|        <div class="ai-sec">🧪 Тест і видача</div><div class="ap-two"><input class="input" id="cN" type="number" min="1" max="50" value="1" placeholder="К-сть"><div id="cFl">${flagsHTML()}</div></div>
+#|        <button class="ap-btn wide" id="cSelf">🧪 Додати собі в інвентар (тест)</button><button class="ap-btn wide" id="cTo">🎁 Видати гравцю…</button><div id="cToBox"></div>
+#|        <button class="ap-btn danger wide" id="cDel">🗑 Видалити</button>`}`);
+#|    $('#cGame').value = c.game || CF.game || 'adopt'; $('#cRar').value = c.rarity || 'common'; $('#cCat').value = c.category || (($('#cGame').value === 'mm2') ? 'knife' : 'pet');
+#|    let photo = c.photo || '';
+#|    $('#cPick').onclick = () => $('#cFile').click();
+#|    $('#cFile').onchange = async e => { const f = e.target.files[0]; if (!f) return; $('#cPrev').textContent = '⏳'; const r = await upload(f); if (r.ok) { photo = r.url; $('#cPrev').innerHTML = `<img alt="" src="${esc(photo)}">`; } else { $('#cPrev').textContent = '⚠️'; toast('Помилка завантаження'); } };
+#|    $('#cSave').onclick = async () => {
+#|      const r = await api('p/cat', { id: c.id || 0, name: $('#cName').value, game: $('#cGame').value, category: $('#cCat').value, rarity: $('#cRar').value, value: $('#cVal').value, desc_uk: $('#cDu').value, desc_ru: $('#cDr').value, sort: $('#cSort').value, active: $('#cAct').checked ? 1 : 0, photo });
+#|      if (!r.ok) return toast('Вкажи назву (мін. 2 символи)'); toast('Збережено ✅'); close(); items();
+#|    };
+#|    if (isNew) return;
+#|    $('#cShop').onclick = () => shopOpen(c.id);
+#|    const give = async self => {
+#|      const n = +$('#cN').value || 1, f = readFlags($('#cFl'));
+#|      if (self) { const r = await api('p/do', { a: 'give_pet', self: 1, cat: c.id, n, ...f }); toast(r.ok ? `✅ ${n}× ${c.name} у твоєму інвентарі` : 'Помилка — спершу відкрий бота (/start)'); }
+#|    };
+#|    $('#cSelf').onclick = () => give(true);
+#|    let tp = null;
+#|    $('#cTo').onclick = () => {
+#|      const b = $('#cToBox'); if (b.dataset.on) return; b.dataset.on = 1;
+#|      b.innerHTML = `<div id="cTp"></div><button class="ap-btn solid wide" id="cToGo">🎁 Видати</button>`; tp = targetPicker($('#cTp')); tp.focus();
+#|      $('#cToGo').onclick = async () => {
+#|        const u = tp.get(); if (!u) return toast('Обери гравця зі списку');
+#|        const n = +$('#cN').value || 1; if (!await ask(`Видати ${n}× ${c.name} гравцю ${u.name}?`)) return;
+#|        const r = await api('p/do', { a: 'give_pet', uid: u.id, cat: c.id, n, ...readFlags($('#cFl')) }); toast(r.ok ? `✅ Видано → ${u.name}` : 'Помилка');
+#|      };
+#|    };
+#|    $('#cDel').onclick = async () => { if (!await ask('Видалити предмет? Якщо він є у гравців — його лише сховають.')) return; const r = await api('p/cat/del', { id: c.id }); close(); toast(r.res === 'hidden' ? 'Сховано (є у гравців)' : 'Видалено'); items(); };
+#|  }
+#|
+#|  // 🛒 пет з каталогу → товар у магазині (лише ціна й наявність)
+#|  const VAR = [['normal', 'Звичайний'], ['neon', 'Neon'], ['mega', 'Mega Neon']];
+#|  function shopOpen(cid) {
+#|    const c = CATL.find(x => x.id === cid); if (!c) return;
+#|    const links = c.shop || [];
+#|    const label = s => `${(VAR.find(v => v[0] === s.variant) || VAR[0])[1]}${s.fly ? ' · F' : ''}${s.ride ? ' · R' : ''}`;
+#|    sheet(`<div class="ap-uh">${th(c, 'lg')}<div><h2>${esc(c.name)}</h2><div class="ap-muted">Фото й опис підтягуються з предмета. Тут лише ціна й наявність.</div></div></div>
+#|      ${links.length ? `<h3 class="ap-h">У магазині зараз</h3>${links.map(s => `<div class="ai-link ${s.active ? '' : 'off'}" data-p="${s.id}"><div class="nm">${label(s)}<small>продано ${s.sold}${s.hot ? ' · 🔥' : ''}</small></div><input type="number" step="any" inputmode="decimal" data-k="price" value="${s.price}" aria-label="ціна"><input type="number" inputmode="numeric" data-k="stock" value="${s.stock}" aria-label="наявність"><button class="ap-mini ok" data-save="${s.id}">💾</button></div>`).join('')}<div class="ap-muted">Ліве поле — ціна ₴, праве — наявність (шт). 0 шт = «немає в наявності».</div>
+#|      <div class="ap-chips" id="lkAct">${links.map(s => `<button data-tog="${s.id}">${s.active ? '👁 Сховати' : '👁 Показати'} ${label(s)}</button><button data-rm="${s.id}">🗑 ${label(s)}</button>`).join('')}</div>` : ''}
+#|      <h3 class="ap-h">➕ Нова позиція в магазин</h3>
+#|      <div class="ap-two"><label class="ap-in"><span>Версія</span><select class="select" id="sVar">${VAR.map(([k, n]) => `<option value="${k}">${n}</option>`).join('')}</select></label><div class="ap-in"><span>Fly / Ride</span><div class="ai-fl" style="color:inherit"><label><input type="checkbox" id="sFly"><span style="background:#8883;color:inherit">F</span></label><label><input type="checkbox" id="sRide"><span style="background:#8883;color:inherit">R</span></label></div></div></div>
+#|      <div class="ap-two"><label class="ap-in"><span>Ціна (₴)</span><input class="input" id="sPrice" type="number" step="any" inputmode="decimal" value="${c.value || ''}"></label><label class="ap-in"><span>Наявність (шт)</span><input class="input" id="sStock" type="number" inputmode="numeric" value="1"></label></div>
+#|      <div class="ap-two"><label class="ap-in"><span>Стара ціна (необов'язково)</span><input class="input" id="sOld" type="number" step="any" inputmode="decimal"></label><label class="ap-sw" style="border:0;align-self:end"><span>🔥 Гарячий</span><input type="checkbox" id="sHot"></label></div>
+#|      <button class="ap-btn solid wide" id="sAdd">🛒 Додати в магазин</button>`);
+#|    const save = async (pid, extra = {}) => {
+#|      const s = links.find(x => x.id === pid), row = $(`.ai-link[data-p="${pid}"]`);
+#|      const price = row ? $('[data-k=price]', row).value : s.price, stock = row ? $('[data-k=stock]', row).value : s.stock;
+#|      return api('p/shop', { cat_id: cid, product_id: pid, variant: s.variant, fly: s.fly, ride: s.ride, hot: s.hot, active: s.active, old_price: s.old_price, price, stock, ...extra });
+#|    };
+#|    $$('[data-save]').forEach(b => b.onclick = async () => { const r = await save(+b.dataset.save); toast(r.ok ? 'Збережено ✅' : 'Вкажи ціну > 0'); if (r.ok) { await items(); } });
+#|    $$('[data-tog]').forEach(b => b.onclick = async () => { const s = links.find(x => x.id === +b.dataset.tog); const r = await save(s.id, { active: s.active ? 0 : 1 }); toast(r.ok ? 'Готово ✅' : 'Помилка'); await items(); shopOpen(cid); });
+#|    $$('[data-rm]').forEach(b => b.onclick = async () => { if (!await ask('Прибрати цю позицію з магазину?')) return; await api('product/delete', { id: +b.dataset.rm }); toast('Прибрано'); await items(); shopOpen(cid); });
+#|    $('#sAdd').onclick = async () => {
+#|      const r = await api('p/shop', { cat_id: cid, variant: $('#sVar').value, fly: $('#sFly').checked ? 1 : 0, ride: $('#sRide').checked ? 1 : 0, price: $('#sPrice').value, old_price: $('#sOld').value, stock: $('#sStock').value, hot: $('#sHot').checked ? 1 : 0, active: 1 });
+#|      if (!r.ok) return toast(r.error === 'price' ? 'Вкажи ціну більше 0' : 'Помилка'); toast('🛒 Додано в магазин ✅'); await items(); shopOpen(cid);
+#|    };
+#|  }
+#|
+#|  // ───────── 🎒 МІЙ ІНВЕНТАР (тест) ─────────
+#|  let MYSEL = null;
+#|  async function myInv() {
+#|    await loadCat();
+#|    const d = await api('p/user/0'); const its = (d && d.items) || [];
+#|    const sum = its.reduce((a, i) => a + (+i.value || 0), 0);
+#|    main.innerHTML = `<div class="ai-hero"><h2>🎒 Мій інвентар</h2><p>Тут ти швидко додаєш собі будь-якого пета, щоб потестити маркет, батли й інвентар як гравець. Вибрав → «Додати» → пет одразу в інвентарі.</p><div class="row"><b>🐾 ${its.length}</b><b>💎 ${fmt(sum)} ₴</b></div></div>
+#|      <div id="miPick"></div>
+#|      <div class="ai-bar" id="miBar"><div class="pk" id="miPk">Обери предмет ↑</div><input type="number" id="miN" min="1" max="50" value="1" aria-label="к-сть">${flagsHTML()}<button class="ap-btn solid" id="miAdd" disabled>➕ Додати</button></div>
+#|      <h3 class="ap-h">Мій інвентар (${its.length})</h3>
+#|      <div class="ai-grid">${its.map(i => `<div class="ai-tile" style="--rc:${RC[i.rarity]}"><span class="rr">${esc(rn(i.rarity))}</span><div class="th">${i.photo ? `<img loading="lazy" alt="" src="${esc(i.photo)}">` : '🐾'}</div><b>${esc(i.name)}</b><span>${fmt(i.value)} ₴${i.status !== 'owned' ? ' · ' + i.status : ''}</span><button class="ai-del" data-take="${i.id}" aria-label="забрати">🗑</button></div>`).join('') || '<div class="empty">Порожньо — додай собі першого пета 🐾</div>'}</div>`;
+#|    MYSEL = null;
+#|    petPicker($('#miPick'), c => { MYSEL = c; $('#miPk').textContent = `✔ ${c.name}`; $('#miAdd').disabled = false; });
+#|    $('#miAdd').onclick = async () => {
+#|      if (!MYSEL) return; const b = $('#miAdd'); b.disabled = true;
+#|      const r = await api('p/do', { a: 'give_pet', self: 1, cat: MYSEL.id, n: +$('#miN').value || 1, ...readFlags($('#miBar')) });
+#|      if (r.ok) { toast(`✅ ${MYSEL.name} → у твоєму інвентарі`); await myInv(); } else { toast('Помилка — спершу відкрий бота (/start)'); b.disabled = false; }
+#|    };
+#|    $$('[data-take]').forEach(b => b.onclick = async e => { e.stopPropagation(); const r = await api('p/do', { a: 'take_item', item: +b.dataset.take }); toast(r.ok ? 'Прибрано' : 'Помилка'); myInv(); });
+#|  }
+#|
+#|  // ───────── 💸 ВИДАТИ: гроші / пети за @юзером, ніком, ID або карткою ─────────
+#|  let GM_MODE = 'money';
+#|  function give() {
+#|    main.innerHTML = `<div class="ai-hero"><h2>💸 Видати гравцю</h2><p>Знайди гравця за <b>@юзером</b>, ніком Roblox, Telegram ID або номером картки — і закинь гроші чи видай пета.</p></div>
+#|      <div class="ap-card"><div id="gTp"></div>
+#|        <div class="ap-seg" style="margin-top:12px">${[['money', '💳 Гроші'], ['pet', '🐾 Пет']].map(([k, n]) => `<button data-m="${k}" class="${GM_MODE === k ? 'on' : ''}">${n}</button>`).join('')}</div><div id="gBody"></div></div>`;
+#|    const tp = targetPicker($('#gTp'));
+#|    const body = async () => {
+#|      const b = $('#gBody'); $$('[data-m]').forEach(x => x.classList.toggle('on', x.dataset.m === GM_MODE));
+#|      if (GM_MODE === 'money') {
+#|        b.innerHTML = `<label class="ap-in"><span>Сума (₴, мінус = забрати)</span><input class="input" id="gAmt" type="number" step="any" inputmode="decimal"></label>
+#|          <div class="ap-chips">${[50, 100, 200, 500, 1000, 2000].map(v => `<button data-q="${v}">+${v}</button>`).join('')}</div><label class="ap-in"><span>Нотатка</span><input class="input" id="gNote" maxlength="80" placeholder="напр. оплата Monobank"></label>
+#|          <button class="ap-btn solid wide" id="gGo">💸 Зарахувати</button>`;
+#|        $$('[data-q]', b).forEach(x => x.onclick = () => { $('#gAmt').value = x.dataset.q; });
+#|        $('#gGo').onclick = async () => {
+#|          const u = tp.get(), a = parseFloat($('#gAmt').value); if (!u) return toast('Спершу обери гравця'); if (!a) return toast('Введи суму');
+#|          if (!await ask(`${a > 0 ? 'Зарахувати' : 'Списати'} ${fmt(Math.abs(a))} ₴ → ${u.name}?`)) return;
+#|          const r = await api('p/do', { a: 'money', uid: u.id, amount: a, note: $('#gNote').value || 'поповнення адміном' });
+#|          toast(r.ok ? `✅ ${fmt(a)} ₴ → ${r.name}` : 'Помилка'); if (r.ok) $('#gAmt').value = '';
+#|        };
+#|      } else {
+#|        if (!CATL.length) await loadCat(); let sel = null;
+#|        b.innerHTML = `<div id="gPick"></div><div class="ai-bar"><div class="pk" id="gPk">Обери пета ↑</div><input type="number" id="gN" min="1" max="50" value="1" aria-label="к-сть">${flagsHTML()}<button class="ap-btn solid" id="gGo" disabled>🎁 Видати</button></div>`;
+#|        petPicker($('#gPick'), c => { sel = c; $('#gPk').textContent = `✔ ${c.name}`; $('#gGo').disabled = false; });
+#|        $('#gGo').onclick = async () => {
+#|          const u = tp.get(); if (!u) return toast('Спершу обери гравця'); if (!sel) return;
+#|          const n = +$('#gN').value || 1; if (!await ask(`Видати ${n}× ${sel.name} → ${u.name}?`)) return;
+#|          const r = await api('p/do', { a: 'give_pet', uid: u.id, cat: sel.id, n, ...readFlags($('.ai-bar', b)) }); toast(r.ok ? `✅ ${sel.name} → ${u.name}` : 'Помилка');
+#|        };
+#|      }
+#|    };
+#|    $$('[data-m]').forEach(x => x.onclick = () => { GM_MODE = x.dataset.m; body(); });
+#|    body();
+#|  }
+#|
+#|  // ───────── 📥 ВВІД ПЕТІВ (заявки гравців) ─────────
+#|  async function deposits() {
+#|    const r = await api('p/list?k=dep'); const l = r.items || [];
+#|    main.innerHTML = `<div class="ai-hero"><h2>📥 Ввід петів</h2><p>Гравець хоче покласти свого пета в інвентар. Прийми пета в Adopt Me → натисни «Додати» — і пет зʼявиться в його інвентарі.</p></div>
+#|      ${l.map(d => `<div class="ai-dep"><div class="ap-th" style="--rc:${RC[d.rarity] || '#999'}">${d.photo ? `<img alt="" src="${esc(d.photo)}">` : '🐾'}</div><div class="mid"><b>#${d.id} · ${esc(d.name)}</b><span class="tags">${[['mega', 'M'], ['neon', 'N'], ['fly', 'F'], ['ride', 'R']].filter(([k]) => d[k]).map(([, t]) => `<i>${t}</i>`).join('')}</span>
+#|        <div>@${esc(d.uname || d.user_id)} · 🎮 <b>${esc(d.nick)}</b></div><div class="ap-muted">${dt(d.created)}</div></div>
+#|        <div style="display:flex;flex-direction:column;gap:6px"><button class="ap-mini ok" data-ok="${d.id}">✅</button><button class="ap-mini danger" data-no="${d.id}">✖</button></div></div>`).join('') || '<div class="empty">Заявок немає 🎉</div>'}`;
+#|    $$('[data-ok]').forEach(b => b.onclick = async () => { const x = await api('p/do', { a: 'dep', id: +b.dataset.ok, act: 'ok' }); toast(x.ok ? 'Додано в інвентар ✅' : 'Вже оброблено'); deposits(); });
+#|    $$('[data-no]').forEach(b => b.onclick = async () => { if (!await ask('Відхилити заявку?')) return; await api('p/do', { a: 'dep', id: +b.dataset.no, act: 'no' }); toast('Відхилено'); deposits(); });
+#|  }
+#|
+#|  window.AdmItems = { items, myInv, give, deposits };
+#|})();
+#|@@END
+#|@@FILE shopbot/webapp/arena3.css
+#|/* Арена 3.0: більше руху — аврора в героя, живі іконки ігор, блиск, поява зі стагером, красивий екран Краш */
+#|.tma .ax-hero { background-size: 200% 200%; animation: axAur 12s ease-in-out infinite; }
+#|@keyframes axAur { 0%, 100% { background-position: 0% 50%; } 50% { background-position: 100% 50%; } }
+#|.tma .ax-hero::before { content: ""; position: absolute; inset: -30%; z-index: 0; opacity: .35; pointer-events: none; background: conic-gradient(from 0deg, transparent, #fff3, transparent 30%, #ffd60a33, transparent 60%); animation: axSpin 14s linear infinite; }
+#|.tma .ax-hero > * { position: relative; z-index: 1; }
+#|@keyframes axSpin { to { transform: rotate(360deg); } }
+#|.tma .ax-t { animation: axIn .55s calc(var(--i, 0) * 50ms) var(--spring, cubic-bezier(.2, 1.2, .3, 1)) both; transition: transform .25s var(--spring, ease), box-shadow .3s; }
+#|.tma .ax-t:hover { transform: translateY(-3px); box-shadow: 0 16px 28px -14px var(--c); }
+#|.tma .ax-t .ax-gl { position: absolute; width: 90px; height: 90px; right: -26px; top: -26px; border-radius: 50%; background: radial-gradient(circle, var(--c), transparent 70%); opacity: .35; animation: axBreath 3.4s ease-in-out infinite; pointer-events: none; }
+#|.tma .ax-t::after { animation: axShine 5s calc(var(--i, 0) * .35s) ease-in-out infinite; }
+#|@keyframes axShine { 0%, 60% { transform: translateX(-130%); } 100% { transform: translateX(130%); } }
+#|@keyframes axIn { from { opacity: 0; transform: translateY(22px) scale(.88); } to { opacity: 1; } }
+#|@keyframes axBreath { 0%, 100% { transform: scale(.85); opacity: .25; } 50% { transform: scale(1.15); opacity: .5; } }
+#|.tma .ax-orb { position: relative; box-shadow: 0 8px 18px -6px var(--c), inset 0 2px 0 rgba(255, 255, 255, .45); }
+#|.tma .ax-orb span { display: inline-block; }
+#|/* жива іконка під кожну гру */
+#|.ax-a-crash span, .ax-fc em.ax-a-crash { animation: axRocket 2.4s ease-in-out infinite; }
+#|.ax-a-flip span { animation: axFlip 3s ease-in-out infinite; }
+#|.ax-a-mines span, .ax-a-chests span { animation: axWob 2.6s ease-in-out infinite; }
+#|.ax-a-slots span { animation: axSpinY 3.2s ease-in-out infinite; }
+#|.ax-a-plinko span, .ax-a-hilo span, .ax-a-jackpot span, .ax-a-memory span { animation: axBounce 2.2s ease-in-out infinite; }
+#|.ax-a-duel span, .ax-a-upg span, .ax-a-tap span { animation: axPulse 1.4s ease-in-out infinite; }
+#|.ax-a-zoo span, .ax-a-pass span, .ax-a-lb span, .ax-a-gift span, .ax-a-raffle span, .ax-a-trivia span, .ax-a-cos span, .ax-a-stats span { animation: axBob 3s ease-in-out infinite; }
+#|@keyframes axRocket { 0%, 100% { transform: translate(0, 0) rotate(0); } 50% { transform: translate(3px, -5px) rotate(6deg); } }
+#|@keyframes axFlip { 0%, 100% { transform: rotateY(0); } 50% { transform: rotateY(360deg); } }
+#|@keyframes axWob { 0%, 100% { transform: rotate(-8deg); } 50% { transform: rotate(8deg); } }
+#|@keyframes axSpinY { 0%, 70%, 100% { transform: scale(1); } 80% { transform: scale(1.25) rotate(12deg); } 90% { transform: scale(1.1) rotate(-12deg); } }
+#|@keyframes axBounce { 0%, 100% { transform: translateY(0); } 40% { transform: translateY(-5px); } 60% { transform: translateY(1px); } }
+#|@keyframes axPulse { 0%, 100% { transform: scale(1); } 50% { transform: scale(1.18); } }
+#|@keyframes axBob { 0%, 100% { transform: translateY(0) rotate(-3deg); } 50% { transform: translateY(-4px) rotate(3deg); } }
+#|/* гарячі картки */
+#|.tma .ax-fc { transition: transform .25s var(--spring, ease); }
+#|.tma .ax-fc em { animation: axBob 3.4s ease-in-out infinite; }
+#|.tma .ax-fc em.ax-a-crash { animation: axRocketBig 2.6s ease-in-out infinite; }
+#|@keyframes axRocketBig { 0%, 100% { transform: rotate(-12deg) translate(0, 0); } 50% { transform: rotate(-4deg) translate(6px, -10px); } }
+#|.tma .ax-fc .ax-fs { position: absolute; inset: 0; pointer-events: none; opacity: .7; background-image: radial-gradient(1.5px 1.5px at 20% 30%, #fff, transparent), radial-gradient(1.5px 1.5px at 60% 18%, #fff, transparent), radial-gradient(1px 1px at 82% 55%, #fff, transparent), radial-gradient(1.5px 1.5px at 40% 78%, #fff, transparent), radial-gradient(1px 1px at 12% 70%, #fff, transparent); animation: axTw 3s ease-in-out infinite; }
+#|@keyframes axTw { 0%, 100% { opacity: .35; } 50% { opacity: .9; } }
+#|.tma .ax-fc u { animation: axPulse 2s ease-in-out infinite; }
+#|.tma .ax-sec { animation: axIn .5s both; }
+#|/* екран Краш */
+#|.cr-stage { position: relative; border-radius: 22px; overflow: hidden; box-shadow: 0 20px 44px -20px #000, 0 0 0 1px rgba(255, 255, 255, .12); }
+#|.cr-stage .ar-canvas { border: 0; border-radius: 0; background: #0a0620; }
+#|.cr-stage .ar-mult { position: absolute; left: 0; right: 0; top: 10px; margin: 0; font-size: 46px; letter-spacing: -1px; pointer-events: none; color: hsl(calc(50 - var(--hot, 0) * 50), 100%, 62%); text-shadow: 0 0 22px hsla(calc(40 - var(--hot, 0) * 40), 100%, 55%, .85), 0 3px 0 rgba(0, 0, 0, .45); }
+#|.cr-stage .ar-mult.crashed { color: #ff4d4d; text-shadow: 0 0 26px rgba(255, 60, 60, .9), 0 3px 0 rgba(0, 0, 0, .5); }
+#|@media (prefers-reduced-motion: reduce) { .tma .ax-t, .tma .ax-t *, .tma .ax-fc *, .tma .ax-hero, .tma .ax-hero::before { animation: none !important; } }
+#|body.tma.lite .ax-hero::before, body.tma.lite .ax-gl { display: none; }
+#|@@END
+#|@@FILE shopbot/webapp/crash_fx.js
+#|/* CrashFX — анімований канвас для гри «Краш»: векторна ракета з полум'ям, зорі з паралаксом, шлейф, планета, вибух, виліт при виграші.
+#|   Використання (arcade.js): CrashFX.mount(canvas); CrashFX.set(canvas, 'idle'|'fly'|'boom'|'win', multiplier). Сам крутить rAF, сам зупиняється, коли canvas зникає з DOM. */
+#|(() => {
+#|  'use strict';
+#|  const W = 640, H = 360, MAP = new WeakMap();
+#|  const rnd = (a, b) => a + Math.random() * (b - a), clamp = (v, a, b) => Math.max(a, Math.min(b, v)), lerp = (a, b, t) => a + (b - a) * t;
+#|  const lite = () => document.body.classList.contains('lite') || !!(window.RK && window.RK.reduceMotion && window.RK.reduceMotion());
+#|  const DEG = Math.PI / 180;
+#|
+#|  function make(c) {
+#|    const dpr = Math.min(2, window.devicePixelRatio || 1);
+#|    c.width = Math.round(W * dpr); c.height = Math.round(H * dpr);
+#|    const g = c.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0);
+#|    const S = { c, g, mode: 'idle', m: 1, vm: 1, t: 0, last: performance.now(), stars: [], parts: [], trail: [], rings: [], shake: 0, flash: 0, modeT: 0, off: 0, lite: lite(), raf: 0, scroll: 0 };
+#|    const n = S.lite ? 34 : 84;
+#|    for (let i = 0; i < n; i++) S.stars.push({ x: rnd(0, W), y: rnd(0, H), z: rnd(.15, 1), tw: rnd(0, 6.3), s: rnd(.6, 1.9) });
+#|    return S;
+#|  }
+#|
+#|  // позиція ракети на екрані за множником: спочатку злітає з майданчика, далі «висить» у кадрі, а світ біжить повз
+#|  function place(S, m) {
+#|    const f = clamp(Math.log(Math.max(1, m)) / Math.log(3.2), 0, 1), e = 1 - Math.pow(1 - f, 2.2);
+#|    const x = 74 + e * W * .58, y = H - 66 - e * H * .56;
+#|    const ang = (-90 + 46 * clamp(f * 4, 0, 1) * (2 - clamp(f * 4, 0, 1))) * DEG;
+#|    return { x, y, f, ang };
+#|  }
+#|
+#|  // ───────────── частинки ─────────────
+#|  function emit(S, o) { if (S.parts.length < (S.lite ? 140 : 380)) S.parts.push(Object.assign({ life: 0, max: 1, size: 3, vx: 0, vy: 0, g: 0, type: 'fire', rot: 0, vr: 0, col: '#fff', grow: 0 }, o)); }
+#|  function flame(S, x, y, ang, k) {
+#|    const bx = -Math.cos(ang), by = -Math.sin(ang);
+#|    for (let i = 0; i < k; i++) {
+#|      const sp = rnd(70, 190), sd = rnd(-.35, .35), a2 = Math.atan2(by, bx) + sd;
+#|      emit(S, { type: 'fire', x: x + bx * 22 + rnd(-3, 3), y: y + by * 22 + rnd(-3, 3), vx: Math.cos(a2) * sp, vy: Math.sin(a2) * sp, max: rnd(.25, .55), size: rnd(3, 6.5), col: Math.random() < .5 ? '#ffb020' : '#ff6a1a', grow: -4 });
+#|      if (Math.random() < .5) emit(S, { type: 'smoke', x: x + bx * 28, y: y + by * 28, vx: Math.cos(a2) * sp * .35, vy: Math.sin(a2) * sp * .35 - 6, max: rnd(.7, 1.4), size: rnd(4, 8), grow: 14, col: '#c9c3e6' });
+#|    }
+#|  }
+#|  function explode(S, x, y) {
+#|    S.shake = 16; S.flash = 1; S.rings.push({ x, y, r: 6, max: 170, life: 0, dur: .7, col: '#ffd166' }, { x, y, r: 2, max: 100, life: 0, dur: .5, col: '#ff6a1a' });
+#|    const f = S.lite ? .5 : 1;
+#|    for (let i = 0; i < 70 * f; i++) { const a = rnd(0, 6.283), sp = rnd(40, 300); emit(S, { type: 'fire', x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, max: rnd(.45, 1.15), size: rnd(4, 10), col: ['#ffd166', '#ff9f1c', '#ff4d2e', '#fff3c4'][i % 4], grow: -5 }); }
+#|    for (let i = 0; i < 28 * f; i++) { const a = rnd(0, 6.283), sp = rnd(20, 110); emit(S, { type: 'smoke', x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 10, max: rnd(1.2, 2.4), size: rnd(10, 20), grow: 22, col: '#8f86b4' }); }
+#|    for (let i = 0; i < 22 * f; i++) { const a = rnd(0, 6.283), sp = rnd(90, 320); emit(S, { type: 'debris', x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 60, g: 380, max: rnd(.9, 1.7), size: rnd(3, 7), col: ['#f1f1f6', '#ef4444', '#9ca3af', '#fb923c'][i % 4], rot: rnd(0, 6), vr: rnd(-12, 12) }); }
+#|    for (let i = 0; i < 30 * f; i++) { const a = rnd(0, 6.283), sp = rnd(150, 420); emit(S, { type: 'spark', x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, g: 200, max: rnd(.35, .9), size: rnd(1.2, 2.6), col: '#fff0a8' }); }
+#|  }
+#|  function confetti(S, x, y) {
+#|    const f = S.lite ? .5 : 1;
+#|    for (let i = 0; i < 46 * f; i++) { const a = rnd(-Math.PI, 0), sp = rnd(120, 360); emit(S, { type: 'conf', x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, g: 340, max: rnd(1.1, 2), size: rnd(3, 6), col: ['#ffd60a', '#ff4d8d', '#4ade80', '#38bdf8', '#c084fc', '#fff'][i % 6], rot: rnd(0, 6), vr: rnd(-10, 10) }); }
+#|    for (let i = 0; i < 16 * f; i++) { const a = rnd(0, 6.283), sp = rnd(60, 200); emit(S, { type: 'spark', x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, max: rnd(.5, 1), size: rnd(1.5, 3), col: '#ffe27a' }); }
+#|  }
+#|
+#|  // ───────────── логіка кадру ─────────────
+#|  function step(S, dt) {
+#|    S.vm += (S.m - S.vm) * Math.min(1, dt * 10); if (Math.abs(S.m - S.vm) < .0005) S.vm = S.m;
+#|    const fly = S.mode === 'fly', win = S.mode === 'win', boom = S.mode === 'boom';
+#|    const P = place(S, S.vm);
+#|    const sp = boom ? 7 : win ? 260 + S.off * .6 : fly ? 46 + 34 * Math.min(S.vm, 12) : 8;
+#|    const dirx = Math.cos(P.ang), diry = Math.sin(P.ang);
+#|    S.vx = -dirx * sp * (fly || win ? 1 : .15); S.vy = -diry * sp * (fly || win ? 1 : .15); S.sp = sp;
+#|    S.stars.forEach(s => { s.x += S.vx * s.z * dt + (fly || win ? 0 : -3 * s.z * dt); s.y += S.vy * s.z * dt; s.tw += dt * (2 + s.z * 3); if (s.x < -4) s.x += W + 8; if (s.x > W + 4) s.x -= W + 8; if (s.y > H + 4) s.y -= H + 8; if (s.y < -4) s.y += H + 8; });
+#|    if (fly || win) {
+#|      S.trail.forEach(p => { p.x += S.vx * dt * .6; p.y += S.vy * dt * .6; p.a -= dt * (win ? 1.4 : .9); });
+#|      S.trail = S.trail.filter(p => p.a > 0 && p.x > -20 && p.y < H + 20);
+#|      let rx = P.x, ry = P.y; if (win) { S.off += (190 + S.off * 1.8) * dt; rx += dirx * S.off; ry += diry * S.off; }
+#|      S.trail.push({ x: rx - dirx * 20, y: ry - diry * 20, a: 1, w: 1 }); if (S.trail.length > 70) S.trail.shift();
+#|      S.rx = rx; S.ry = ry;
+#|      flame(S, rx, ry, P.ang, win ? 4 : 2);
+#|      if (win && Math.random() < .5) emit(S, { type: 'spark', x: rx, y: ry, vx: rnd(-60, 60) - dirx * 120, vy: rnd(-60, 60) - diry * 120, max: rnd(.4, .9), size: rnd(1.5, 3), col: '#ffe27a' });
+#|    } else if (S.mode === 'idle') {
+#|      S.rx = P.x; S.ry = P.y + Math.sin(S.t * 2) * 2; flame(S, S.rx, S.ry, P.ang, Math.random() < .5 ? 1 : 0);
+#|    }
+#|    for (let i = S.parts.length - 1; i >= 0; i--) {
+#|      const p = S.parts[i]; p.life += dt; if (p.life >= p.max) { S.parts.splice(i, 1); continue; }
+#|      p.vy += p.g * dt; p.x += (p.vx + ((fly || win) && p.type !== 'conf' && p.type !== 'debris' ? S.vx * .5 : 0)) * dt; p.y += (p.vy + ((fly || win) && p.type !== 'conf' && p.type !== 'debris' ? S.vy * .5 : 0)) * dt;
+#|      p.rot += p.vr * dt; p.size = Math.max(.1, p.size + p.grow * dt);
+#|      if (p.type === 'smoke') { p.vx *= .98; p.vy *= .98; }
+#|    }
+#|    for (let i = S.rings.length - 1; i >= 0; i--) { const r = S.rings[i]; r.life += dt; if (r.life >= r.dur) S.rings.splice(i, 1); }
+#|    S.shake = Math.max(0, S.shake - dt * 30); S.flash = Math.max(0, S.flash - dt * 2.4); S.modeT += dt;
+#|    S.P = P;
+#|  }
+#|
+#|  // ───────────── малювання ─────────────
+#|  function sky(S, g) {
+#|    const bg = g.createLinearGradient(0, 0, 0, H); bg.addColorStop(0, '#0a0620'); bg.addColorStop(.6, '#1b0f3f'); bg.addColorStop(1, '#2d1558');
+#|    g.fillStyle = bg; g.fillRect(-20, -20, W + 40, H + 40);
+#|    if (!S.lite) {
+#|      const t = S.t * .25;
+#|      [[.2 + Math.sin(t) * .06, .3, 220, 'rgba(124,58,237,.34)'], [.8 + Math.cos(t * .8) * .05, .55, 200, 'rgba(34,211,238,.18)'], [.55, .1 + Math.sin(t * 1.2) * .05, 170, 'rgba(244,114,182,.2)']].forEach(([x, y, r, c]) => {
+#|        const n = g.createRadialGradient(x * W, y * H, 0, x * W, y * H, r); n.addColorStop(0, c); n.addColorStop(1, 'rgba(0,0,0,0)'); g.fillStyle = n; g.fillRect(0, 0, W, H);
+#|      });
+#|    }
+#|  }
+#|  function stars(S, g) {
+#|    const streak = S.mode === 'fly' || S.mode === 'win' ? clamp(S.sp / 400, 0, .55) : 0;
+#|    S.stars.forEach(s => {
+#|      const a = (.35 + .65 * Math.abs(Math.sin(s.tw))) * (.4 + s.z * .6); g.globalAlpha = a; g.fillStyle = '#fff';
+#|      if (streak > .04) { g.strokeStyle = '#fff'; g.lineWidth = s.s * .8; g.beginPath(); g.moveTo(s.x, s.y); g.lineTo(s.x - S.vx * s.z * streak * .25, s.y - S.vy * s.z * streak * .25); g.stroke(); }
+#|      else { g.beginPath(); g.arc(s.x, s.y, s.s * (.5 + s.z * .5), 0, 6.283); g.fill(); }
+#|    });
+#|    g.globalAlpha = 1;
+#|  }
+#|  function planet(S, g) {
+#|    const f = S.P ? S.P.f : 0, off = S.mode === 'idle' || S.mode === 'boom' && f < .2 ? 0 : (S.mode === 'fly' || S.mode === 'win' ? 70 + f * 420 + Math.max(0, S.vm - 3.2) * 30 : f * 300);
+#|    if (off > 400) return;
+#|    const cx = W * .12, cy = H + 230 + off, r = 300, p = g.createRadialGradient(cx + 40, cy - r + 60, 20, cx, cy, r);
+#|    p.addColorStop(0, '#6d4bd1'); p.addColorStop(.55, '#33206b'); p.addColorStop(1, '#120a2c');
+#|    g.fillStyle = p; g.beginPath(); g.arc(cx, cy, r, 0, 6.283); g.fill();
+#|    const rim = g.createRadialGradient(cx, cy, r - 14, cx, cy, r + 26); rim.addColorStop(0, 'rgba(167,139,250,0)'); rim.addColorStop(.55, 'rgba(167,139,250,.55)'); rim.addColorStop(1, 'rgba(167,139,250,0)');
+#|    g.fillStyle = rim; g.beginPath(); g.arc(cx, cy, r + 26, 0, 6.283); g.fill();
+#|    if (S.mode === 'idle' || (S.mode === 'fly' && f < .25)) { const gl = g.createRadialGradient(74, H - 36 + off, 0, 74, H - 36 + off, 70); gl.addColorStop(0, 'rgba(255,190,90,.45)'); gl.addColorStop(1, 'rgba(255,190,90,0)'); g.fillStyle = gl; g.fillRect(0, H - 120 + off, 180, 140); }
+#|  }
+#|  function trail(S, g) {
+#|    if (S.trail.length < 3) return; g.save(); g.globalCompositeOperation = 'lighter'; g.lineCap = 'round'; g.lineJoin = 'round';
+#|    for (let pass = 0; pass < 2; pass++) {
+#|      for (let i = 1; i < S.trail.length; i++) {
+#|        const a = S.trail[i - 1], b = S.trail[i], k = i / S.trail.length, al = Math.min(a.a, b.a) * k;
+#|        g.strokeStyle = pass ? `rgba(255,244,200,${al * .9})` : `rgba(255,140,40,${al * .5})`; g.lineWidth = (pass ? 2.2 : 9) * (.25 + k * .75);
+#|        g.beginPath(); g.moveTo(a.x, a.y); g.lineTo(b.x, b.y); g.stroke();
+#|      }
+#|    }
+#|    g.restore();
+#|  }
+#|  function parts(S, g) {
+#|    S.parts.forEach(p => {
+#|      const k = p.life / p.max, a = 1 - k;
+#|      if (p.type === 'fire' || p.type === 'spark') { g.globalCompositeOperation = 'lighter'; g.globalAlpha = a * (p.type === 'spark' ? 1 : .85); g.fillStyle = p.col; g.beginPath(); g.arc(p.x, p.y, p.size * (p.type === 'fire' ? (1 - k * .5) : 1), 0, 6.283); g.fill(); g.globalCompositeOperation = 'source-over'; }
+#|      else if (p.type === 'smoke') { g.globalAlpha = a * .32; g.fillStyle = p.col; g.beginPath(); g.arc(p.x, p.y, p.size, 0, 6.283); g.fill(); }
+#|      else { g.globalAlpha = Math.min(1, a * 2); g.save(); g.translate(p.x, p.y); g.rotate(p.rot); g.fillStyle = p.col; g.fillRect(-p.size, -p.size * .5, p.size * 2, p.size); g.restore(); }
+#|    });
+#|    g.globalAlpha = 1;
+#|    S.rings.forEach(r => { const k = r.life / r.dur; g.strokeStyle = r.col; g.globalAlpha = (1 - k) * .9; g.lineWidth = 5 * (1 - k) + 1; g.beginPath(); g.arc(r.x, r.y, lerp(r.r, r.max, 1 - Math.pow(1 - k, 2)), 0, 6.283); g.stroke(); });
+#|    g.globalAlpha = 1;
+#|  }
+#|
+#|  // сама ракета (локальні координати: ніс вгору, центр ≈ середина корпусу)
+#|  function rocket(g, S, x, y, ang, sc) {
+#|    g.save(); g.translate(x, y); g.rotate(ang + Math.PI / 2); g.scale(sc, sc);
+#|    const fl = (S.mode === 'fly' ? 1 : S.mode === 'win' ? 1.5 : .45) * (.85 + Math.random() * .3), len = 30 * fl + (S.mode === 'fly' ? Math.min(S.vm, 8) * 2.2 : 0);
+#|    g.save(); g.globalCompositeOperation = 'lighter';
+#|    [[len * 1.15, 9.5, 'rgba(255,90,20,.65)'], [len * .82, 6.5, 'rgba(255,170,40,.85)'], [len * .5, 3.8, 'rgba(255,245,200,.95)']].forEach(([L, w, c]) => { g.fillStyle = c; g.beginPath(); g.moveTo(-w, 28); g.quadraticCurveTo(0, 28 + L * 1.25, w, 28); g.quadraticCurveTo(0, 25, -w, 28); g.fill(); });
+#|    const gl = g.createRadialGradient(0, 32, 0, 0, 32, 34); gl.addColorStop(0, 'rgba(255,170,60,.55)'); gl.addColorStop(1, 'rgba(255,170,60,0)'); g.fillStyle = gl; g.fillRect(-36, 0, 72, 80); g.restore();
+#|    // стабілізатори
+#|    const fin = g.createLinearGradient(-22, 0, -8, 0); fin.addColorStop(0, '#b91c1c'); fin.addColorStop(1, '#ef4444');
+#|    [-1, 1].forEach(s => { g.save(); g.scale(s, 1); g.fillStyle = fin; g.beginPath(); g.moveTo(-8, 6); g.quadraticCurveTo(-18, 14, -22, 28); g.lineTo(-9, 22); g.closePath(); g.fill(); g.strokeStyle = 'rgba(255,255,255,.35)'; g.lineWidth = .8; g.stroke(); g.restore(); });
+#|    // сопло
+#|    g.fillStyle = '#374151'; g.beginPath(); g.moveTo(-6, 24); g.lineTo(6, 24); g.lineTo(8, 30); g.lineTo(-8, 30); g.closePath(); g.fill();
+#|    // корпус
+#|    const body = g.createLinearGradient(-11, 0, 11, 0); body.addColorStop(0, '#9aa3c0'); body.addColorStop(.35, '#ffffff'); body.addColorStop(.7, '#e6e9f5'); body.addColorStop(1, '#8b94b3');
+#|    g.fillStyle = body; g.beginPath(); g.moveTo(0, -32); g.bezierCurveTo(13, -16, 12, 8, 9.5, 25); g.lineTo(-9.5, 25); g.bezierCurveTo(-12, 8, -13, -16, 0, -32); g.closePath(); g.fill();
+#|    g.strokeStyle = 'rgba(30,20,70,.35)'; g.lineWidth = 1; g.stroke();
+#|    // ніс
+#|    const nose = g.createLinearGradient(-9, 0, 9, 0); nose.addColorStop(0, '#b91c1c'); nose.addColorStop(.4, '#ff5a5a'); nose.addColorStop(1, '#b91c1c');
+#|    g.fillStyle = nose; g.beginPath(); g.moveTo(0, -32); g.bezierCurveTo(8, -24, 10.5, -17, 11, -13); g.quadraticCurveTo(0, -9, -11, -13); g.bezierCurveTo(-10.5, -17, -8, -24, 0, -32); g.closePath(); g.fill();
+#|    // смуга
+#|    g.fillStyle = '#ef4444'; g.fillRect(-10.6, 13, 21.2, 4);
+#|    // ілюмінатор
+#|    g.fillStyle = '#2b3158'; g.beginPath(); g.arc(0, -2, 6.6, 0, 6.283); g.fill();
+#|    const gl2 = g.createRadialGradient(-1.8, -4, .5, 0, -2, 5.2); gl2.addColorStop(0, '#bff3ff'); gl2.addColorStop(.5, '#38bdf8'); gl2.addColorStop(1, '#1d4ed8');
+#|    g.fillStyle = gl2; g.beginPath(); g.arc(0, -2, 5.2, 0, 6.283); g.fill();
+#|    g.fillStyle = 'rgba(255,255,255,.75)'; g.beginPath(); g.ellipse(-1.9, -4.1, 1.7, 1, -.6, 0, 6.283); g.fill();
+#|    g.restore();
+#|  }
+#|
+#|  function draw(S) {
+#|    const g = S.g; g.save();
+#|    if (S.shake > 0) g.translate(rnd(-S.shake, S.shake) * .5, rnd(-S.shake, S.shake) * .5);
+#|    sky(S, g); planet(S, g); stars(S, g); trail(S, g);
+#|    if (S.mode !== 'boom' && S.rx != null && !(S.mode === 'win' && (S.rx > W + 60 || S.ry < -60))) rocket(g, S, S.rx, S.ry, S.P.ang, S.mode === 'idle' ? 1.05 : 1);
+#|    parts(S, g);
+#|    if (S.flash > 0) { g.fillStyle = `rgba(255,240,200,${S.flash * .75})`; g.fillRect(-20, -20, W + 40, H + 40); }
+#|    // легке віньєтування для глибини
+#|    const v = g.createRadialGradient(W / 2, H / 2, H * .35, W / 2, H / 2, W * .62); v.addColorStop(0, 'rgba(0,0,0,0)'); v.addColorStop(1, 'rgba(5,2,18,.55)'); g.fillStyle = v; g.fillRect(-20, -20, W + 40, H + 40);
+#|    g.restore();
+#|  }
+#|
+#|  function loop(S) {
+#|    if (!document.body.contains(S.c)) { MAP.delete(S.c); return; }
+#|    const now = performance.now(), dt = Math.min(.05, (now - S.last) / 1000); S.last = now; S.t += dt;
+#|    try { step(S, dt); draw(S); } catch (e) { console.warn('CrashFX', e); return; }
+#|    S.raf = requestAnimationFrame(() => loop(S));
+#|  }
+#|
+#|  window.CrashFX = {
+#|    mount(c) { if (!c || MAP.has(c)) return MAP.get(c); const S = make(c); MAP.set(c, S); S.P = place(S, 1); S.rx = S.P.x; S.ry = S.P.y; loop(S); return S; },
+#|    set(c, mode, m) {
+#|      const S = MAP.get(c) || this.mount(c); if (!S) return;
+#|      if (m != null && isFinite(m)) { S.m = Math.max(1, +m); if (mode !== 'fly' || S.mode !== 'fly') S.vm = S.m; }
+#|      if (mode === S.mode) return;
+#|      const prev = S.mode; S.mode = mode; S.modeT = 0;
+#|      if (mode === 'fly') { S.trail = []; S.off = 0; S.vm = S.m; if (prev === 'idle') { for (let i = 0; i < 26; i++) emit(S, { type: 'smoke', x: 74 + rnd(-18, 18), y: H - 40 + rnd(-4, 8), vx: rnd(-90, 90), vy: rnd(-40, 6), max: rnd(.8, 1.6), size: rnd(6, 12), grow: 18, col: '#d6d0f0' }); S.shake = 5; } }
+#|      if (mode === 'boom') { S.P = place(S, S.m); S.vm = S.m; S.rx = S.P.x; S.ry = S.P.y; S.trail = []; explode(S, S.rx, S.ry); }
+#|      if (mode === 'win') { S.P = place(S, S.m); S.vm = S.m; S.rx = S.P.x; S.ry = S.P.y; S.off = 0; confetti(S, S.rx, S.ry); }
+#|      if (mode === 'idle') { S.trail = []; S.parts = []; S.vm = S.m = 1; S.off = 0; }
+#|    },
+#|    setM(c, m) { const S = MAP.get(c); if (S && isFinite(m)) S.m = Math.max(1, +m); },
+#|  };
 #|})();
 #|@@END
