@@ -15,7 +15,7 @@ import shutil
 import sys
 from pathlib import Path
 
-VERSION = "2026-12-16.1"
+VERSION = "2026-12-16.2"
 ROOT = Path(__file__).resolve().parent
 APP = ROOT / "shopbot"
 P = "#|"
@@ -320,7 +320,12 @@ if __name__ == "__main__":
 #|    for k, (grp, uk, ru) in seed.TEXTS.items():
 #|        await _db.execute("INSERT OR IGNORE INTO texts(key,grp,uk,ru) VALUES(?,?,?,?)", (k, grp, uk, ru))
 #|    await _db.commit()
-#|    if not await fetchone("SELECT id FROM products LIMIT 1"):
+#|    # демо-товари додаються ОДИН раз (на пустій базі). Видалив — більше не повертаються після перезапуску.
+#|    seeded = await fetchone("SELECT value FROM settings WHERE key='demo_seeded'")
+#|    if not seeded:
+#|        await _db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('demo_seeded','1')")
+#|        await _db.commit()
+#|    if not seeded and not await fetchone("SELECT id FROM products LIMIT 1"):
 #|        for i, p in enumerate(seed.DEMO_PRODUCTS):
 #|            await _db.execute(
 #|                "INSERT INTO products(game,category,name,desc_uk,desc_ru,price,old_price,rarity,variant,fly,ride,stock,hot,sort,created)"
@@ -14865,18 +14870,28 @@ if __name__ == "__main__":
 #|    const r = await loadCat(); const all = CATL;
 #|    let l = all.filter(c => (!CF.game || c.game === CF.game) && (!CF.rar || c.rarity === CF.rar) && (!CF.q || c.name.toLowerCase().includes(CF.q.toLowerCase())));
 #|    const inShop = all.filter(c => (c.shop || []).some(s => s.active)).length;
-#|    main.innerHTML = `<div class="ai-hero"><h2>🧸 Предмети</h2><p>Додаєш кожного пета / годлі <b>один раз</b>: фото, опис, рідкість. Потім у магазин ставиш одним кліком — лише ціна й наявність. Клієнти й ти більше не вставляєте фото.</p><div class="row"><b>📦 ${all.length} предметів</b><b>🛒 ${inShop} у магазині</b></div></div>
+#|    main.innerHTML = `<div class="ai-hero"><h2>🧸 Предмети</h2><p>Додаєш кожного пета / годлі <b>один раз</b>: фото, опис, рідкість. Потім у магазин ставиш одним кліком — лише ціна й наявність. Клієнти й ти більше не вставляєте фото.</p><div class="row"><b>📦 ${all.length} предметів</b><b>🛒 ${inShop} у магазині</b><b id="iLeg" style="cursor:pointer">🧹 Старі товари</b></div></div>
 #|      <div class="ap-bar"><input class="input" id="iq" type="search" placeholder="🔎 Пошук" value="${esc(CF.q)}"><button class="ap-btn solid" id="iNew">➕ Новий</button><button class="ap-btn" id="iBulk" title="Завантажити багато фото одразу">📷</button><input type="file" id="iFiles" accept="image/*" multiple hidden></div>
 #|      <div class="ap-seg">${[['', '🌐 Усі'], ['adopt', '🐾 Adopt Me'], ['mm2', '🔪 MM2']].map(([k, n]) => `<button data-g="${k}" class="${CF.game === k ? 'on' : ''}">${n}</button>`).join('')}</div>
 #|      <div class="ai-rar">${RAR.map(x => `<button style="--rc:${RC[x]}" data-r="${x}" class="${CF.rar === x ? 'on' : ''}">${rn(x)}</button>`).join('')}</div>
 #|      <div class="ai-grid">${l.map(tileHTML).join('') || '<div class="empty">Нічого немає — натисни «➕ Новий» або «📷» щоб завантажити багато фото одразу</div>'}</div>`;
 #|    $('#iNew').onclick = () => itemEdit({});
+#|    $('#iLeg').onclick = legacy;
 #|    $('#iBulk').onclick = () => $('#iFiles').click();
 #|    $('#iFiles').onchange = bulk;
 #|    $$('[data-g]').forEach(b => b.onclick = () => { CF.game = b.dataset.g; items(); });
 #|    $$('[data-r]').forEach(b => b.onclick = () => { CF.rar = CF.rar === b.dataset.r ? '' : b.dataset.r; items(); });
 #|    $$('.ai-tile').forEach(b => b.onclick = () => itemEdit(CATL.find(c => c.id === +b.dataset.id)));
 #|    let tm; $('#iq').addEventListener('input', e => { CF.q = e.target.value; clearTimeout(tm); tm = setTimeout(() => { items().then(() => { const i = $('#iq'); if (i) { i.focus(); i.setSelectionRange(i.value.length, i.value.length); } }); }, 400); });
+#|  }
+#|  // старі/демо товари магазину, які не привʼязані до предмета каталогу (наприклад пети з емодзі без фото)
+#|  async function legacy() {
+#|    const r = await api('products?limit=500'); const l = (r.items || []).filter(p => !p.cat_id);
+#|    sheet(`<h2>🧹 Старі товари (${l.length})</h2><div class="ap-muted">Це товари, створені не з каталогу (демо або вручну). Видали непотрібні — вони зникнуть з магазину. Нові додавай через «🧸 Предмети → 🛒 Додати в магазин».</div>
+#|      ${l.length ? `<button class="ap-btn danger wide" id="lgAll">🗑 Видалити всі ${l.length}</button>` : '<div class="empty">Старих товарів немає ✅</div>'}
+#|      ${l.map(p => `<div class="ai-dep" data-r="${p.id}"><div class="ap-th" style="--rc:${RC[p.rarity] || '#999'}">${p.photo ? `<img alt="" src="${esc(p.photo)}">` : '🐾'}</div><div class="mid"><b>${esc(p.name)}</b><span class="ap-muted">${GM(p.game)} · ${fmt(p.price)} ₴ · ${p.stock} шт${p.active ? '' : ' · сховано'}</span></div><button class="ap-mini danger" data-d="${p.id}">🗑</button></div>`).join('')}`);
+#|    $$('[data-d]').forEach(b => b.onclick = async () => { await api('products/bulk', { ids: [+b.dataset.d], action: 'delete' }); const row = $(`[data-r="${b.dataset.d}"]`); if (row) row.remove(); toast('Видалено'); });
+#|    const all = $('#lgAll'); if (all) all.onclick = async () => { if (!await ask(`Видалити всі ${l.length} старих товарів з магазину?`)) return; await api('products/bulk', { ids: l.map(p => p.id), action: 'delete' }); toast('Видалено ✅'); close(); items(); };
 #|  }
 #|  function shopBadge(c) {
 #|    const s = (c.shop || []).filter(x => x.active);
