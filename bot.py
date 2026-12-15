@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Adopt Me & MM2 Shop — Telegram-бот + Mini App + адмінка + апгрейдер (весь проєкт в одному файлі).
+Adopt Me & MM2 Shop — Telegram-бот + Mini App + адмінка + пети/маркет/батли/карта (весь проєкт в одному файлі).
 
 Це самодостатній bot.py: при запуску сам розпаковує файли проєкту в папку shopbot/ (поруч із ним) і запускає бота.
 Нова версія файлу автоматично оновлює код у shopbot/ (старі файли копіюються в shopbot/_backup/), а базу data/ і .env НЕ чіпає.
@@ -15,7 +15,7 @@ import shutil
 import sys
 from pathlib import Path
 
-VERSION = "2026-12-14.2"
+VERSION = "2026-12-15.1"
 ROOT = Path(__file__).resolve().parent
 APP = ROOT / "shopbot"
 P = "#|"
@@ -265,6 +265,8 @@ if __name__ == "__main__":
 #|    import vault, arcade    # розширення: гаманець/маркет та арена (власні таблиці й налаштування)
 #|    await vault.migrate()
 #|    await arcade.migrate()
+#|    import pets             # пети, маркет, батли, реєстрація
+#|    await pets.migrate()
 #|
 #|
 #|async def close():
@@ -1597,210 +1599,6 @@ if __name__ == "__main__":
 #|    await db.set_sub_confirmed(user["id"], 1)
 #|    user["sub_confirmed"] = 1
 #|    return await sub_missing(bot, user)
-#|@@END
-#|@@FILE shopbot/upgrader.py
-#|"""Апгрейдер (колесо): ставиш предмети з інвентаря, обираєш дорожчу ціль.
-#|Шанс = ставка / ціна цілі × (1 − комісія). Показаний шанс дорівнює реальному; результат перевіряється (provably fair)."""
-#|import hashlib
-#|import hmac
-#|import logging
-#|import secrets
-#|import time
-#|
-#|from aiogram import Bot
-#|from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
-#|
-#|import config
-#|import db
-#|import services
-#|
-#|log = logging.getLogger("upgrader")
-#|_pending: dict[int, str] = {}   # uid -> server_seed (хеш показано гравцеві до гри)
-#|
-#|
-#|async def cfg() -> dict:
-#|    s = await db.settings()
-#|    f = lambda k, d: float(s.get(k) or d)
-#|    return {"on": s.get("upg_on") == "1", "edge": f("upg_edge", 20), "min_chance": f("upg_min_chance", 2),
-#|            "max_chance": f("upg_max_chance", 70), "min_mult": f("upg_min_mult", 1.3), "max_mult": f("upg_max_mult", 40),
-#|            "max_items": int(f("upg_max_items", 8)), "daily": int(f("upg_daily_limit", 30)),
-#|            "age": s.get("upg_age_gate") == "1", "notify": f("upg_notify_value", 500), "wd": s.get("upg_wd_enabled") == "1"}
-#|
-#|
-#|def seed_hash(seed: str) -> str:
-#|    return hashlib.sha256(seed.encode()).hexdigest()
-#|
-#|
-#|def fair_roll(seed: str, client_seed: str, nonce: int) -> float:
-#|    h = hmac.new(seed.encode(), f"{client_seed}:{nonce}".encode(), hashlib.sha256).hexdigest()
-#|    return round(int(h[:8], 16) / 0x100000000 * 100, 4)
-#|
-#|
-#|async def prepare_seed(uid: int) -> dict:
-#|    if uid not in _pending:
-#|        _pending[uid] = secrets.token_hex(16)
-#|    return {"hash": seed_hash(_pending[uid]), "nonce": await db.upg_count(uid)}
-#|
-#|
-#|async def quote(uid: int, ids: list[int], target_id: int):
-#|    """Повертає (дані, None) або (None, ключ_помилки). Той самий розрахунок використовується і для гри."""
-#|    c = await cfg()
-#|    if not c["on"]:
-#|        return None, "upg_err_closed"
-#|    ids = list(dict.fromkeys(int(i) for i in ids))
-#|    if not ids or len(ids) > c["max_items"]:
-#|        return None, "upg_err_items"
-#|    rows = await db.inv_get(ids, uid, "owned")
-#|    if len(rows) != len(ids):
-#|        return None, "upg_err_items"
-#|    stake = round(sum(r["value"] for r in rows), 2)
-#|    target = await db.get_product(int(target_id))
-#|    if not target or not target["active"] or target["stock"] == 0:
-#|        return None, "upg_err_stock"
-#|    if stake <= 0 or target["price"] <= 0:
-#|        return None, "upg_err_items"
-#|    mult = target["price"] / stake
-#|    raw = stake / target["price"] * 100 * (1 - c["edge"] / 100)
-#|    # ускладнення: «жар» (кожна перемога за добу множить шанс на (1−крок)), ліміт перемог на добу, податок на великі множники
-#|    s = await db.settings()
-#|    wins = (await db.fetchone("SELECT COUNT(*) c FROM upgrades WHERE user_id=? AND win=1 AND created>=?", (uid, db.now() - 86400)))["c"]
-#|    wcap = int(float(s.get("upg_win_cap") or 0))
-#|    if wcap and wins >= wcap:
-#|        return None, "upg_err_wincap"
-#|    raw *= (1 - min(0.9, float(s.get("upg_heat_step") or 0))) ** wins
-#|    if mult > 10:
-#|        raw *= float(s.get("upg_big_tax") or 1)
-#|    if mult < c["min_mult"] or mult > c["max_mult"] or raw < c["min_chance"]:
-#|        return None, "upg_err_mult"
-#|    return {"rows": rows, "ids": ids, "stake": stake, "target": target, "mult": round(mult, 2),
-#|            "chance": round(min(raw, c["max_chance"]), 2), "heat": wins}, None
-#|
-#|
-#|async def play(bot: Bot, user: dict, ids: list[int], target_id: int, client_seed: str):
-#|    uid = user["id"]
-#|    c = await cfg()
-#|    if user.get("upg_banned"):
-#|        return None, "upg_err_banned"
-#|    if c["age"] and not user.get("upg_ok"):
-#|        return None, "upg_err_age"
-#|    if c["daily"] and await db.upg_count(uid, db.now() - 86400) >= c["daily"]:
-#|        return None, "upg_err_limit"
-#|    q, err = await quote(uid, ids, target_id)
-#|    if err:
-#|        return None, err
-#|    seed = _pending.pop(uid, None)
-#|    if not seed:
-#|        return None, "upg_err_seed"
-#|    burned = []
-#|    for r in q["rows"]:
-#|        if await db.inv_move(r["id"], "owned", "burned", uid=uid) != 1:
-#|            for b in burned:
-#|                await db.inv_move(b, "burned", "owned", uid=uid)
-#|            return None, "upg_err_items"
-#|        burned.append(r["id"])
-#|    target, nonce = q["target"], await db.upg_count(uid)
-#|    client_seed = (client_seed or "")[:32]
-#|    roll = fair_roll(seed, client_seed, nonce)
-#|    win = roll < q["chance"]
-#|    reward = None
-#|    if win:
-#|        fresh = await db.get_product(target["id"])
-#|        if not fresh or not await db.reserve_stock(target["id"], 1):   # товар розібрали — повертаємо ставку
-#|            for bid in burned:
-#|                await db.inv_move(bid, "burned", "owned", uid=uid)
-#|            return None, "upg_err_stock"
-#|        rid = await db.inv_add(uid, {**fresh, "value": fresh["price"]}, "upgrade")
-#|        reward = await db.inv_one(rid)
-#|    await db.upg_insert({"user_id": uid, "stake": ",".join(map(str, burned)), "stake_value": q["stake"], "target_id": target["id"],
-#|                         "target_name": target["name"], "target_value": target["price"], "chance": q["chance"], "roll": roll, "win": win,
-#|                         "server_seed": seed, "seed_hash": seed_hash(seed), "client_seed": client_seed, "nonce": nonce})
-#|    await db.log(uid, "upgrade", f"{'WIN' if win else 'lose'} {q['stake']}->{target['name']} {q['chance']}% roll {roll}")
-#|    if win and config.ADMIN_ID and target["price"] >= c["notify"]:
-#|        try:
-#|            await bot.send_message(config.ADMIN_ID, f"🎰 <b>Виграш в апгрейдері</b>\n{services.user_link(user)}\n"
-#|                                   f"{q['stake']:g} → <b>{services.esc(target['name'])}</b> ({target['price']:g}) · шанс {q['chance']}%")
-#|        except Exception:
-#|            pass
-#|    try:
-#|        import engage
-#|        await engage.on_upgrade(bot, user, bool(win), target["name"])      # XP, квести, ачівки, стрічка дропів
-#|    except Exception as e:
-#|        log.warning("engage.on_upgrade failed: %s", e)
-#|    nxt = await prepare_seed(uid)
-#|    return {"win": win, "roll": roll, "chance": q["chance"], "mult": q["mult"], "stake": q["stake"], "target": target["name"],
-#|            "reward": reward, "server_seed": seed, "seed_hash": seed_hash(seed), "client_seed": client_seed, "nonce": nonce,
-#|            "next": nxt}, None
-#|
-#|
-#|def claim_kb(iid: int) -> InlineKeyboardMarkup:
-#|    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✅ Передано", callback_data=f"wd:done:{iid}"),
-#|                                                  InlineKeyboardButton(text="↩️ Повернути", callback_data=f"wd:back:{iid}")]])
-#|
-#|
-#|def claim_text(it: dict, user: dict, title: str = "📤 <b>Запит на виведення") -> str:
-#|    """Детальна картка запиту адміну: імʼя, ID, @username, Roblox нік, предмет, вартість, дата."""
-#|    uname = f"@{services.esc(user['username'])}" if user.get("username") else "—"
-#|    return (f"{title} #{it['id']}</b>\n\n"
-#|            f"👤 {services.user_link({**user, 'id': it['user_id']})}\n"
-#|            f"🆔 ID: <code>{it['user_id']}</code>\n"
-#|            f"🔗 Username: {uname}\n"
-#|            f"🎮 Roblox: <code>{services.esc(it.get('nick'))}</code>\n"
-#|            f"🎁 Предмет: <b>{services.esc(it['name'])}</b>\n"
-#|            f"💰 Вартість: {it['value']:g}\n"
-#|            f"🕒 Запит: {time.strftime('%d.%m.%Y %H:%M', time.localtime(it.get('updated') or db.now()))}")
-#|
-#|
-#|async def withdraw(bot: Bot, user: dict, iid: int, nick: str):
-#|    """Запит на виведення предмета з інвентаря. Повертає None або ключ помилки.
-#|    Повторний вивід заявленого/виданого предмета неможливий: перехід owned → claim атомарний."""
-#|    c = await cfg()
-#|    if not c["wd"]:
-#|        return "upg_err_wd"
-#|    cur = await db.inv_one(iid)
-#|    if not cur or cur["user_id"] != user["id"]:
-#|        return "upg_err_items"
-#|    if cur["status"] in ("claim", "delivered"):
-#|        return "upg_err_claimed"
-#|    nick = (nick or user.get("roblox_nick") or "").strip()[:40]
-#|    if not nick:
-#|        return "upg_err_nick"
-#|    if await db.inv_move(iid, "owned", "claim", uid=user["id"], nick=nick) != 1:
-#|        return "upg_err_claimed"
-#|    await db.set_nick(user["id"], nick)
-#|    it = await db.inv_one(iid)
-#|    await db.log(user["id"], "withdraw", f"#{iid} {it['name']}")
-#|    if config.ADMIN_ID:
-#|        try:
-#|            await bot.send_message(config.ADMIN_ID, claim_text(it, user), reply_markup=claim_kb(iid))
-#|        except Exception:
-#|            pass
-#|    try:
-#|        await bot.send_message(user["id"], await db.t("bot_wd_sent", user.get("lang", "uk"), name=services.esc(it["name"])))
-#|    except Exception:
-#|        pass
-#|    return None
-#|
-#|
-#|async def finish_claim(bot: Bot, iid: int, to: str, note: str = "") -> bool:
-#|    """to: delivered (передано) або owned (повернути в інвентар). Гравець отримує сповіщення в обох випадках.
-#|    Повторне натискання нічого не робить (False)."""
-#|    if to not in ("delivered", "owned"):
-#|        return False
-#|    if await db.inv_move(iid, "claim", to) != 1:
-#|        return False
-#|    it = await db.inv_one(iid)
-#|    u = await db.get_user(it["user_id"]) or {}
-#|    lang = u.get("lang", "uk")
-#|    try:
-#|        if to == "delivered":
-#|            await bot.send_message(it["user_id"], await db.t("bot_wd_done", lang, name=services.esc(it["name"])))
-#|        else:
-#|            reason = f"\n❗ {await db.t('ord_reason', lang)}: {services.esc(note)}" if note else ""
-#|            await bot.send_message(it["user_id"], await db.t("bot_wd_back", lang, name=services.esc(it["name"]), note=reason))
-#|    except Exception:
-#|        pass
-#|    await db.log(config.ADMIN_ID, "claim_" + to, f"#{iid} {it['name']}")
-#|    return True
 #|@@END
 #|@@FILE shopbot/seed.py
 #|"""Початкові дані: налаштування, тексти (uk/ru), демо-товари. Усе це потім редагується в адмінці."""
@@ -4308,8 +4106,8 @@ if __name__ == "__main__":
 #|import db
 #|import engage
 #|import seed
+#|import pets
 #|import services
-#|import upgrader
 #|
 #|log = logging.getLogger("server")
 #|ORDER_STATUSES = ("new", "checking", "paid", "done", "rejected", "cancelled")
@@ -4357,6 +4155,9 @@ if __name__ == "__main__":
 #|        return None
 #|
 #|
+#|REG_FREE = {"/api/reg/state", "/api/reg/do", "/api/sub/check", "/api/lang", "/api/bootstrap"}
+#|
+#|
 #|@web.middleware
 #|async def auth_mw(request, handler):
 #|    path = request.path
@@ -4380,6 +4181,8 @@ if __name__ == "__main__":
 #|                return j({"error": "sub", "channels": services.sub_public(await services.sub_channels()),
 #|                          "missing": services.sub_public(missing), "lang": lang,
 #|                          "texts": {k: await db.t(k, lang) for k in ("sub_title", "sub_text", "sub_check_btn", "sub_not_yet", "sub_ok")}}, 403)
+#|        if not is_admin and path not in REG_FREE and not pets.registered(user) and (await db.setting("reg_required", "1")) == "1":
+#|            return j({"error": "reg_required", "lang": user.get("lang", "uk")}, 403)
 #|        if path.startswith("/api/admin/") and not is_admin:
 #|            return j({"error": "forbidden"}, 403)
 #|    try:
@@ -4884,7 +4687,7 @@ if __name__ == "__main__":
 #|async def sanitize_settings(values: dict) -> dict:
 #|    """Нормалізація перед збереженням: список каналів, і головне — UK та RU не можуть бути вимкнені одночасно."""
 #|    import arcade, vault
-#|    values = {k: v for k, v in values.items() if (k in seed.DEFAULT_SETTINGS or k in vault.VDEF or k in arcade.ADEF or k in vault.UPG_EXTRA) and k != "last_broadcast"}
+#|    values = {k: v for k, v in values.items() if (k in seed.DEFAULT_SETTINGS or k in vault.VDEF or k in arcade.ADEF or k in vault.UPG_EXTRA or k in pets.PDEF) and k != "last_broadcast"}
 #|    if "sub_channels" in values:
 #|        values["sub_channels"] = sanitize_sub_channels(values["sub_channels"])
 #|    cur = await db.settings()
@@ -5088,107 +4891,6 @@ if __name__ == "__main__":
 #|    return name[0] + "***"
 #|
 #|
-#|def upg_row_public(r: dict) -> dict:
-#|    return {"name": mask(r.get("first_name")), "win": r["win"], "stake": r["stake_value"], "target": r["target_name"],
-#|            "value": r["target_value"], "chance": r["chance"], "created": r["created"]}
-#|
-#|
-#|async def api_upg_state(request):
-#|    u = request["user"]
-#|    c = await upgrader.cfg()
-#|    inv = await db.inv_list(u["id"])
-#|    return j({"enabled": c["on"], "age_gate": c["age"], "age_ok": bool(u.get("upg_ok")), "banned": bool(u.get("upg_banned")),
-#|              "inventory": [inv_public(r) for r in inv], "seed": await upgrader.prepare_seed(u["id"]),
-#|              "stats": await db.upg_user_stats(u["id"]), "withdraw": c["wd"],
-#|              "cfg": {"edge": c["edge"], "min_mult": c["min_mult"], "max_mult": c["max_mult"], "min_chance": c["min_chance"],
-#|                      "max_chance": c["max_chance"], "max_items": c["max_items"]}})
-#|
-#|
-#|async def api_upg_quote(request):
-#|    ids = [to_int(i) for i in request.query.get("ids", "").split(",") if i]
-#|    q, err = await upgrader.quote(request["user"]["id"], ids, to_int(request.query.get("target")))
-#|    if err:
-#|        return j({"ok": False, "error": err, "message": await db.t(err, request["user"]["lang"])})
-#|    return j({"ok": True, "stake": q["stake"], "mult": q["mult"], "chance": q["chance"]})
-#|
-#|
-#|async def api_upg_go(request):
-#|    u, b = request["user"], await body(request)
-#|    res, err = await upgrader.play(request.app["bot"], u, [to_int(i) for i in b.get("ids", [])], to_int(b.get("target")),
-#|                                   str(b.get("client_seed") or secrets.token_hex(4)))
-#|    if err:
-#|        return j({"ok": False, "error": err, "message": await db.t(err, u["lang"])}, 400)
-#|    if res["reward"]:
-#|        res["reward"] = inv_public(res["reward"])
-#|    return j({"ok": True, **res})
-#|
-#|
-#|async def api_upg_age(request):
-#|    await db.set_upg_ok(request["user"]["id"])
-#|    return j({"ok": True})
-#|
-#|
-#|async def api_upg_withdraw(request):
-#|    b = await body(request)
-#|    err = await upgrader.withdraw(request.app["bot"], request["user"], to_int(b.get("id")), b.get("nick", ""))
-#|    if err:
-#|        return j({"ok": False, "message": await db.t(err, request["user"]["lang"])}, 400)
-#|    return j({"ok": True})
-#|
-#|
-#|async def api_upg_history(request):
-#|    rows = await db.upg_history(request["user"]["id"])
-#|    return j([{"win": r["win"], "stake": r["stake_value"], "target": r["target_name"], "value": r["target_value"], "chance": r["chance"],
-#|               "roll": r["roll"], "seed": r["server_seed"], "hash": r["seed_hash"], "client_seed": r["client_seed"],
-#|               "nonce": r["nonce"], "created": r["created"]} for r in rows])
-#|
-#|
-#|async def api_upg_feed(request):
-#|    return j({"feed": [upg_row_public(r) for r in await db.upg_feed(15)], "top": [upg_row_public(r) for r in await db.upg_top(10)]})
-#|
-#|
-#|# ───────────── апгрейдер (адмін) ─────────────
-#|async def adm_upg(request):
-#|    claims = await db.inv_claims()
-#|    return j({"stats": await db.upg_admin_stats(), "history": await db.upg_admin_history(60), "claims": claims,
-#|              "on": (await db.setting("upg_on")) == "1"})
-#|
-#|
-#|async def adm_upg_toggle(request):
-#|    b = await body(request)
-#|    await db.set_settings({"upg_on": "1" if b.get("on") else "0"})
-#|    await db.log(request["user"]["id"], "upg_toggle", str(b.get("on")))
-#|    return j({"ok": True})
-#|
-#|
-#|async def adm_upg_claim(request):
-#|    b = await body(request)
-#|    ok = await upgrader.finish_claim(request.app["bot"], to_int(b.get("id")),
-#|                                     "delivered" if b.get("status") == "delivered" else "owned", (b.get("note") or "")[:200])
-#|    return j({"ok": ok})
-#|
-#|
-#|async def adm_upg_grant(request):
-#|    b = await body(request)
-#|    p, u = await db.get_product(to_int(b.get("product_id"))), await db.get_user(to_int(b.get("user_id")))
-#|    if not p or not u:
-#|        return j({"ok": False, "message": "Не знайдено юзера або товар"}, 400)
-#|    value = float(b.get("value") or p["price"])
-#|    await db.inv_add(u["id"], {**p, "value": value}, "admin")
-#|    await db.log(request["user"]["id"], "inv_grant", f"{u['id']} {p['name']}")
-#|    try:
-#|        await request.app["bot"].send_message(u["id"], f"🎁 Тобі додано предмет «{services.esc(p['name'])}» в інвентар (розділ «Апгрейд»).")
-#|    except Exception:
-#|        pass
-#|    return j({"ok": True})
-#|
-#|
-#|async def adm_upg_ban(request):
-#|    b = await body(request)
-#|    await db.set_upg_banned(to_int(b.get("id")), bool(b.get("banned")))
-#|    return j({"ok": True})
-#|
-#|
 #|# ───────────── статика ─────────────
 #|async def index(request):
 #|    return web.FileResponse(config.WEBAPP_DIR / "index.html")
@@ -5240,20 +4942,8 @@ if __name__ == "__main__":
 #|    r.add_post("/api/restock", api_restock)
 #|    r.add_post("/api/sub/check", api_sub_check)
 #|    r.add_get("/api/reviews", api_reviews)
-#|    r.add_get("/api/upg/state", api_upg_state)
-#|    r.add_get("/api/upg/quote", api_upg_quote)
-#|    r.add_post("/api/upg/go", api_upg_go)
-#|    r.add_post("/api/upg/age", api_upg_age)
-#|    r.add_post("/api/upg/withdraw", api_upg_withdraw)
-#|    r.add_get("/api/upg/history", api_upg_history)
-#|    r.add_get("/api/upg/feed", api_upg_feed)
 #|    # адмін
 #|    a = "/api/admin/"
-#|    r.add_get(a + "upg", adm_upg)
-#|    r.add_post(a + "upg/toggle", adm_upg_toggle)
-#|    r.add_post(a + "upg/claim", adm_upg_claim)
-#|    r.add_post(a + "upg/grant", adm_upg_grant)
-#|    r.add_post(a + "upg/ban", adm_upg_ban)
 #|    r.add_get(a + "stats", adm_stats)
 #|    r.add_get(a + "products", adm_products)
 #|    r.add_post(a + "product", adm_product_save)
@@ -5293,6 +4983,8 @@ if __name__ == "__main__":
 #|    r.add_post(a + "order/receipt", adm_order_receipt)
 #|    import arcade_api
 #|    arcade_api.register(r)
+#|    import pets_api
+#|    pets_api.register(r)
 #|    # файли
 #|    r.add_static("/uploads", config.UPLOAD_DIR)
 #|    r.add_static("/", config.WEBAPP_DIR, show_index=False)
@@ -5330,7 +5022,8 @@ if __name__ == "__main__":
 #|import engage_bot
 #|import server
 #|import services
-#|import upgrader
+#|import pets
+#|import pets_bot
 #|from services import esc, money
 #|
 #|log = logging.getLogger("bot")
@@ -5387,6 +5080,13 @@ if __name__ == "__main__":
 #|                    missing = await services.sub_missing(data["bot"], user)
 #|                    if missing:
 #|                        await sub_screen(event, user)
+#|                        return
+#|                if not pets.registered(user) and (await db.setting("reg_required", "1")) == "1":
+#|                    rs = data.get("raw_state") or ""
+#|                    ok_cb = isinstance(event, CallbackQuery) and (cb in ("check_sub", "langmenu") or cb.startswith(("setlang:", "reg:")))
+#|                    ok_msg = isinstance(event, Message) and (rs == "Reg:nick" or (event.text or "").startswith("/start"))
+#|                    if not (ok_cb or ok_msg):
+#|                        await pets_bot.reg_screen(event, user)
 #|                        return
 #|        return await handler(event, data)
 #|
@@ -5468,6 +5168,9 @@ if __name__ == "__main__":
 #|
 #|async def send_menu(ev, user, greeting=False):
 #|    lang = user["lang"]
+#|    user = await db.get_user(user["id"]) or user
+#|    if not pets.registered(user) and (await db.setting("reg_required", "1")) == "1":
+#|        return await pets_bot.reg_screen(ev, user)
 #|    key = "bot_welcome" if greeting else "bot_menu_title"
 #|    text = await db.t(key, lang, name=esc(user["first_name"] or ""))
 #|    markup = await main_menu(lang)
@@ -5860,8 +5563,6 @@ if __name__ == "__main__":
 #|    await state.set_state(Checkout.pay)
 #|    data = await state.get_data()
 #|    rows = []
-#|    if (await db.setting("upg_on")) == "1":        # опція «в інвентар» (для апгрейдера)
-#|        rows.append([btn(await db.t("bot_to_inv_on" if data.get("toinv") else "bot_to_inv_off", lang), "toinv")])
 #|    rows += [[btn(p["title"], f"pay:{p['id']}")] for p in pays]
 #|    rows.append(cancel_row(await db.t("bot_cancel", lang)))
 #|    await show(ev, await db.t("bot_choose_pay", lang), kb(rows))
@@ -6118,7 +5819,6 @@ if __name__ == "__main__":
 #|        rows.append([btn("🛠 Відкрити адмін-панель", web=config.WEBAPP_URL + "/admin.html")])
 #|    rows.append([btn("📊 Статистика", "adm:stats"), btn("🧾 Очікують", "adm:pending")])
 #|    rows.append([btn("🔴 Закрити магазин" if shop_open else "🟢 Відкрити магазин", "adm:toggle")])
-#|    rows.append([btn("🎰 Апгрейдер: вимкнути" if upg_on else "🎰 Апгрейдер: увімкнути", "adm:upg")])
 #|    rows.append([btn("🎮 Ігри · гравці · тікети", "ea:menu")])
 #|    rows.append([btn("📣 Розсилка", "adm:bc"), btn("❓ Команди", "adm:help")])
 #|    return kb(rows)
@@ -6129,7 +5829,7 @@ if __name__ == "__main__":
 #|    "/admin — меню\n/order <i>id</i> — картка замовлення\n/find <i>текст</i> — пошук товару\n"
 #|    "/stock <i>id кількість</i> — змінити залишок (-1 = безліміт)\n/price <i>id ціна</i> — змінити ціну\n"
 #|    "/give <i>id coins|tickets|energy|xp ±N причина</i> — баланс\n/event · /promo_add · /promo_del · /audit\n"
-#|    "/upgrader on|off — апгрейдер\n/grant <i>user_id product_id</i> — видати предмет в інвентар\n/user <i>id</i> — інфо про користувача\n/ban <i>id</i> · /unban <i>id</i>\n/say <i>id текст</i> — написати користувачу"
+#|    "/grant <i>user_id product_id</i> — видати предмет в інвентар\n/user <i>id</i> — інфо про користувача\n/ban <i>id</i> · /unban <i>id</i>\n/say <i>id текст</i> — написати користувачу"
 #|)
 #|
 #|
@@ -6294,37 +5994,6 @@ if __name__ == "__main__":
 #|    await bot.send_message(config.ADMIN_ID, f"📣 Розсилку завершено\n✅ Відправлено: {res['ok']}/{res['total']}\n🚫 Заблокували бота: {res['blocked']}\n⚠️ Помилки: {res['fail']}")
 #|
 #|
-#|@admin.callback_query(F.data == "adm:upg")
-#|async def adm_upg_toggle(c: CallbackQuery):
-#|    new = "0" if (await db.setting("upg_on")) == "1" else "1"
-#|    await db.set_settings({"upg_on": new})
-#|    await db.log(c.from_user.id, "upg_toggle", new)
-#|    await c.message.edit_reply_markup(reply_markup=admin_menu_kb((await db.setting("shop_open")) == "1", new == "1"))
-#|    await c.answer("Апгрейдер увімкнено" if new == "1" else "Апгрейдер закрито")
-#|
-#|
-#|@admin.message(Command("upgrader"))
-#|async def cmd_upgrader(m: Message, command: CommandObject):
-#|    arg = (command.args or "").strip().lower()
-#|    if arg not in ("on", "off"):
-#|        return await m.answer("/upgrader on | off")
-#|    await db.set_settings({"upg_on": "1" if arg == "on" else "0"})
-#|    await m.answer("Апгрейдер увімкнено ✅" if arg == "on" else "Апгрейдер закрито 🔒")
-#|
-#|
-#|@admin.callback_query(F.data.startswith("wd:"))
-#|async def adm_claim(c: CallbackQuery):
-#|    _, act, iid = c.data.split(":")
-#|    ok = await upgrader.finish_claim(c.bot, int(iid), "delivered" if act == "done" else "owned")
-#|    if ok:      # гравець отримав сповіщення; картку позначаємо й прибираємо кнопки (повторне натискання неможливе)
-#|        try:
-#|            await c.message.edit_text(c.message.html_text + ("\n\n✅ Передано" if act == "done" else "\n\n↩️ Повернуто в інвентар"),
-#|                                      reply_markup=None)
-#|        except TelegramBadRequest:
-#|            pass
-#|    await c.answer("Готово" if ok else "Вже оброблено")
-#|
-#|
 #|@admin.message(Command("grant"))
 #|async def cmd_grant(m: Message, command: CommandObject):
 #|    try:
@@ -6430,6 +6099,8 @@ if __name__ == "__main__":
 #|    dp = Dispatcher(storage=MemoryStorage())
 #|    dp.message.outer_middleware(UserMiddleware())
 #|    dp.callback_query.outer_middleware(UserMiddleware())
+#|    dp.include_router(pets_bot.admin)
+#|    dp.include_router(pets_bot.router)
 #|    dp.include_router(admin)
 #|    dp.include_router(engage_bot.admin)
 #|    dp.include_router(arcade_bot.admin)
@@ -6437,16 +6108,17 @@ if __name__ == "__main__":
 #|    dp.include_router(engage_bot.router)
 #|    dp.include_router(router)
 #|    runner = await server.start(bot)
-#|    asyncio.create_task(services.expire_loop(bot))
-#|    asyncio.create_task(services.restock_loop(bot))
-#|    asyncio.create_task(arcade.tick(bot))
+#|    bg = [asyncio.create_task(c) for c in (services.expire_loop(bot), services.restock_loop(bot), arcade.tick(bot), pets.loop(bot))]   # тримаємо посилання, інакше GC може зупинити задачі
 #|    await setup_bot(bot)
 #|    await bot.delete_webhook(drop_pending_updates=True)
 #|    log.info("Бот запущено. Веб-сервер: http://%s:%s", config.HOST, config.PORT)
 #|    try:
 #|        await dp.start_polling(bot)
 #|    finally:
+#|        for t_ in bg:
+#|            t_.cancel()
 #|        await runner.cleanup()
+#|        await bot.session.close()
 #|        await db.close()
 #|
 #|
@@ -6467,7 +6139,9 @@ if __name__ == "__main__":
 #|<link href="https://fonts.googleapis.com/css2?family=Unbounded:wght@500;700;800&family=Manrope:wght@400;600;700;800&display=swap" rel="stylesheet">
 #|<link rel="stylesheet" href="/tma.css">
 #|<link rel="stylesheet" href="/arcade.css">
+#|<link rel="stylesheet" href="/pets.css">
 #|<script src="https://telegram.org/js/telegram-web-app.js"></script>
+#|<script>window.__petsReady=new Promise(function(r){window.__petsResolve=r;});</script>
 #|</head>
 #|<body class="tma anim">
 #|<div class="bg" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
@@ -6495,7 +6169,7 @@ if __name__ == "__main__":
 #|  <button data-tab="mm2"><span>🔪</span><em id="t_mm2"></em></button>
 #|  <button data-tab="arena"><span>🎮</span><em id="t_arena">Арена</em></button>
 #|  <button data-tab="market"><span>🏪</span><em id="t_market">Маркет</em></button>
-#|  <button data-tab="upg" class="hidden"><span>🎰</span><em id="t_upg"></em></button>
+#|  <button data-tab="upg"><span>⚔️</span><em id="t_upg"></em></button>
 #|  <button data-tab="cart" class="hidden"><span>🛒<b id="cartBadge" class="badge hidden">0</b></span><em id="t_cart"></em></button>
 #|  <button data-tab="profile"><span>👤</span><em id="t_profile"></em></button>
 #|</nav>
@@ -6506,6 +6180,7 @@ if __name__ == "__main__":
 #|<script src="/effects.js"></script>
 #|<script src="/app.js"></script>
 #|<script src="/arcade.js"></script>
+#|<script src="/pets.js"></script>
 #|</body>
 #|</html>
 #|@@END
@@ -6518,6 +6193,7 @@ if __name__ == "__main__":
 #|<title>Адмін-панель</title>
 #|<link href="https://fonts.googleapis.com/css2?family=Unbounded:wght@500;700&family=Manrope:wght@400;600;700;800&display=swap" rel="stylesheet">
 #|<link rel="stylesheet" href="/style.css">
+#|<link rel="stylesheet" href="/admin2.css">
 #|<script src="https://telegram.org/js/telegram-web-app.js"></script>
 #|<style>
 #|  body { padding-bottom: 40px; }
@@ -6569,6 +6245,7 @@ if __name__ == "__main__":
 #|<div id="toast" class="toast"></div>
 #|<script src="/effects.js"></script>
 #|<script src="/admin.js"></script>
+#|<script src="/admin_p.js"></script>
 #|</body>
 #|</html>
 #|@@END
@@ -7343,6 +7020,7 @@ if __name__ == "__main__":
 #|    const data = await r.json().catch(() => ({}));
 #|    if (!r.ok && !data.error) data.error = 'http_' + r.status;
 #|    data._status = r.status;
+#|    if (data.error === 'reg_required' && window.PETS && window.PETS.regLater) window.PETS.regLater();
 #|    return data;
 #|  }
 #|
@@ -7611,7 +7289,6 @@ if __name__ == "__main__":
 #|        <div class="field"><label>${esc(t('nick_ph'))}</label><input class="input" id="nick" value="${esc(S.nick)}" maxlength="40" autocomplete="off"></div>
 #|        <div class="field"><label>${esc(t('comment_ph'))}</label><textarea class="textarea" id="comment" maxlength="300">${esc(S.comment)}</textarea></div>
 #|        <div class="field"><label>${esc(t('choose_payment'))}</label>${pays}</div>
-#|        ${S.settings.upg_on === '1' ? `<label class="switch-row"><input type="checkbox" id="toinv" ${S.toInv ? 'checked' : ''}> ${esc(t('upg_to_inv'))}</label>` : ''}
 #|        <p class="muted">${esc(t('pay_note'))}</p>
 #|        <button class="btn btn-buy btn-block" data-act="checkout" ${S.payments.length ? '' : 'disabled'}>${esc(t('place_order'))} · ${money(c.total)}</button>
 #|      </div>`);
@@ -8128,6 +7805,7 @@ if __name__ == "__main__":
 #|    S.me = r.user; S.settings = r.settings; S.texts = r.texts; S.lang = r.user.lang || 'uk';
 #|    S.banners = r.banners; S.favs = new Set(r.favs); S.cart = r.cart; S.numbers = r.numbers;
 #|    applyViewport(); applyTheme(); applyLabels(); updateBadge();
+#|    try { await Promise.race([window.__petsReady || Promise.resolve(), new Promise(r => setTimeout(r, 3500))]); if (window.PETS && window.PETS.ensureReg) await window.PETS.ensureReg(); } catch (e) { console.warn(e); }
 #|    if (window.RKX) { try { window.RKX.init(window.RK); } catch (e) { console.warn(e); } }
 #|    const h0 = (location.hash || '').replace('#', '');
 #|    go(window.RKX && window.RKX.tabs && window.RKX.tabs[h0] ? h0 : 'home');
@@ -8392,7 +8070,7 @@ if __name__ == "__main__":
 #|  const ask = msg => (tg && tg.showConfirm) ? new Promise(res => tg.showConfirm(msg, res)) : Promise.resolve(confirm(msg));
 #|
 #|  const TABS = [['dash', '📊 Огляд'], ['products', '📦 Товари'], ['orders', '🧾 Замовлення'], ['design', '🎨 Дизайн'], ['effects', '❄️ Ефекти'],
-#|    ['vault', '💳 Vault'], ['arena', '🕹 Арена'], ['upg', '🎰 Апгрейдер'], ['shop', '⚙️ Магазин'], ['bonus', '🎁 Бонуси'], ['game', '🎮 Ігри'], ['texts', '✏️ Тексти'], ['payments', '💳 Оплата'], ['promos', '🏷 Промокоди'], ['banners', '🖼 Банери'],
+#|    ['vault', '💳 Vault'], ['arena', '🕹 Арена'], ['shop', '⚙️ Магазин'], ['bonus', '🎁 Бонуси'], ['game', '🎮 Ігри'], ['texts', '✏️ Тексти'], ['payments', '💳 Оплата'], ['promos', '🏷 Промокоди'], ['banners', '🖼 Банери'],
 #|    ['users', '👥 Юзери'], ['broadcast', '📣 Розсилка'], ['more', '📜 Відгуки/Логи']];
 #|  let tab = 'dash';
 #|  const main = $('#main');
@@ -9024,7 +8702,7 @@ if __name__ == "__main__":
 #|    "qs_max_open": "4", "topup_min": "20", "topup_max": "20000", "wd_min": "50", "wd_fee": "0", "tr_min": "5", "tr_max": "10000", "tr_fee": "0",
 #|}
 #|UPG_EXTRA = {"upg_heat_step", "upg_win_cap", "upg_big_tax"}
-#|THEMES = {"gold": 0, "night": 0, "ocean": 500, "rose": 2000, "obsidian": 10000}      # тема → поріг лайфтайм-поповнень у ₴ (VIP)
+#|THEMES = {"gold": 0, "night": 0, "aurora": 0, "neon": 0, "sakura": 0, "carbon": 0, "ocean": 500, "holo": 1000, "rose": 2000, "royal": 5000, "obsidian": 10000}      # тема → поріг лайфтайм-поповнень у ₴ (VIP)
 #|VIP = [(0, "Bronze", "🥉"), (500, "Silver", "🥈"), (2000, "Gold", "🥇"), (10000, "Diamond", "💎")]
 #|
 #|
@@ -9148,11 +8826,35 @@ if __name__ == "__main__":
 #|    return {"name": cur[1], "icon": cur[2], "next": nxt[0] if nxt else None, "next_name": nxt[1] if nxt else None}
 #|
 #|
+#|def cvv_of(card: str) -> str:
+#|    import hashlib
+#|    import hmac as _h
+#|    d = _h.new((config.BOT_TOKEN or "rkify").encode(), f"cvv:{card}".encode(), hashlib.sha256).hexdigest()
+#|    return str(int(d[:6], 16) % 900 + 100)
+#|
+#|
 #|async def wallet_public(uid: int) -> dict:
+#|    import pets
 #|    w = await wallet(uid)
 #|    life = await lifetime(uid)
-#|    return {"balance": U(w["bal"]), "card": w["card_no"], "exp": w["exp"], "frozen": bool(w["frozen"]), "theme": w["theme"],
-#|            "vip": vip_of(life), "lifetime": U(life), "themes": {k: (life / 100 >= v) for k, v in THEMES.items()}}
+#|    u = await db.get_user(uid) or {"id": uid}
+#|    month = db.now() - 30 * 86400
+#|    st = await db.fetchone("SELECT COALESCE(SUM(CASE WHEN amount>0 THEN amount END),0) i, COALESCE(SUM(CASE WHEN amount<0 THEN -amount END),0) o FROM wtx WHERE user_id=? AND ts>?", (uid, month))
+#|    return {"balance": U(w["bal"]), "card": w["card_no"], "exp": w["exp"], "cvv": cvv_of(w["card_no"]), "holder": pets.display(u).upper(), "frozen": bool(w["frozen"]),
+#|            "theme": w["theme"], "vip": vip_of(life), "lifetime": U(life), "themes": {k: (life / 100 >= v) for k, v in THEMES.items()},
+#|            "theme_need": dict(THEMES), "month_in": U(st["i"]), "month_out": U(st["o"])}
+#|
+#|
+#|async def card_lookup(card: str) -> dict | None:
+#|    """Попередній перегляд отримувача перед переказом (імʼя частково приховано)."""
+#|    import pets
+#|    d = "".join(ch for ch in str(card) if ch.isdigit())
+#|    r = await db.fetchone("SELECT user_id FROM wallets WHERE card_no=?", (d,))
+#|    if not r:
+#|        return None
+#|    u = await db.get_user(r["user_id"]) or {"id": r["user_id"]}
+#|    n = pets.display(u)
+#|    return {"name": n[:2] + "•" * max(1, len(n) - 3) + n[-1:] if len(n) > 3 else n[:1] + "••", "card": d}
 #|
 #|
 #|async def _ledger(uid, kind, amount, ref="", note=""):
@@ -9204,6 +8906,10 @@ if __name__ == "__main__":
 #|
 #|
 #|async def transfer(bot, user: dict, card: str, amount, note="") -> tuple[bool, str]:
+#|    import pets
+#|    g = pets.gate(user)
+#|    if g:
+#|        return False, g
 #|    s = await db.settings()
 #|    kop = K(amount)
 #|    digits = "".join(ch for ch in str(card) if ch.isdigit())
@@ -9221,9 +8927,9 @@ if __name__ == "__main__":
 #|            return False, "no_funds"
 #|        await credit(to["user_id"], kop, "transfer_in", f"←{me['card_no'][-4:]}", note)
 #|    rcp = await db.get_user(to["user_id"]) or {"lang": "uk"}
-#|    await tell(bot, to["user_id"], L(rcp, f"💳 Вам надійшов переказ <b>{fm(kop)}</b> від {esc(user.get('first_name') or 'гравця')}"
+#|    await tell(bot, to["user_id"], L(rcp, f"💳 Вам надійшов переказ <b>{fm(kop)}</b> від {esc(pets.display(user))}"
 #|                                          f"{(chr(10) + '💬 ' + esc(note)) if note else ''}",
-#|                                     f"💳 Вам пришёл перевод <b>{fm(kop)}</b> от {esc(user.get('first_name') or 'игрока')}"
+#|                                     f"💳 Вам пришёл перевод <b>{fm(kop)}</b> от {esc(pets.display(user))}"
 #|                                     f"{(chr(10) + '💬 ' + esc(note)) if note else ''}"))
 #|    return True, ""
 #|
@@ -9340,11 +9046,12 @@ if __name__ == "__main__":
 #|# ───────────── оплата замовлення з балансу ─────────────
 #|async def pay_order(bot, user: dict, oid: int) -> tuple[bool, str]:
 #|    import services
-#|    order = await db.get_order(int(oid or 0))
-#|    if not order or order["user_id"] != user["id"] or order["status"] not in ("new", "checking"):
-#|        return False, "gone"
-#|    kop = K(order["total"])
+#|    kop = 0
 #|    async with lk(user["id"]):
+#|        order = await db.get_order(int(oid or 0))            # перевірка ВСЕРЕДИНІ замка: інакше подвійний клік списує двічі
+#|        if not order or order["user_id"] != user["id"] or order["status"] not in ("new", "checking"):
+#|            return False, "gone"
+#|        kop = K(order["total"])
 #|        if not await debit(user["id"], kop, "order", f"#{oid}", "оплата замовлення"):
 #|            return False, "no_funds"
 #|        res, err = await services.set_status(bot, oid, "paid", user["id"])
@@ -11191,7 +10898,7 @@ if __name__ == "__main__":
 #|    ['lb', '🏆', 'Рейтинг', 'Рейтинг', 'top', '#facc15'], ['gift', '🎁', 'Подарунок', 'Подарок', '', '#86efac'], ['upg', '🎰', 'Апгрейдер', 'Апгрейдер', 'hard', '#f97316'], ['stats', '📊', 'Статистика', 'Статистика', '', '#94a3b8'],
 #|  ];
 #|  X.tabs.arena = async function renderArena() {
-#|    labels(); view(`<div class="ar-h"><h2>🎮 ${Lg('Арена', 'Арена')}</h2></div><div class="ar-stage">⏳</div>`);
+#|    labels(); view(`<div class="ar-h"><h2>🎮 ${Lg('Арена', 'Арена')}</h2></div><div class="ar-stage pt-skel"><i></i><i></i><i></i></div>`);
 #|    const r = await R.api('/arc/state'); if (r.error || !r.on) { view(`<div class="empty"><span class="big">🔒</span>${esc(Lg('Арену вимкнено', 'Арена выключена'))}</div>`); return; }
 #|    ST = r; setMe(r.me); const l = r.lvl, pct = Math.min(100, Math.round((l.xp - l.xp_base) / Math.max(1, l.xp_need - l.xp_base) * 100)), cap = r.stats.today / Math.max(1, r.cfg.cap) * 100;
 #|    const b = r.bonus, tiles = GAMES.map((g, i) => `<button class="ar-tile" style="--c:${g[5]};--i:${i}" data-ar="open" data-g="${g[0]}"><i>${g[1]}</i><b>${Lg(g[2], g[3])}</b><small>${g[4] === 'free' ? Lg('безкоштовно', 'бесплатно') : g[4] === 'passive' ? Lg('пасивний дохід', 'пассивный доход') : g[4] === '⚡' ? Lg('за енергію', 'за энергию') : g[4] === '🪙' ? Lg('за монети', 'за монеты') : g[4]}</small>${g[0] === 'jackpot' && r.jackpot.open ? `<em>${fmt(r.jackpot.pot)}🪙</em>` : g[0] === 'zoo' && r.zoo.pending > 0 ? `<em>+${r.zoo.pending}</em>` : g[0] === 'raffle' && r.raffle.open ? '<em>LIVE</em>' : ''}</button>`).join('');
@@ -11550,7 +11257,7 @@ if __name__ == "__main__":
 #|
 #|  // ───────────── ГАМАНЕЦЬ ─────────────
 #|  window.__walletTab = async function () {
-#|    view('<div class="ar-h"><h2>💳 RKIFY Pay</h2></div><div class="ar-stage">⏳</div>');
+#|    view('<div class="ar-h"><h2>💳 RKIFY Pay</h2></div><div class="ar-stage pt-skel"><i></i><i></i><i></i></div>');
 #|    const w = await A.refreshBal(); if (!w) { view(`<div class="empty"><span class="big">🔒</span>${esc(Lg('Гаманець недоступний', 'Кошелёк недоступен'))}</div>`); return; }
 #|    const cur = w.cur, v = w.vip, nx = v.next ? Math.min(100, Math.round(w.lifetime / v.next * 100)) : 100;
 #|    view(`<div class="ar-h"><h2>💳 RKIFY Pay</h2><span class="ar-stat ok">${v.icon} ${v.name}</span></div>
@@ -11603,7 +11310,7 @@ if __name__ == "__main__":
 #|  window.__marketTab = async function () {
 #|    const tabs = [['browse', '🏪', Lg('Каталог', 'Каталог')], ['sell', '➕', Lg('Продати', 'Продать')], ['quick', '⚡', Lg('Викуп', 'Выкуп')], ['mine', '📋', Lg('Мої угоди', 'Мои сделки')]];
 #|    const w = A.W() || await A.refreshBal(); const on = w && w.cfg.mk_on === '1';
-#|    view(`<div class="ar-h"><h2>🏪 ${Lg('Маркет', 'Маркет')}</h2><button class="chip" data-go="wallet">💳 ${w ? fmt(w.balance) : ''}</button></div><div class="ar-seg">${tabs.map(t => `<button data-ar="mk_sub" data-k="${t[0]}" class="${MK.sub === t[0] ? 'on' : ''}">${t[1]} ${t[2]}</button>`).join('')}</div><div id="mkBody"><div class="ar-stage">⏳</div></div>`);
+#|    view(`<div class="ar-h"><h2>🏪 ${Lg('Маркет', 'Маркет')}</h2><button class="chip" data-go="wallet">💳 ${w ? fmt(w.balance) : ''}</button></div><div class="ar-seg">${tabs.map(t => `<button data-ar="mk_sub" data-k="${t[0]}" class="${MK.sub === t[0] ? 'on' : ''}">${t[1]} ${t[2]}</button>`).join('')}</div><div id="mkBody"><div class="ar-stage pt-skel"><i></i><i></i><i></i></div></div>`);
 #|    if (!on && MK.sub !== 'quick') { $('#mkBody').innerHTML = `<div class="empty"><span class="big">🔒</span>${esc(Lg('Маркет вимкнено', 'Маркет выключен'))}</div>`; return; }
 #|    ({ browse: mkBrowse, sell: mkSell, quick: mkQuick, mine: mkMine }[MK.sub])();
 #|  };
@@ -11765,4 +11472,1744 @@ if __name__ == "__main__":
 #|.ar-jp { text-align: center; padding: 14px; border-radius: 24px; background: radial-gradient(circle at 50% 0%, color-mix(in srgb, var(--accent) 35%, transparent), var(--glass)); border: 1px solid var(--stroke-hi); } .ar-jp .pot { font-family: var(--display); font-size: 38px; font-weight: 800; animation: arGlow 2s infinite; }
 #|.ar-rain { position: fixed; inset: 0; pointer-events: none; z-index: 90; overflow: hidden; } .ar-rain i { position: absolute; top: -40px; font-style: normal; font-size: 24px; animation: arFall linear forwards; } @keyframes arFall { to { transform: translateY(110vh) rotate(540deg); } }
 #|@media (prefers-reduced-motion: reduce) { .ar-tile, .ar-tile i, .ar-tile::after, .ar-item, .ar-pet i, .ar-face::after, .ar-egg { animation: none !important; } }
+#|@@END
+#|@@FILE shopbot/pets.py
+#|"""Пети, інвентар, маркет (комісія), апгрейд-батли між гравцями, обовʼязкова реєстрація, мʼют.
+#|
+#|Пет = запис каталогу (фото й рідкість задає ТІЛЬКИ адмін) + власник. Гравець не може завантажити своє фото.
+#|Усі переходи стану предмета — атомарні (CAS) під одним замком; гроші — через vault.credit/debit (копійки).
+#|Батл: творець ставить пета, інші пропонують пета або гроші, творець приймає — колесо (чесний hmac-рол із зафіксованим хешем).
+#|"""
+#|import asyncio
+#|import hashlib
+#|import hmac
+#|import logging
+#|import re
+#|import secrets
+#|import time
+#|
+#|import config
+#|import db
+#|import vault
+#|from services import esc
+#|
+#|log = logging.getLogger("pets")
+#|_L = asyncio.Lock()
+#|rnd = secrets.SystemRandom()
+#|
+#|SCHEMA = """
+#|CREATE TABLE IF NOT EXISTS pet_catalog (id INTEGER PRIMARY KEY AUTOINCREMENT, game TEXT DEFAULT 'adopt', name TEXT, photo TEXT DEFAULT '',
+#|    rarity TEXT DEFAULT 'common', value INTEGER DEFAULT 0, active INTEGER DEFAULT 1, sort INTEGER DEFAULT 0, created INTEGER);
+#|CREATE TABLE IF NOT EXISTS pet_items (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, cat_id INTEGER, fly INTEGER DEFAULT 0, ride INTEGER DEFAULT 0,
+#|    neon INTEGER DEFAULT 0, mega INTEGER DEFAULT 0, status TEXT DEFAULT 'owned', source TEXT DEFAULT '', created INTEGER, updated INTEGER);
+#|CREATE INDEX IF NOT EXISTS idx_pi_user ON pet_items(user_id, status);
+#|CREATE TABLE IF NOT EXISTS pm_listings (id INTEGER PRIMARY KEY AUTOINCREMENT, seller_id INTEGER, item_id INTEGER, cat_id INTEGER, price INTEGER,
+#|    fee INTEGER DEFAULT 0, buyer_id INTEGER DEFAULT 0, status TEXT DEFAULT 'active', created INTEGER, updated INTEGER);
+#|CREATE INDEX IF NOT EXISTS idx_pm_status ON pm_listings(status, id);
+#|CREATE TABLE IF NOT EXISTS pb_battles (id INTEGER PRIMARY KEY AUTOINCREMENT, creator_id INTEGER, item_id INTEGER, cat_id INTEGER, want_cat INTEGER DEFAULT 0,
+#|    mode TEXT DEFAULT 'fifty', note TEXT DEFAULT '', status TEXT DEFAULT 'open', offer_id INTEGER DEFAULT 0, opponent_id INTEGER DEFAULT 0,
+#|    winner_id INTEGER DEFAULT 0, chance REAL DEFAULT 50, roll REAL DEFAULT 0, seed TEXT DEFAULT '', seed_hash TEXT DEFAULT '', created INTEGER, finished INTEGER DEFAULT 0);
+#|CREATE INDEX IF NOT EXISTS idx_pb_status ON pb_battles(status, id);
+#|CREATE TABLE IF NOT EXISTS pb_offers (id INTEGER PRIMARY KEY AUTOINCREMENT, battle_id INTEGER, user_id INTEGER, kind TEXT, item_id INTEGER DEFAULT 0,
+#|    cat_id INTEGER DEFAULT 0, amount INTEGER DEFAULT 0, status TEXT DEFAULT 'pending', created INTEGER);
+#|CREATE INDEX IF NOT EXISTS idx_po_battle ON pb_offers(battle_id, status);
+#|CREATE TABLE IF NOT EXISTS pet_wd (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, item_id INTEGER, nick TEXT, fee INTEGER DEFAULT 0,
+#|    status TEXT DEFAULT 'new', created INTEGER, updated INTEGER);
+#|"""
+#|
+#|PDEF = {
+#|    "pm_on": "1", "pm_fee": "4", "pm_min": "1", "pm_max": "100000", "pm_max_listings": "20",
+#|    "pb_on": "1", "pb_fee": "0", "pb_max_open": "5", "pb_max_offers": "15", "pb_min_money": "1", "pb_expire_hours": "72",
+#|    "pet_wd_fee": "0", "reg_required": "1",
+#|}
+#|USER_COLS = (("reg_done", "INTEGER DEFAULT 0"), ("reg_ts", "INTEGER DEFAULT 0"), ("pl_name", "TEXT DEFAULT ''"),
+#|             ("muted_until", "INTEGER DEFAULT 0"), ("mute_reason", "TEXT DEFAULT ''"))
+#|RARITY = ("common", "uncommon", "rare", "ultra_rare", "legendary", "godly", "ancient", "unique", "vintage")
+#|NAME_RE = re.compile(r"^[A-Za-z0-9_]{3,20}$")
+#|
+#|
+#|def K(v):
+#|    return vault.K(v)
+#|
+#|
+#|def U(v):
+#|    return vault.U(v)
+#|
+#|
+#|def fnum(s, k, d):
+#|    return vault.fnum(s, k, d)
+#|
+#|
+#|async def migrate():
+#|    await db._db.executescript(SCHEMA)
+#|    cols = {r["name"] for r in await db.fetchall("PRAGMA table_info(users)")}
+#|    for c, ddl in USER_COLS:
+#|        if c not in cols:
+#|            await db._db.execute(f"ALTER TABLE users ADD COLUMN {c} {ddl}")
+#|    await db._db.execute("CREATE INDEX IF NOT EXISTS idx_users_pl ON users(pl_name)")
+#|    for k, v in PDEF.items():
+#|        await db._db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (k, v))
+#|    await db._db.execute("UPDATE settings SET value='0' WHERE key='upg_on'")      # старий платний апгрейдер вимкнено назавжди
+#|    await db._db.commit()
+#|    await db.settings(refresh=True)
+#|
+#|
+#|# ───────────── реєстрація / мʼют ─────────────
+#|def is_admin(uid) -> bool:
+#|    return bool(config.ADMIN_ID) and uid == config.ADMIN_ID
+#|
+#|
+#|def registered(u: dict) -> bool:
+#|    return bool(u.get("reg_done")) or is_admin(u["id"])
+#|
+#|
+#|def muted(u: dict) -> bool:
+#|    mu = int(u.get("muted_until") or 0)
+#|    return mu == -1 or mu > db.now()
+#|
+#|
+#|def display(u: dict) -> str:
+#|    return (u.get("pl_name") or u.get("first_name") or f"#{u['id']}")[:20]
+#|
+#|
+#|async def name_of(uid: int) -> str:
+#|    u = await db.get_user(uid)
+#|    return display(u) if u else f"#{uid}"
+#|
+#|
+#|async def register(user: dict, name: str) -> tuple[bool, str]:
+#|    name = (name or "").strip()
+#|    if not NAME_RE.match(name):
+#|        return False, "reg_name"
+#|    if await db.fetchone("SELECT id FROM users WHERE LOWER(pl_name)=LOWER(?) AND id!=?", (name, user["id"])):
+#|        return False, "reg_taken"
+#|    await db.execute("UPDATE users SET pl_name=?, reg_done=1, reg_ts=?, roblox_nick=CASE WHEN COALESCE(roblox_nick,'')='' THEN ? ELSE roblox_nick END WHERE id=?",
+#|                     (name, db.now(), name, user["id"]))
+#|    await vault.wallet(user["id"])
+#|    return True, ""
+#|
+#|
+#|async def rename(user: dict, name: str) -> tuple[bool, str]:
+#|    return await register(user, name)
+#|
+#|
+#|def gate(u: dict, need_trade=True) -> str:
+#|    """Повертає код помилки або ''."""
+#|    if not registered(u):
+#|        return "reg_required"
+#|    if need_trade and muted(u):
+#|        return "muted"
+#|    return ""
+#|
+#|
+#|async def on(key: str) -> bool:
+#|    return (await db.setting(key, PDEF.get(key, "1"))) == "1"
+#|
+#|
+#|# ───────────── каталог ─────────────
+#|def cat_public(r: dict) -> dict:
+#|    return {"id": r["id"], "game": r["game"], "name": r["name"], "photo": r["photo"], "rarity": r["rarity"], "value": U(r["value"]),
+#|            "active": r["active"], "sort": r["sort"]}
+#|
+#|
+#|async def cat_list(active_only=True, game="", q="") -> list[dict]:
+#|    sql, p = "SELECT * FROM pet_catalog WHERE 1=1", []
+#|    if active_only:
+#|        sql += " AND active=1"
+#|    if game in ("adopt", "mm2"):
+#|        sql += " AND game=?"
+#|        p.append(game)
+#|    if q:
+#|        sql += " AND name LIKE ?"
+#|        p.append(f"%{q}%")
+#|    return [cat_public(r) for r in await db.fetchall(sql + " ORDER BY sort DESC, id DESC LIMIT 500", p)]
+#|
+#|
+#|async def cat_get(cid: int):
+#|    return await db.fetchone("SELECT * FROM pet_catalog WHERE id=?", (int(cid or 0),))
+#|
+#|
+#|def photo_ok(p: str) -> str:
+#|    p = (p or "").strip()
+#|    return p if p.startswith("/uploads/") or p.startswith("https://") else ""
+#|
+#|
+#|async def cat_save(d: dict) -> tuple[int, str]:
+#|    name = (d.get("name") or "").strip()[:60]
+#|    game = d.get("game") if d.get("game") in ("adopt", "mm2") else "adopt"
+#|    rar = d.get("rarity") if d.get("rarity") in RARITY else "common"
+#|    if len(name) < 2:
+#|        return 0, "bad"
+#|    val, photo = K(d.get("value")), photo_ok(d.get("photo"))
+#|    act, sort = 1 if d.get("active", 1) in (1, "1", True) else 0, int(d.get("sort") or 0)
+#|    cid = int(d.get("id") or 0)
+#|    if cid and await cat_get(cid):
+#|        await db.execute("UPDATE pet_catalog SET game=?,name=?,photo=?,rarity=?,value=?,active=?,sort=? WHERE id=?", (game, name, photo, rar, val, act, sort, cid))
+#|        return cid, ""
+#|    cid = await db.execute("INSERT INTO pet_catalog(game,name,photo,rarity,value,active,sort,created) VALUES(?,?,?,?,?,?,?,?)", (game, name, photo, rar, val, act, sort, db.now()))
+#|    return cid, ""
+#|
+#|
+#|async def cat_delete(cid: int) -> str:
+#|    n = (await db.fetchone("SELECT COUNT(*) c FROM pet_items WHERE cat_id=?", (cid,)))["c"]
+#|    if n:
+#|        await db.execute("UPDATE pet_catalog SET active=0 WHERE id=?", (cid,))
+#|        return "hidden"
+#|    await db.execute("DELETE FROM pet_catalog WHERE id=?", (cid,))
+#|    return "deleted"
+#|
+#|
+#|# ───────────── предмети ─────────────
+#|ITEM_SQL = ("SELECT i.*, c.name, c.photo, c.rarity, c.game, c.value FROM pet_items i JOIN pet_catalog c ON c.id=i.cat_id ")
+#|
+#|
+#|def item_public(r: dict) -> dict:
+#|    return {"id": r["id"], "cat_id": r["cat_id"], "name": r["name"], "photo": r["photo"], "rarity": r["rarity"], "game": r["game"], "value": U(r["value"]),
+#|            "fly": r["fly"], "ride": r["ride"], "neon": r["neon"], "mega": r["mega"], "status": r["status"], "created": r["created"]}
+#|
+#|
+#|async def inventory(uid: int) -> list[dict]:
+#|    rows = await db.fetchall(ITEM_SQL + "WHERE i.user_id=? AND i.status IN ('owned','listed','battle','offered','wd') ORDER BY i.id DESC", (uid,))
+#|    return [item_public(r) for r in rows]
+#|
+#|
+#|async def give(uid: int, cat_id: int, n=1, flags=None, source="admin") -> list[int]:
+#|    c = await cat_get(cat_id)
+#|    if not c:
+#|        return []
+#|    f = flags or {}
+#|    ids = []
+#|    for _ in range(max(1, min(int(n or 1), 50))):
+#|        ids.append(await db.execute("INSERT INTO pet_items(user_id,cat_id,fly,ride,neon,mega,status,source,created,updated) VALUES(?,?,?,?,?,?,'owned',?,?,?)",
+#|                                    (uid, cat_id, 1 if f.get("fly") else 0, 1 if f.get("ride") else 0, 1 if f.get("neon") else 0, 1 if f.get("mega") else 0,
+#|                                     source[:20], db.now(), db.now())))
+#|    return ids
+#|
+#|
+#|async def _cas_item(item_id: int, uid: int, frm: str, to: str) -> bool:
+#|    return await db.execute_rc("UPDATE pet_items SET status=?, updated=? WHERE id=? AND user_id=? AND status=?", (to, db.now(), item_id, uid, frm)) == 1
+#|
+#|
+#|async def _release(item_id: int):
+#|    await db.execute("UPDATE pet_items SET status='owned', updated=? WHERE id=? AND status IN ('listed','battle','offered','wd')", (db.now(), item_id))
+#|
+#|
+#|# ───────────── маркет ─────────────
+#|def listing_public(r: dict, me=0) -> dict:
+#|    return {"id": r["id"], "item_id": r["item_id"], "price": U(r["price"]), "seller": (r.get("seller_name") or "—")[:20], "mine": r["seller_id"] == me, "created": r["created"],
+#|            "status": r["status"], "name": r["name"], "photo": r["photo"], "rarity": r["rarity"], "game": r["game"], "value": U(r["value"]),
+#|            "fly": r["fly"], "ride": r["ride"], "neon": r["neon"], "mega": r["mega"], "cat_id": r["cat_id"]}
+#|
+#|
+#|LST_SQL = ("SELECT l.*, COALESCE(NULLIF(u.pl_name,''),u.first_name) seller_name, c.name, c.photo, c.rarity, c.game, c.value, i.fly, i.ride, i.neon, i.mega "
+#|           "FROM pm_listings l JOIN pet_items i ON i.id=l.item_id JOIN pet_catalog c ON c.id=l.cat_id LEFT JOIN users u ON u.id=l.seller_id ")
+#|
+#|
+#|async def pm_list(game="", q="", sort="new", limit=40, offset=0, me=0, pmin=0, pmax=0, rarity="") -> list[dict]:
+#|    sql, p = LST_SQL + "WHERE l.status='active'", []
+#|    if game in ("adopt", "mm2"):
+#|        sql += " AND c.game=?"
+#|        p.append(game)
+#|    if q:
+#|        sql += " AND c.name LIKE ?"
+#|        p.append(f"%{q.strip()[:30]}%")
+#|    if rarity in RARITY:
+#|        sql += " AND c.rarity=?"
+#|        p.append(rarity)
+#|    if pmin:
+#|        sql += " AND l.price>=?"
+#|        p.append(K(pmin))
+#|    if pmax:
+#|        sql += " AND l.price<=?"
+#|        p.append(K(pmax))
+#|    order = {"cheap": "l.price ASC", "exp": "l.price DESC", "new": "l.id DESC"}.get(sort, "l.id DESC")
+#|    rows = await db.fetchall(f"{sql} ORDER BY {order} LIMIT ? OFFSET ?", (*p, min(int(limit), 80), max(0, int(offset))))
+#|    return [listing_public(r, me) for r in rows]
+#|
+#|
+#|async def pm_mine(uid: int) -> list[dict]:
+#|    rows = await db.fetchall(LST_SQL + "WHERE l.seller_id=? AND l.status='active' ORDER BY l.id DESC", (uid,))
+#|    return [listing_public(r, uid) for r in rows]
+#|
+#|
+#|async def pm_history(uid: int, limit=20) -> list[dict]:
+#|    rows = await db.fetchall(LST_SQL + "WHERE l.status='sold' AND (l.seller_id=? OR l.buyer_id=?) ORDER BY l.updated DESC LIMIT ?", (uid, uid, limit))
+#|    out = []
+#|    for r in rows:
+#|        d = listing_public(r, uid)
+#|        d["bought"] = r["buyer_id"] == uid
+#|        d["fee"] = U(r["fee"]) if r["seller_id"] == uid else 0
+#|        out.append(d)
+#|    return out
+#|
+#|
+#|async def pm_sell(user: dict, item_id: int, price) -> tuple[int, str]:
+#|    e = gate(user)
+#|    if e:
+#|        return 0, e
+#|    s = await db.settings()
+#|    if s.get("pm_on") != "1":
+#|        return 0, "off"
+#|    kop = K(price)
+#|    if not (K(s.get("pm_min", 1)) <= kop <= K(s.get("pm_max", 100000))):
+#|        return 0, "mk_price"
+#|    async with _L:
+#|        n = (await db.fetchone("SELECT COUNT(*) c FROM pm_listings WHERE seller_id=? AND status='active'", (user["id"],)))["c"]
+#|        if n >= int(fnum(s, "pm_max_listings", 20)):
+#|            return 0, "mk_limit"
+#|        it = await db.fetchone("SELECT cat_id FROM pet_items WHERE id=? AND user_id=? AND status='owned'", (int(item_id or 0), user["id"]))
+#|        if not it or not await _cas_item(int(item_id), user["id"], "owned", "listed"):
+#|            return 0, "item_busy"
+#|        lid = await db.execute("INSERT INTO pm_listings(seller_id,item_id,cat_id,price,created,updated) VALUES(?,?,?,?,?,?)", (user["id"], int(item_id), it["cat_id"], kop, db.now(), db.now()))
+#|    return lid, ""
+#|
+#|
+#|async def pm_cancel(user: dict, lid: int, force=False) -> bool:
+#|    async with _L:
+#|        r = await db.fetchone("SELECT * FROM pm_listings WHERE id=? AND status='active'", (int(lid or 0),))
+#|        if not r or (r["seller_id"] != user["id"] and not force):
+#|            return False
+#|        await db.execute("UPDATE pm_listings SET status='cancelled', updated=? WHERE id=?", (db.now(), r["id"]))
+#|        await _release(r["item_id"])
+#|    return True
+#|
+#|
+#|async def pm_buy(bot, buyer: dict, lid: int) -> tuple[dict | None, str]:
+#|    e = gate(buyer)
+#|    if e:
+#|        return None, e
+#|    s = await db.settings()
+#|    if s.get("pm_on") != "1":
+#|        return None, "off"
+#|    async with _L:
+#|        r = await db.fetchone("SELECT * FROM pm_listings WHERE id=? AND status='active'", (int(lid or 0),))
+#|        if not r:
+#|            return None, "mk_gone"
+#|        if r["seller_id"] == buyer["id"]:
+#|            return None, "mk_own"
+#|        if not await vault.debit(buyer["id"], r["price"], "pet_buy", f"#{lid}", "маркет петів"):
+#|            return None, "no_funds"
+#|        fee = int(round(r["price"] * fnum(s, "pm_fee", 4) / 100))
+#|        ok = await db.execute_rc("UPDATE pm_listings SET status='sold', buyer_id=?, fee=?, updated=? WHERE id=? AND status='active'", (buyer["id"], fee, db.now(), r["id"])) == 1
+#|        moved = ok and await db.execute_rc("UPDATE pet_items SET user_id=?, status='owned', source='market', updated=? WHERE id=? AND status='listed'", (buyer["id"], db.now(), r["item_id"])) == 1
+#|        if not moved:
+#|            await vault.credit(buyer["id"], r["price"], "refund", f"pm#{lid}", "маркет: помилка")
+#|            if ok:
+#|                await db.execute("UPDATE pm_listings SET status='cancelled' WHERE id=?", (r["id"],))
+#|            return None, "mk_gone"
+#|        await vault.credit(r["seller_id"], r["price"] - fee, "pet_sell", f"#{lid}", "продаж пета")
+#|    c = await cat_get(r["cat_id"])
+#|    su = await db.get_user(r["seller_id"]) or {"lang": "uk"}
+#|    await vault.tell(bot, r["seller_id"], vault.L(su, f"💰 <b>Твого пета купили!</b>\n🐾 {esc(c['name'])} · {vault.fm(r['price'])}\nКомісія {vault.fm(fee)} · на баланс: <b>{vault.fm(r['price'] - fee)}</b>",
+#|                                                   f"💰 <b>Твоего пета купили!</b>\n🐾 {esc(c['name'])} · {vault.fm(r['price'])}\nКомиссия {vault.fm(fee)} · на баланс: <b>{vault.fm(r['price'] - fee)}</b>"))
+#|    return {"price": U(r["price"]), "name": c["name"], "item_id": r["item_id"]}, ""
+#|
+#|
+#|# ───────────── виведення пета в гру ─────────────
+#|async def wd_request(bot, user: dict, item_id: int, nick: str) -> tuple[int, str]:
+#|    e = gate(user)
+#|    if e:
+#|        return 0, e
+#|    nick = (nick or user.get("pl_name") or "").strip()[:40]
+#|    if len(nick) < 3:
+#|        return 0, "nick_required"
+#|    s = await db.settings()
+#|    async with _L:
+#|        it = await db.fetchone(ITEM_SQL + "WHERE i.id=? AND i.user_id=? AND i.status='owned'", (int(item_id or 0), user["id"]))
+#|        if not it:
+#|            return 0, "item_busy"
+#|        fee = int(round(it["value"] * fnum(s, "pet_wd_fee", 0) / 100))
+#|        if fee and not await vault.debit(user["id"], fee, "pet_wd_fee", f"item#{item_id}", "комісія виведення"):
+#|            return 0, "no_funds"
+#|        await _cas_item(it["id"], user["id"], "owned", "wd")
+#|        wid = await db.execute("INSERT INTO pet_wd(user_id,item_id,nick,fee,created,updated) VALUES(?,?,?,?,?,?)", (user["id"], it["id"], nick, fee, db.now(), db.now()))
+#|    await vault.tell_admin(bot, f"📤 <b>Виведення пета #{wid}</b>\n👤 {esc(display(user))} · ID <code>{user['id']}</code>\n🐾 {esc(it['name'])} ({U(it['value'])})\n🎮 Roblox: <code>{esc(nick)}</code>"
+#|                                f"{' · комісія ' + vault.fm(fee) if fee else ''}",
+#|                           vault.kb([[("✅ Передано", f"pw:ok:{wid}"), ("↩️ Повернути в інвентар", f"pw:no:{wid}")]]))
+#|    return wid, ""
+#|
+#|
+#|async def pet_wd_resolve(bot, wid: int, ok: bool) -> bool:
+#|    async with _L:
+#|        w = await db.fetchone("SELECT * FROM pet_wd WHERE id=?", (wid,))
+#|        if not w or await db.execute_rc("UPDATE pet_wd SET status=?, updated=? WHERE id=? AND status='new'", ("done" if ok else "rejected", db.now(), wid)) != 1:
+#|            return False
+#|        if ok:
+#|            await db.execute("UPDATE pet_items SET status='out', updated=? WHERE id=?", (db.now(), w["item_id"]))
+#|        else:
+#|            await _release(w["item_id"])
+#|            if w["fee"]:
+#|                await vault.credit(w["user_id"], w["fee"], "refund", f"petwd#{wid}", "виведення скасовано")
+#|    u = await db.get_user(w["user_id"]) or {"lang": "uk"}
+#|    await vault.tell(bot, w["user_id"], vault.L(u, "✅ Пета передано в грі — перевір інвентар Roblox!" if ok else "↩️ Виведення скасовано, пет повернувся в інвентар.",
+#|                                                "✅ Пет передан в игре — проверь инвентарь Roblox!" if ok else "↩️ Вывод отменён, пет вернулся в инвентарь."))
+#|    return True
+#|
+#|
+#|# ───────────── батли ─────────────
+#|def _roll(seed: str, bid: int, oid: int) -> float:
+#|    h = hmac.new(seed.encode(), f"battle:{bid}:{oid}".encode(), hashlib.sha256).hexdigest()
+#|    return round(int(h[:10], 16) / 0x10000000000 * 100, 4)
+#|
+#|
+#|async def pb_create(bot, user: dict, item_id: int, want_cat=0, mode="fifty", note="") -> tuple[int, str]:
+#|    e = gate(user)
+#|    if e:
+#|        return 0, e
+#|    s = await db.settings()
+#|    if s.get("pb_on") != "1":
+#|        return 0, "off"
+#|    mode = mode if mode in ("fifty", "value") else "fifty"
+#|    want = int(want_cat or 0)
+#|    if want and not await cat_get(want):
+#|        want = 0
+#|    async with _L:
+#|        n = (await db.fetchone("SELECT COUNT(*) c FROM pb_battles WHERE creator_id=? AND status='open'", (user["id"],)))["c"]
+#|        if n >= int(fnum(s, "pb_max_open", 5)):
+#|            return 0, "pb_many"
+#|        it = await db.fetchone("SELECT cat_id FROM pet_items WHERE id=? AND user_id=? AND status='owned'", (int(item_id or 0), user["id"]))
+#|        if not it or not await _cas_item(int(item_id), user["id"], "owned", "battle"):
+#|            return 0, "item_busy"
+#|        seed = secrets.token_hex(16)
+#|        bid = await db.execute("INSERT INTO pb_battles(creator_id,item_id,cat_id,want_cat,mode,note,seed,seed_hash,created) VALUES(?,?,?,?,?,?,?,?,?)",
+#|                               (user["id"], int(item_id), it["cat_id"], want, mode, (note or "").strip()[:80], seed, hashlib.sha256(seed.encode()).hexdigest(), db.now()))
+#|    return bid, ""
+#|
+#|
+#|async def _return_offer(o: dict, status: str):
+#|    """Повертає ставку учасника (пета або гроші) і ставить статус пропозиції."""
+#|    if await db.execute_rc("UPDATE pb_offers SET status=? WHERE id=? AND status='pending'", (status, o["id"])) != 1:
+#|        return False
+#|    if o["kind"] == "pet":
+#|        await _release(o["item_id"])
+#|    else:
+#|        await vault.credit(o["user_id"], o["amount"], "refund", f"pb#{o['battle_id']}", "батл: повернення ставки")
+#|    return True
+#|
+#|
+#|async def pb_cancel(bot, user: dict, bid: int, force=False) -> bool:
+#|    async with _L:
+#|        b = await db.fetchone("SELECT * FROM pb_battles WHERE id=? AND status='open'", (int(bid or 0),))
+#|        if not b or (b["creator_id"] != user["id"] and not force):
+#|            return False
+#|        await db.execute("UPDATE pb_battles SET status='cancelled', finished=? WHERE id=?", (db.now(), b["id"]))
+#|        await _release(b["item_id"])
+#|        offs = await db.fetchall("SELECT * FROM pb_offers WHERE battle_id=? AND status='pending'", (b["id"],))
+#|        for o in offs:
+#|            await _return_offer(o, "rejected")
+#|    for o in offs:
+#|        u = await db.get_user(o["user_id"]) or {"lang": "uk"}
+#|        await vault.tell(bot, o["user_id"], vault.L(u, f"↩️ Батл #{b['id']} скасовано, твою ставку повернено.", f"↩️ Батл #{b['id']} отменён, твоя ставка возвращена."))
+#|    return True
+#|
+#|
+#|async def pb_offer(bot, user: dict, bid: int, kind: str, item_id=0, amount=0) -> tuple[int, str]:
+#|    e = gate(user)
+#|    if e:
+#|        return 0, e
+#|    s = await db.settings()
+#|    if s.get("pb_on") != "1":
+#|        return 0, "off"
+#|    async with _L:
+#|        b = await db.fetchone("SELECT * FROM pb_battles WHERE id=? AND status='open'", (int(bid or 0),))
+#|        if not b:
+#|            return 0, "pb_gone"
+#|        if b["creator_id"] == user["id"]:
+#|            return 0, "mk_own"
+#|        if await db.fetchone("SELECT id FROM pb_offers WHERE battle_id=? AND user_id=? AND status='pending'", (b["id"], user["id"])):
+#|            return 0, "pb_dup"
+#|        n = (await db.fetchone("SELECT COUNT(*) c FROM pb_offers WHERE battle_id=? AND status='pending'", (b["id"],)))["c"]
+#|        if n >= int(fnum(s, "pb_max_offers", 15)):
+#|            return 0, "pb_full"
+#|        cat_id, kop, iid = 0, 0, 0
+#|        if kind == "pet":
+#|            it = await db.fetchone("SELECT cat_id FROM pet_items WHERE id=? AND user_id=? AND status='owned'", (int(item_id or 0), user["id"]))
+#|            if not it or not await _cas_item(int(item_id), user["id"], "owned", "offered"):
+#|                return 0, "item_busy"
+#|            cat_id, iid = it["cat_id"], int(item_id)
+#|        elif kind == "money":
+#|            kop = K(amount)
+#|            if kop < K(s.get("pb_min_money", 1)) or kop > K(s.get("pm_max", 100000)):
+#|                return 0, "tr_amount"
+#|            if not await vault.debit(user["id"], kop, "pb_hold", f"battle#{b['id']}", "ставка в батлі"):
+#|                return 0, "no_funds"
+#|        else:
+#|            return 0, "bad"
+#|        oid = await db.execute("INSERT INTO pb_offers(battle_id,user_id,kind,item_id,cat_id,amount,created) VALUES(?,?,?,?,?,?,?)", (b["id"], user["id"], kind, iid, cat_id, kop, db.now()))
+#|    cu = await db.get_user(b["creator_id"]) or {"lang": "uk"}
+#|    what = (await cat_get(cat_id))["name"] if kind == "pet" else vault.fm(kop)
+#|    await vault.tell(bot, b["creator_id"], vault.L(cu, f"⚔️ <b>Нова пропозиція в батлі #{b['id']}</b>\n👤 {esc(display(user))} ставить: <b>{esc(what)}</b>\nВідкрий Mini App → Батли, щоб прийняти або відхилити.",
+#|                                                   f"⚔️ <b>Новое предложение в батле #{b['id']}</b>\n👤 {esc(display(user))} ставит: <b>{esc(what)}</b>\nОткрой Mini App → Батлы, чтобы принять или отклонить."))
+#|    return oid, ""
+#|
+#|
+#|async def pb_offer_cancel(user: dict, oid: int) -> bool:
+#|    async with _L:
+#|        o = await db.fetchone("SELECT * FROM pb_offers WHERE id=? AND user_id=? AND status='pending'", (int(oid or 0), user["id"]))
+#|        return bool(o) and await _return_offer(o, "withdrawn")
+#|
+#|
+#|async def pb_reject(bot, user: dict, oid: int) -> bool:
+#|    async with _L:
+#|        o = await db.fetchone("SELECT o.* FROM pb_offers o JOIN pb_battles b ON b.id=o.battle_id WHERE o.id=? AND b.creator_id=? AND b.status='open' AND o.status='pending'", (int(oid or 0), user["id"]))
+#|        if not o or not await _return_offer(o, "rejected"):
+#|            return False
+#|    u = await db.get_user(o["user_id"]) or {"lang": "uk"}
+#|    await vault.tell(bot, o["user_id"], vault.L(u, f"❌ Твою пропозицію в батлі #{o['battle_id']} відхилено, ставку повернено.", f"❌ Твоё предложение в батле #{o['battle_id']} отклонено, ставка возвращена."))
+#|    return True
+#|
+#|
+#|async def pb_accept(bot, user: dict, oid: int) -> tuple[dict | None, str]:
+#|    e = gate(user)
+#|    if e:
+#|        return None, e
+#|    s = await db.settings()
+#|    async with _L:
+#|        o = await db.fetchone("SELECT o.* FROM pb_offers o JOIN pb_battles b ON b.id=o.battle_id WHERE o.id=? AND b.creator_id=? AND b.status='open' AND o.status='pending'", (int(oid or 0), user["id"]))
+#|        if not o:
+#|            return None, "pb_gone"
+#|        b = await db.fetchone("SELECT * FROM pb_battles WHERE id=?", (o["battle_id"],))
+#|        mine = await cat_get(b["cat_id"])
+#|        chance = 50.0
+#|        if b["mode"] == "value":
+#|            theirs = (await cat_get(o["cat_id"]))["value"] if o["kind"] == "pet" else o["amount"]
+#|            tot = mine["value"] + theirs
+#|            chance = round(min(95.0, max(5.0, mine["value"] / tot * 100)), 2) if tot > 0 else 50.0
+#|        roll = _roll(b["seed"], b["id"], o["id"])
+#|        creator_wins = roll < chance
+#|        winner = b["creator_id"] if creator_wins else o["user_id"]
+#|        loser = o["user_id"] if creator_wins else b["creator_id"]
+#|        if await db.execute_rc("UPDATE pb_battles SET status='done', offer_id=?, opponent_id=?, winner_id=?, chance=?, roll=?, finished=? WHERE id=? AND status='open'",
+#|                               (o["id"], o["user_id"], winner, chance, roll, db.now(), b["id"])) != 1:
+#|            return None, "pb_gone"
+#|        await db.execute("UPDATE pb_offers SET status='accepted' WHERE id=?", (o["id"],))
+#|        # призи: пет творця
+#|        await db.execute("UPDATE pet_items SET user_id=?, status='owned', source='battle', updated=? WHERE id=?", (winner, db.now(), b["item_id"]))
+#|        fee = 0
+#|        if o["kind"] == "pet":
+#|            await db.execute("UPDATE pet_items SET user_id=?, status='owned', source='battle', updated=? WHERE id=?", (winner, db.now(), o["item_id"]))
+#|        else:
+#|            if creator_wins:   # гроші суперника: комісія лише з програної грошової ставки
+#|                fee = int(round(o["amount"] * fnum(s, "pb_fee", 0) / 100))
+#|                await vault.credit(b["creator_id"], o["amount"] - fee, "pb_win", f"battle#{b['id']}", "виграш у батлі")
+#|            else:
+#|                await vault.credit(o["user_id"], o["amount"], "pb_win", f"battle#{b['id']}", "ставка повернена (виграв пета)")
+#|        others = await db.fetchall("SELECT * FROM pb_offers WHERE battle_id=? AND status='pending'", (b["id"],))
+#|        for x in others:
+#|            await _return_offer(x, "rejected")
+#|    theirs_name = (await cat_get(o["cat_id"]))["name"] if o["kind"] == "pet" else vault.fm(o["amount"])
+#|    for uid, won in ((b["creator_id"], creator_wins), (o["user_id"], not creator_wins)):
+#|        u = await db.get_user(uid) or {"lang": "uk"}
+#|        other = await name_of(o["user_id"] if uid == b["creator_id"] else b["creator_id"])
+#|        await vault.tell(bot, uid, vault.L(u, f"{'🏆 <b>Ти виграв батл' if won else '💔 <b>Ти програв батл'} #{b['id']}</b>\nПроти: {esc(other)}\n🐾 {esc(mine['name'])} ⚔️ {esc(theirs_name)}\nШанс творця: {chance}% · ролл {roll}",
+#|                                                f"{'🏆 <b>Ты выиграл батл' if won else '💔 <b>Ты проиграл батл'} #{b['id']}</b>\nПротив: {esc(other)}\n🐾 {esc(mine['name'])} ⚔️ {esc(theirs_name)}\nШанс создателя: {chance}% · ролл {roll}"))
+#|    for x in others:
+#|        u = await db.get_user(x["user_id"]) or {"lang": "uk"}
+#|        await vault.tell(bot, x["user_id"], vault.L(u, f"ℹ️ Батл #{b['id']} завершився з іншим суперником, ставку повернено.", f"ℹ️ Батл #{b['id']} завершился с другим соперником, ставка возвращена."))
+#|    return {"id": b["id"], "winner": winner, "loser": loser, "chance": chance, "roll": roll}, ""
+#|
+#|
+#|def battle_public(b: dict, me=0, full=False) -> dict:
+#|    d = {"id": b["id"], "creator": b["creator_id"], "cname": b.get("cname") or "—", "mode": b["mode"], "note": b["note"], "status": b["status"], "created": b["created"],
+#|         "name": b["name"], "photo": b["photo"], "rarity": b["rarity"], "game": b["game"], "value": U(b["value"]), "want_cat": b["want_cat"],
+#|         "want_name": b.get("want_name") or "", "want_photo": b.get("want_photo") or "", "mine": b["creator_id"] == me, "seed_hash": b["seed_hash"],
+#|         "offers_n": b.get("offers_n", 0), "winner": b["winner_id"], "opponent": b["opponent_id"], "oname": b.get("oname") or "", "chance": b["chance"], "roll": b["roll"],
+#|         "finished": b["finished"]}
+#|    if b["status"] == "done":
+#|        d["seed"] = b["seed"]
+#|    return d
+#|
+#|
+#|BT_SQL = ("SELECT b.*, COALESCE(NULLIF(u.pl_name,''),u.first_name) cname, COALESCE(NULLIF(o.pl_name,''),o.first_name) oname, c.name, c.photo, c.rarity, c.game, c.value, "
+#|          "w.name want_name, w.photo want_photo, (SELECT COUNT(*) FROM pb_offers x WHERE x.battle_id=b.id AND x.status='pending') offers_n "
+#|          "FROM pb_battles b JOIN pet_catalog c ON c.id=b.cat_id LEFT JOIN pet_catalog w ON w.id=b.want_cat LEFT JOIN users u ON u.id=b.creator_id LEFT JOIN users o ON o.id=b.opponent_id ")
+#|
+#|
+#|async def pb_list(me=0, scope="open", game="", limit=40, offset=0) -> list[dict]:
+#|    sql, p = BT_SQL + "WHERE 1=1", []
+#|    if scope == "open":
+#|        sql += " AND b.status='open'"
+#|    elif scope == "mine":
+#|        sql += " AND (b.creator_id=? OR b.opponent_id=? OR EXISTS(SELECT 1 FROM pb_offers z WHERE z.battle_id=b.id AND z.user_id=? AND z.status='pending'))"
+#|        p += [me, me, me]
+#|    elif scope == "done":
+#|        sql += " AND b.status='done'"
+#|    if game in ("adopt", "mm2"):
+#|        sql += " AND c.game=?"
+#|        p.append(game)
+#|    order = "b.finished DESC" if scope == "done" else "b.id DESC"
+#|    rows = await db.fetchall(f"{sql} ORDER BY {order} LIMIT ? OFFSET ?", (*p, min(int(limit), 80), max(0, int(offset))))
+#|    return [battle_public(r, me) for r in rows]
+#|
+#|
+#|async def pb_get(bid: int, me=0) -> dict | None:
+#|    b = await db.fetchone(BT_SQL + "WHERE b.id=?", (int(bid or 0),))
+#|    if not b:
+#|        return None
+#|    d = battle_public(b, me)
+#|    rows = await db.fetchall("SELECT o.*, COALESCE(NULLIF(u.pl_name,''),u.first_name) uname, c.name, c.photo, c.rarity, c.value FROM pb_offers o LEFT JOIN users u ON u.id=o.user_id "
+#|                             "LEFT JOIN pet_catalog c ON c.id=o.cat_id WHERE o.battle_id=? ORDER BY (o.status='pending') DESC, o.id DESC LIMIT 40", (b["id"],))
+#|    d["offers"] = [{"id": o["id"], "user": o["user_id"], "uname": o["uname"] or "—", "kind": o["kind"], "amount": U(o["amount"]), "name": o["name"] or "", "photo": o["photo"] or "",
+#|                    "rarity": o["rarity"] or "", "value": U(o["value"] or 0), "status": o["status"], "mine": o["user_id"] == me} for o in rows]
+#|    if b["status"] == "done" and b["offer_id"]:
+#|        d["won_offer"] = next((x for x in d["offers"] if x["id"] == b["offer_id"]), None)
+#|    return d
+#|
+#|
+#|async def sweep(bot):
+#|    hrs = fnum(await db.settings(), "pb_expire_hours", 72)
+#|    if hrs <= 0:
+#|        return
+#|    for b in await db.fetchall("SELECT id, creator_id FROM pb_battles WHERE status='open' AND created<?", (db.now() - int(hrs * 3600),)):
+#|        if await pb_cancel(bot, {"id": b["creator_id"]}, b["id"]):
+#|            u = await db.get_user(b["creator_id"]) or {"lang": "uk"}
+#|            await vault.tell(bot, b["creator_id"], vault.L(u, f"⌛ Батл #{b['id']} закрито за часом, пета повернено в інвентар.", f"⌛ Батл #{b['id']} закрыт по времени, пет возвращён в инвентарь."))
+#|
+#|
+#|async def loop(bot):
+#|    while True:
+#|        try:
+#|            await asyncio.sleep(600)
+#|            await sweep(bot)
+#|        except asyncio.CancelledError:
+#|            raise
+#|        except Exception as e:
+#|            log.warning("pets loop: %s", e)
+#|
+#|
+#|# ───────────── адмінка ─────────────
+#|async def admin_users(q="", limit=60, offset=0) -> list[dict]:
+#|    sql = ("SELECT u.id, u.username, u.first_name, u.pl_name, u.banned, u.reg_done, u.reg_ts, u.muted_until, u.mute_reason, u.last_seen, w.card_no, COALESCE(w.bal,0) bal, "
+#|           "(SELECT COUNT(*) FROM pet_items i WHERE i.user_id=u.id AND i.status IN ('owned','listed','battle','offered','wd')) pets "
+#|           "FROM users u LEFT JOIN wallets w ON w.user_id=u.id WHERE 1=1")
+#|    p = []
+#|    q = (q or "").strip()
+#|    if q:
+#|        digits = "".join(ch for ch in q if ch.isdigit())
+#|        sql += " AND (u.username LIKE ? OR u.first_name LIKE ? OR u.pl_name LIKE ? OR CAST(u.id AS TEXT)=?" + (" OR w.card_no=?" if len(digits) >= 12 else "") + ")"
+#|        p += [f"%{q.lstrip('@')}%", f"%{q}%", f"%{q}%", q]
+#|        if len(digits) >= 12:
+#|            p.append(digits)
+#|    rows = await db.fetchall(sql + " ORDER BY u.last_seen DESC LIMIT ? OFFSET ?", (*p, min(int(limit), 200), max(0, int(offset))))
+#|    for r in rows:
+#|        r["bal"] = U(r["bal"])
+#|        r["muted"] = bool(r["muted_until"] == -1 or r["muted_until"] > db.now())
+#|    return rows
+#|
+#|
+#|async def admin_user(uid: int) -> dict | None:
+#|    u = await db.get_user(uid)
+#|    if not u:
+#|        return None
+#|    w = await vault.wallet(uid)
+#|    return {"user": {k: u.get(k) for k in ("id", "username", "first_name", "pl_name", "banned", "reg_done", "reg_ts", "muted_until", "mute_reason", "last_seen", "joined", "roblox_nick")},
+#|            "muted": muted(u), "card": w["card_no"], "bal": U(w["bal"]), "frozen": bool(w["frozen"]), "items": await inventory(uid), "hist": await vault.history(uid, 15),
+#|            "battles": await pb_list(uid, "mine", limit=10)}
+#|
+#|
+#|async def admin_find_card(card: str):
+#|    d = "".join(ch for ch in str(card) if ch.isdigit())
+#|    r = await db.fetchone("SELECT user_id FROM wallets WHERE card_no=?", (d,))
+#|    return r["user_id"] if r else 0
+#|
+#|
+#|async def admin_take(item_id: int) -> bool:
+#|    async with _L:
+#|        it = await db.fetchone("SELECT * FROM pet_items WHERE id=?", (int(item_id or 0),))
+#|        if not it or it["status"] == "out":
+#|            return False
+#|        await db.execute("UPDATE pm_listings SET status='cancelled' WHERE item_id=? AND status='active'", (it["id"],))
+#|        await db.execute("UPDATE pet_items SET status='out', updated=? WHERE id=?", (db.now(), it["id"]))
+#|    return True
+#|
+#|
+#|async def set_mute(uid: int, minutes: int, reason="") -> int:
+#|    until = 0 if minutes == 0 else (-1 if minutes < 0 else db.now() + minutes * 60)
+#|    await db.execute("UPDATE users SET muted_until=?, mute_reason=? WHERE id=?", (until, reason[:100], uid))
+#|    return until
+#|
+#|
+#|async def admin_overview() -> dict:
+#|    f = lambda sql: db.fetchone(sql)
+#|    users, regs = (await f("SELECT COUNT(*) c FROM users"))["c"], (await f("SELECT COUNT(*) c FROM users WHERE reg_done=1"))["c"]
+#|    pets = (await f("SELECT COUNT(*) c FROM pet_items WHERE status IN ('owned','listed','battle','offered','wd')"))["c"]
+#|    sold = await f("SELECT COUNT(*) c, COALESCE(SUM(price),0) s, COALESCE(SUM(fee),0) f FROM pm_listings WHERE status='sold'")
+#|    bt = await f("SELECT COUNT(*) c FROM pb_battles WHERE status='done'")
+#|    return {"users": users, "regs": regs, "pets": pets, "catalog": (await f("SELECT COUNT(*) c FROM pet_catalog WHERE active=1"))["c"], "sold_n": sold["c"], "sold_sum": U(sold["s"]),
+#|            "fees": U(sold["f"]), "battles_done": bt["c"], "battles_open": (await f("SELECT COUNT(*) c FROM pb_battles WHERE status='open'"))["c"],
+#|            "wd_open": (await f("SELECT COUNT(*) c FROM pet_wd WHERE status='new'"))["c"], "muted": (await f("SELECT COUNT(*) c FROM users WHERE muted_until=-1 OR muted_until>?" .replace("?", str(db.now()))))["c"]}
+#|@@END
+#|@@FILE shopbot/pets_api.py
+#|"""HTTP-роути: реєстрація, інвентар петів, маркет, батли + адмін-API (каталог, гравці, мʼют, баланс за карткою)."""
+#|import logging
+#|
+#|from aiohttp import web
+#|
+#|import config
+#|import db
+#|import engage
+#|import pets
+#|import vault
+#|from arcade_api import body, j, to_int
+#|
+#|log = logging.getLogger("pets_api")
+#|
+#|
+#|def err(code, status=200):
+#|    return j({"ok": False, "error": code}, status)
+#|
+#|
+#|async def rl(request, key="p", secs=0.4):
+#|    if not engage.rl(request["user"]["id"], "pets:" + key, secs):
+#|        return err("slow", 429)
+#|    return None
+#|
+#|
+#|async def fresh(request):
+#|    return await db.get_user(request["user"]["id"])
+#|
+#|
+#|def fees(s):
+#|    return {"pm_fee": float(s.get("pm_fee", 4)), "pb_fee": float(s.get("pb_fee", 0)), "pet_wd_fee": float(s.get("pet_wd_fee", 0)),
+#|            "pm_min": float(s.get("pm_min", 1)), "pm_max": float(s.get("pm_max", 100000)), "pb_min_money": float(s.get("pb_min_money", 1)),
+#|            "pm_on": s.get("pm_on") == "1", "pb_on": s.get("pb_on") == "1"}
+#|
+#|
+#|# ───────────── реєстрація ─────────────
+#|async def api_reg_state(request):
+#|    u = await fresh(request)
+#|    return j({"ok": True, "registered": pets.registered(u), "name": u.get("pl_name") or "", "tg_name": u.get("first_name") or "", "lang": u.get("lang", "uk"),
+#|              "required": (await db.setting("reg_required", "1")) == "1"})
+#|
+#|
+#|async def api_reg_do(request):
+#|    u, b = await fresh(request), await body(request)
+#|    if (r := await rl(request, "reg", 1.0)):
+#|        return r
+#|    ok, e = await pets.register(u, str(b.get("name") or ""))
+#|    return j({"ok": ok, "error": e})
+#|
+#|
+#|# ───────────── гравець ─────────────
+#|async def api_pets_state(request):
+#|    u = await fresh(request)
+#|    s = await db.settings()
+#|    inv = await pets.inventory(u["id"])
+#|    return j({"ok": True, "me": {"id": u["id"], "name": pets.display(u), "muted": pets.muted(u), "muted_until": u.get("muted_until", 0), "reason": u.get("mute_reason", "")},
+#|              "inv": inv, "fees": fees(s), "wallet": await vault.wallet_public(u["id"]), "rarities": list(pets.RARITY),
+#|              "catalog": await pets.cat_list(True)})
+#|
+#|
+#|async def api_pets_market(request):
+#|    u, q = request["user"], request.query
+#|    return j({"ok": True, "items": await pets.pm_list(q.get("game", ""), q.get("q", ""), q.get("sort", "new"), to_int(q.get("limit"), 40), to_int(q.get("offset"), 0), u["id"],
+#|                                                    float(q.get("pmin") or 0), float(q.get("pmax") or 0), q.get("rarity", "")),
+#|              "mine": await pets.pm_mine(u["id"]), "history": await pets.pm_history(u["id"])})
+#|
+#|
+#|async def api_pets_battles(request):
+#|    u, q = request["user"], request.query
+#|    scope = q.get("scope", "open")
+#|    out = {"ok": True, "items": await pets.pb_list(u["id"], scope, q.get("game", ""), to_int(q.get("limit"), 40), to_int(q.get("offset"), 0))}
+#|    if scope == "open":
+#|        out["recent"] = await pets.pb_list(u["id"], "done", limit=8)
+#|    return j(out)
+#|
+#|
+#|async def api_pets_battle(request):
+#|    d = await pets.pb_get(to_int(request.match_info["id"]), request["user"]["id"])
+#|    return j({"ok": True, "battle": d}) if d else err("pb_gone", 404)
+#|
+#|
+#|async def api_pets_do(request):
+#|    u, b, bot = await fresh(request), await body(request), request.app["bot"]
+#|    if (r := await rl(request, "do", 0.5)):
+#|        return r
+#|    a = str(b.get("a") or "")
+#|    i = lambda k: to_int(b.get(k))
+#|    if a == "sell":
+#|        lid, e = await pets.pm_sell(u, i("item"), b.get("price"))
+#|        return j({"ok": bool(lid), "error": e, "id": lid})
+#|    if a == "unlist":
+#|        return j({"ok": await pets.pm_cancel(u, i("id"))})
+#|    if a == "buy":
+#|        res, e = await pets.pm_buy(bot, u, i("id"))
+#|        return j({"ok": bool(res), "error": e, "res": res})
+#|    if a == "wd":
+#|        wid, e = await pets.wd_request(bot, u, i("item"), str(b.get("nick") or ""))
+#|        return j({"ok": bool(wid), "error": e})
+#|    if a == "bt_create":
+#|        bid, e = await pets.pb_create(bot, u, i("item"), i("want"), str(b.get("mode") or "fifty"), str(b.get("note") or ""))
+#|        return j({"ok": bool(bid), "error": e, "id": bid})
+#|    if a == "bt_cancel":
+#|        return j({"ok": await pets.pb_cancel(bot, u, i("id"))})
+#|    if a == "bt_offer":
+#|        oid, e = await pets.pb_offer(bot, u, i("id"), str(b.get("kind") or ""), i("item"), b.get("amount"))
+#|        return j({"ok": bool(oid), "error": e})
+#|    if a == "bt_offer_cancel":
+#|        return j({"ok": await pets.pb_offer_cancel(u, i("id"))})
+#|    if a == "bt_reject":
+#|        return j({"ok": await pets.pb_reject(bot, u, i("id"))})
+#|    if a == "bt_accept":
+#|        res, e = await pets.pb_accept(bot, u, i("id"))
+#|        return j({"ok": bool(res), "error": e, "res": res})
+#|    if a == "rename":
+#|        ok, e = await pets.rename(u, str(b.get("name") or ""))
+#|        return j({"ok": ok, "error": e})
+#|    return err("bad", 400)
+#|
+#|
+#|async def api_card_lookup(request):
+#|    r = await vault.card_lookup(request.query.get("card", ""))
+#|    return j({"ok": bool(r), "to": r})
+#|
+#|
+#|# ───────────── адмін ─────────────
+#|async def adm_overview(request):
+#|    return j({"ok": True, **await pets.admin_overview()})
+#|
+#|
+#|async def adm_cat(request):
+#|    return j({"ok": True, "items": await pets.cat_list(False, request.query.get("game", ""), request.query.get("q", "")), "rarities": list(pets.RARITY)})
+#|
+#|
+#|async def adm_cat_save(request):
+#|    b = await body(request)
+#|    cid, e = await pets.cat_save(b)
+#|    return j({"ok": bool(cid), "error": e, "id": cid})
+#|
+#|
+#|async def adm_cat_del(request):
+#|    b = await body(request)
+#|    return j({"ok": True, "res": await pets.cat_delete(to_int(b.get("id")))})
+#|
+#|
+#|async def adm_users(request):
+#|    q = request.query
+#|    return j({"ok": True, "items": await pets.admin_users(q.get("q", ""), to_int(q.get("limit"), 60), to_int(q.get("offset"), 0))})
+#|
+#|
+#|async def adm_user(request):
+#|    d = await pets.admin_user(to_int(request.match_info["id"]))
+#|    return j({"ok": True, **d}) if d else err("nouser", 404)
+#|
+#|
+#|async def adm_do(request):
+#|    b, bot, admin = await body(request), request.app["bot"], request["user"]["id"]
+#|    a = str(b.get("a") or "")
+#|    uid = to_int(b.get("uid"))
+#|    if b.get("card"):
+#|        uid = await pets.admin_find_card(str(b.get("card")))
+#|    if a in ("give_pet", "money", "mute", "ban", "unban", "msg") and not (uid and await db.get_user(uid)):
+#|        return err("nouser")
+#|    if a == "give_pet":
+#|        ids = await pets.give(uid, to_int(b.get("cat")), to_int(b.get("n"), 1), {k: b.get(k) for k in ("fly", "ride", "neon", "mega")}, "admin")
+#|        if ids:
+#|            c = await pets.cat_get(to_int(b.get("cat")))
+#|            u = await db.get_user(uid)
+#|            await vault.tell(bot, uid, vault.L(u, f"🎁 Тобі додано {len(ids)}× <b>{c['name']}</b> в інвентар!", f"🎁 Тебе добавлено {len(ids)}× <b>{c['name']}</b> в инвентарь!"))
+#|        await db.log(admin, "give_pet", f"{uid} cat{b.get('cat')} x{len(ids)}")
+#|        return j({"ok": bool(ids), "ids": ids})
+#|    if a == "take_item":
+#|        await db.log(admin, "take_item", str(b.get("item")))
+#|        return j({"ok": await pets.admin_take(to_int(b.get("item")))})
+#|    if a == "money":
+#|        amt = float(b.get("amount") or 0)
+#|        ok = await vault.admin_adjust(uid, amt, str(b.get("note") or "")[:80])
+#|        if ok and amt > 0:
+#|            u = await db.get_user(uid)
+#|            await vault.tell(bot, uid, vault.L(u, f"💳 На твою карту зараховано <b>{vault.fm(vault.K(amt))}</b>", f"💳 На твою карту зачислено <b>{vault.fm(vault.K(amt))}</b>"))
+#|        await db.log(admin, "money", f"{uid} {amt}")
+#|        return j({"ok": ok, "uid": uid, "name": await pets.name_of(uid)})
+#|    if a == "mute":
+#|        until = await pets.set_mute(uid, to_int(b.get("minutes")), str(b.get("reason") or ""))
+#|        u = await db.get_user(uid)
+#|        if until:
+#|            await vault.tell(bot, uid, vault.L(u, "🔇 Тебе замучено: торгівля, батли й перекази недоступні." + (f"\nПричина: {b.get('reason')}" if b.get("reason") else ""),
+#|                                               "🔇 Тебя замутили: торговля, батлы и переводы недоступны." + (f"\nПричина: {b.get('reason')}" if b.get("reason") else "")))
+#|        await db.log(admin, "mute", f"{uid} {b.get('minutes')}")
+#|        return j({"ok": True, "until": until})
+#|    if a in ("ban", "unban"):
+#|        if uid == config.ADMIN_ID:
+#|            return err("bad")
+#|        await db.set_banned(uid, a == "ban")
+#|        await db.log(admin, a, str(uid))
+#|        return j({"ok": True})
+#|    if a == "msg":
+#|        await vault.tell(bot, uid, str(b.get("text") or "")[:1500])
+#|        return j({"ok": True})
+#|    if a == "cancel_battle":
+#|        return j({"ok": await pets.pb_cancel(bot, {"id": 0}, to_int(b.get("id")), force=True)})
+#|    if a == "cancel_listing":
+#|        return j({"ok": await pets.pm_cancel({"id": 0}, to_int(b.get("id")), force=True)})
+#|    if a == "wd":
+#|        return j({"ok": await pets.pet_wd_resolve(bot, to_int(b.get("id")), b.get("act") == "ok")})
+#|    return err("bad", 400)
+#|
+#|
+#|async def adm_lists(request):
+#|    k = request.query.get("k", "")
+#|    if k == "battles":
+#|        return j({"ok": True, "items": await pets.pb_list(0, request.query.get("scope", "open"), limit=60)})
+#|    if k == "market":
+#|        return j({"ok": True, "items": await pets.pm_list(limit=80)})
+#|    if k == "wd":
+#|        rows = await db.fetchall("SELECT w.*, c.name, c.photo, COALESCE(NULLIF(u.pl_name,''),u.first_name) uname FROM pet_wd w JOIN pet_items i ON i.id=w.item_id JOIN pet_catalog c ON c.id=i.cat_id "
+#|                                 "LEFT JOIN users u ON u.id=w.user_id WHERE w.status='new' ORDER BY w.id DESC LIMIT 60")
+#|        return j({"ok": True, "items": rows})
+#|    return err("bad", 400)
+#|
+#|
+#|def register(r: web.UrlDispatcher):
+#|    r.add_get("/api/reg/state", api_reg_state)
+#|    r.add_post("/api/reg/do", api_reg_do)
+#|    r.add_get("/api/pets/state", api_pets_state)
+#|    r.add_get("/api/pets/market", api_pets_market)
+#|    r.add_get("/api/pets/battles", api_pets_battles)
+#|    r.add_get("/api/pets/battle/{id}", api_pets_battle)
+#|    r.add_post("/api/pets/do", api_pets_do)
+#|    r.add_get("/api/card/lookup", api_card_lookup)
+#|    r.add_get("/api/admin/p/overview", adm_overview)
+#|    r.add_get("/api/admin/p/cat", adm_cat)
+#|    r.add_post("/api/admin/p/cat", adm_cat_save)
+#|    r.add_post("/api/admin/p/cat/del", adm_cat_del)
+#|    r.add_get("/api/admin/p/users", adm_users)
+#|    r.add_get("/api/admin/p/user/{id}", adm_user)
+#|    r.add_post("/api/admin/p/do", adm_do)
+#|    r.add_get("/api/admin/p/list", adm_lists)
+#|@@END
+#|@@FILE shopbot/pets_bot.py
+#|"""Бот: обовʼязкова реєстрація (нік Roblox) + кнопки адміна для виведення петів."""
+#|from aiogram import F, Router
+#|from aiogram.exceptions import TelegramBadRequest
+#|from aiogram.filters import StateFilter
+#|from aiogram.fsm.context import FSMContext
+#|from aiogram.fsm.state import State, StatesGroup
+#|from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, WebAppInfo
+#|
+#|import config
+#|import db
+#|import pets
+#|from services import esc
+#|
+#|router = Router()
+#|admin = Router()
+#|admin.message.filter(F.from_user.id == config.ADMIN_ID)
+#|admin.callback_query.filter(F.from_user.id == config.ADMIN_ID)
+#|
+#|
+#|class Reg(StatesGroup):
+#|    nick = State()
+#|
+#|
+#|ERR = {"reg_name": ("❗ Нік: 3–20 символів, лише англійські літери, цифри та _", "❗ Ник: 3–20 символов, только английские буквы, цифры и _"),
+#|       "reg_taken": ("❗ Цей нік уже зайнятий. Введи інший.", "❗ Этот ник уже занят. Введи другой.")}
+#|
+#|
+#|def _kb(rows):
+#|    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(**b) for b in row] for row in rows])
+#|
+#|
+#|async def reg_screen(ev, user):
+#|    ru = user.get("lang") == "ru"
+#|    text = ("📝 <b>Реєстрація</b>\n\nЩоб користуватися магазином, маркетом, батлами та карткою, створи профіль — вкажи свій <b>нік у Roblox</b>. "
+#|            "Саме його бачитимуть інші гравці.") if not ru else ("📝 <b>Регистрация</b>\n\nЧтобы пользоваться магазином, маркетом, батлами и картой, создай профиль — укажи свой <b>ник в Roblox</b>. "
+#|                                                               "Именно его будут видеть другие игроки.")
+#|    rows = [[{"text": "✍️ Ввести нік" if not ru else "✍️ Ввести ник", "callback_data": "reg:start"}]]
+#|    if config.WEBAPP_URL:
+#|        rows.append([{"text": "📱 Відкрити Mini App" if not ru else "📱 Открыть Mini App", "web_app": WebAppInfo(url=config.WEBAPP_URL + "/")}])
+#|    msg = ev.message if isinstance(ev, CallbackQuery) else ev
+#|    try:
+#|        if isinstance(ev, CallbackQuery) and not (msg.photo or msg.document):
+#|            await msg.edit_text(text, reply_markup=_kb(rows))
+#|        else:
+#|            await msg.answer(text, reply_markup=_kb(rows))
+#|    except TelegramBadRequest:
+#|        await msg.answer(text, reply_markup=_kb(rows))
+#|    if isinstance(ev, CallbackQuery):
+#|        try:
+#|            await ev.answer()
+#|        except TelegramBadRequest:
+#|            pass
+#|
+#|
+#|@router.callback_query(F.data == "reg:start")
+#|async def reg_start(c: CallbackQuery, user: dict, state: FSMContext):
+#|    await state.set_state(Reg.nick)
+#|    await c.message.answer("✍️ Напиши свій нік у Roblox (3–20 символів):" if user.get("lang") != "ru" else "✍️ Напиши свой ник в Roblox (3–20 символов):")
+#|    await c.answer()
+#|
+#|
+#|@router.message(StateFilter(Reg.nick), F.text)
+#|async def reg_nick(m: Message, user: dict, state: FSMContext):
+#|    ok, e = await pets.register(user, m.text)
+#|    if not ok:
+#|        i = 1 if user.get("lang") == "ru" else 0
+#|        await m.answer(ERR[e][i])
+#|        return
+#|    await state.clear()
+#|    ru = user.get("lang") == "ru"
+#|    await m.answer(("✅ Готово! Ласкаво просимо, <b>%s</b>. Тобі створено віртуальну картку." if not ru else "✅ Готово! Добро пожаловать, <b>%s</b>. Тебе создана виртуальная карта.") % esc(m.text.strip()),
+#|                   reply_markup=_kb([[{"text": "🏠 Меню" if not ru else "🏠 Меню", "callback_data": "menu"}]]))
+#|
+#|
+#|@admin.callback_query(F.data.startswith("pw:"))
+#|async def pet_wd(c: CallbackQuery):
+#|    _, act, wid = c.data.split(":")
+#|    ok = await pets.pet_wd_resolve(c.bot, int(wid), act == "ok")
+#|    if ok:
+#|        try:
+#|            await c.message.edit_text(c.message.html_text + ("\n\n✅ Передано" if act == "ok" else "\n\n↩️ Повернуто в інвентар"), reply_markup=None)
+#|        except TelegramBadRequest:
+#|            pass
+#|    await c.answer("Готово" if ok else "Вже оброблено")
+#|@@END
+#|@@FILE shopbot/webapp/admin2.css
+#|/* Адмінка 2.0 — сучасний вигляд */
+#|.adm-top { background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 85%, #fff0), color-mix(in srgb, var(--accent2, var(--accent)) 70%, #fff0)) !important; box-shadow: 0 10px 30px -12px #0006; }
+#|.adm-top h1 { font-size: 17px !important; }
+#|.pills { display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; padding: 2px 0 4px; scroll-snap-type: x proximity; } .pills::-webkit-scrollbar { display: none; }
+#|.pills .pill { flex: 0 0 auto; scroll-snap-align: center; transition: transform .2s, box-shadow .2s; } .pills .pill:active { transform: scale(.94); }
+#|.pills .pill.on { box-shadow: 0 6px 16px -4px #0006; transform: translateY(-1px); }
+#|.pills .pill.pnew:not(.on) { background: color-mix(in srgb, var(--ink) 14%, transparent); }
+#|.wrap { animation: apin .35s cubic-bezier(.22, 1, .36, 1) both; } @keyframes apin { from { opacity: 0; transform: translateY(10px); } }
+#|@media (min-width: 900px) { .wrap { max-width: 1040px !important; } .ap-grid { grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)) !important; } .kpis { grid-template-columns: repeat(3, 1fr) !important; } }
+#|.ap-hero { padding: 18px 18px 16px; margin-bottom: 12px; border-radius: 24px; color: #fff; background: radial-gradient(circle at 15% 0, #ffb02055, transparent 55%), linear-gradient(135deg, #2b1760, #0f0a2a); box-shadow: 0 18px 40px -16px #2b1760aa; position: relative; overflow: hidden; }
+#|.ap-hero::after { content: ''; position: absolute; right: -30px; top: -30px; width: 130px; height: 130px; border-radius: 50%; background: radial-gradient(#ff4d8d66, transparent 70%); }
+#|.ap-hero h2 { margin: 0 0 4px; font-size: 19px; } .ap-hero p { margin: 0; font-size: 12.5px; opacity: .8; }
+#|.ap-kpis .kpi { position: relative; overflow: hidden; border: 1px solid var(--line); transition: transform .2s; } .ap-kpis .kpi:hover { transform: translateY(-2px); }
+#|.kpi.hot { background: linear-gradient(135deg, #ff7a18, #ff2d55); color: #fff; } .kpi.hot span { color: #fff9; } .kpi.gold { background: linear-gradient(135deg, #ffe27a, #f2a516); color: #3a2100; } .kpi.gold span { color: #3a2100aa; }
+#|.ap-actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 8px; margin: 12px 0; }
+#|.ap-btn { min-height: 44px; padding: 0 16px; border-radius: 14px; font-weight: 800; font-size: 13.5px; background: var(--card); border: 1.5px solid var(--line); color: inherit; box-shadow: var(--shadow); transition: transform .15s, box-shadow .2s; } .ap-btn:active { transform: scale(.96); }
+#|.ap-btn.solid { background: linear-gradient(135deg, var(--accent), var(--accent2, var(--accent))); color: var(--ink); border: 0; } .ap-btn.danger { background: #ff3b30; color: #fff; border: 0; } .ap-btn.wide { display: block; width: 100%; margin-top: 10px; } .ap-btn:disabled { opacity: .45; }
+#|.ap-h { margin: 18px 2px 8px; font-size: 14px; } .ap-muted { font-size: 12px; opacity: .65; margin: 3px 0; }
+#|.ap-card, .ap-cardbox { padding: 14px; border-radius: 20px; background: var(--card); box-shadow: var(--shadow); border: 1px solid var(--line); }
+#|.ap-in { display: block; margin: 9px 0; } .ap-in span { display: block; font-size: 12px; font-weight: 700; opacity: .7; margin-bottom: 5px; } .ap-in .input, .ap-in .select { width: 100%; }
+#|.ap-sw { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 10px 2px; font-size: 13.5px; font-weight: 700; border-bottom: 1px solid var(--line); } .ap-sw input { width: 22px; height: 22px; accent-color: #ff9f0a; }
+#|.ap-two { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 8px 0; } .ap-bar { display: flex; gap: 8px; margin-bottom: 10px; } .ap-bar .input { flex: 1; min-width: 0; }
+#|.ap-seg { display: flex; gap: 6px; margin-bottom: 10px; overflow-x: auto; } .ap-seg button, .ap-chips button { flex: 0 0 auto; height: 36px; padding: 0 13px; border-radius: 999px; font-weight: 800; font-size: 12.5px; background: var(--card); border: 1.5px solid var(--line); } .ap-seg button.on { background: var(--ink); color: var(--accent); border-color: var(--ink); }
+#|.ap-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; } .ap-chips button:active { transform: scale(.94); }
+#|.ap-note { padding: 10px 12px; border-radius: 14px; background: color-mix(in srgb, var(--accent) 22%, transparent); font-size: 12.5px; margin-bottom: 10px; } .ap-warn { margin: 10px 0; padding: 10px 12px; border-radius: 14px; background: #ff3b3022; border: 1px solid #ff3b3066; font-weight: 700; font-size: 13px; }
+#|.ap-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 10px; }
+#|.ap-tile { display: flex; flex-direction: column; align-items: center; gap: 3px; padding: 10px 8px; border-radius: 18px; background: linear-gradient(180deg, color-mix(in srgb, var(--rc) 18%, var(--card)), var(--card)); border: 1.5px solid color-mix(in srgb, var(--rc) 55%, transparent); text-align: center; transition: transform .2s, box-shadow .2s; } .ap-tile:hover { transform: translateY(-3px); box-shadow: 0 12px 26px -10px var(--rc); } .ap-tile.off { opacity: .45; }
+#|.ap-tile b { font-size: 12.5px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .ap-tile span { font-size: 11px; opacity: .7; } .ap-tile em { font-style: normal; font-size: 10px; font-weight: 800; color: var(--rc); }
+#|.ap-th { width: 100%; aspect-ratio: 1; border-radius: 14px; display: grid; place-items: center; font-size: 34px; overflow: hidden; background: radial-gradient(circle at 50% 35%, color-mix(in srgb, var(--rc, #999) 30%, transparent), #0002); } .ap-th img { width: 88%; height: 88%; object-fit: contain; } .ap-th.sm { width: 46px; height: 46px; flex: none; font-size: 22px; } .ap-th.lg { width: 92px; height: 92px; flex: none; }
+#|.ap-upl { display: flex; gap: 12px; align-items: center; margin-bottom: 8px; }
+#|.ap-user { display: flex; align-items: center; gap: 12px; width: 100%; padding: 11px; margin-bottom: 8px; border-radius: 18px; text-align: left; background: var(--card); box-shadow: var(--shadow); border: 1px solid var(--line); transition: transform .15s; } .ap-user:active { transform: scale(.985); } .ap-user.ban { opacity: .55; }
+#|.av { width: 44px; height: 44px; flex: none; border-radius: 50%; display: grid; place-items: center; font-weight: 900; font-size: 18px; background: linear-gradient(135deg, #7c4dff, #ff4d8d); color: #fff; } .av.lg { width: 58px; height: 58px; font-size: 24px; }
+#|.ap-user .mid { flex: 1; min-width: 0; } .ap-user .mid b { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .ap-user .mid i { font-style: normal; opacity: .6; font-weight: 600; } .ap-user .mid span { display: block; font-size: 11.5px; opacity: .65; }
+#|.ap-user .rt { text-align: right; display: flex; flex-direction: column; gap: 3px; align-items: flex-end; } .ap-user em { font-style: normal; font-size: 9.5px; font-weight: 900; padding: 2px 7px; border-radius: 999px; color: #fff; } .ap-user em.b { background: #ff3b30; } .ap-user em.m { background: #ff9f0a; }
+#|.ap-uh { display: flex; gap: 12px; align-items: center; margin-bottom: 10px; } .ap-uh h2 { margin: 0; }
+#|.ap-cardbox { display: flex; gap: 16px; align-items: center; background: linear-gradient(135deg, #2b1760, #0f0a2a); color: #fff; } .ap-cardbox div { flex: 1; } .ap-cardbox small { display: block; font-size: 9.5px; opacity: .6; letter-spacing: 1px; } .ap-cardbox b { font-family: ui-monospace, monospace; font-size: 14px; }
+#|.ap-mini { width: 38px; height: 38px; flex: none; border-radius: 12px; font-weight: 800; background: var(--card); border: 1.5px solid var(--line); } .ap-mini.ok { background: #34c759; color: #fff; border: 0; } .ap-mini.danger { background: #ff3b30; color: #fff; border: 0; }
+#|.ap-flags { display: flex; gap: 6px; align-items: center; } .ap-flags label { position: relative; } .ap-flags input { position: absolute; opacity: 0; } .ap-flags span { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 10px; font-weight: 900; border: 1.5px solid var(--line); background: var(--card); } .ap-flags input:checked + span { background: var(--ink); color: var(--accent); }
+#|.ap-row { display: flex; align-items: center; gap: 10px; padding: 8px; margin: 6px 0; border-radius: 16px; background: var(--card); border: 1px solid var(--line); } .ap-row .mid { flex: 1; min-width: 0; } .ap-row .mid b { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .ap-row .mid i { font-style: normal; opacity: .6; } .ap-row .mid span { font-size: 11.5px; opacity: .65; } .ap-row.big { padding: 10px; }
+#|.ap-line { display: flex; justify-content: space-between; gap: 8px; padding: 6px 2px; font-size: 12.5px; border-bottom: 1px dashed var(--line); } .ap-line i { opacity: .55; font-style: normal; } .g { color: #1f9d55; } .r { color: #e0352b; }
+#|.ap-who { min-height: 22px; margin: 4px 2px 8px; font-size: 13px; }
+#|@@END
+#|@@FILE shopbot/webapp/admin_p.js
+#|/* Адмінка 2.0: центр, каталог петів, гравці (пет/гроші/мʼют/бан), поповнення за карткою, батли, маркет, виведення */
+#|(() => {
+#|  'use strict';
+#|  const tg = window.Telegram && window.Telegram.WebApp;
+#|  const $ = (s, el = document) => el.querySelector(s), $$ = (s, el = document) => [...el.querySelectorAll(s)];
+#|  const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+#|  const fmt = n => (Math.round(Number(n || 0) * 100) / 100).toLocaleString('uk-UA').replace(/,/g, '.');
+#|  const dt = ts => ts ? new Date(ts * 1000).toLocaleString('uk-UA', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : '—';
+#|  const hdr = () => ({ 'X-Init-Data': tg ? tg.initData : '' });
+#|  async function api(path, body) {
+#|    const o = { headers: hdr() };
+#|    if (body !== undefined) { o.method = 'POST'; o.headers['Content-Type'] = 'application/json'; o.body = JSON.stringify(body); }
+#|    const r = await fetch('/api/admin/' + path, o);
+#|    return r.json().catch(() => ({}));
+#|  }
+#|  const toast = m => { const el = $('#toast'); if (!el) return; el.textContent = m; el.classList.add('show'); clearTimeout(toast.t); toast.t = setTimeout(() => el.classList.remove('show'), 2200); };
+#|  const sheet = html => { $('#sheetBody').innerHTML = `<div class="grab"></div>${html}`; $('#sheet').classList.remove('hidden'); };
+#|  const close = () => $('#sheet').classList.add('hidden');
+#|  const ask = m => (tg && tg.showConfirm) ? new Promise(r => tg.showConfirm(m, r)) : Promise.resolve(confirm(m));
+#|  const main = $('#main');
+#|  const RAR = ['common', 'uncommon', 'rare', 'ultra_rare', 'legendary', 'godly', 'ancient', 'unique', 'vintage'];
+#|  const RC = { common: '#9aa3b2', uncommon: '#5ad17a', rare: '#4aa3ff', ultra_rare: '#b46bff', legendary: '#ffb020', godly: '#ff4d6d', ancient: '#22e6c8', unique: '#ff7ad9', vintage: '#d9b38c' };
+#|  const thumb = (p, cls = '') => `<div class="ap-th ${cls}" style="--rc:${RC[p.rarity] || '#999'}">${p.photo ? `<img loading="lazy" alt="" src="${esc(p.photo)}">` : '🐾'}</div>`;
+#|
+#|  const TABS = [['p_dash', '🏠 Центр'], ['p_users', '👥 Гравці'], ['p_cat', '🐾 Каталог петів'], ['p_card', '💳 На картку'], ['p_bt', '⚔️ Батли'], ['p_mk', '🏪 Маркет петів'], ['p_wd', '📤 Виведення']];
+#|  const tabsEl = $('#tabs');
+#|  // прибираємо старий апгрейдер, додаємо нові вкладки першими
+#|  const oldUpg = tabsEl.querySelector('[data-tab="upg"]'); if (oldUpg) oldUpg.remove();
+#|  tabsEl.insertAdjacentHTML('afterbegin', TABS.map(([k, l]) => `<button class="pill pnew" data-tab="${k}">${l}</button>`).join(''));
+#|  const SEC = { p_dash: dash, p_users: users, p_cat: catalog, p_card: cardTop, p_bt: battles, p_mk: market, p_wd: withdrawals };
+#|  tabsEl.addEventListener('click', e => {
+#|    const b = e.target.closest('[data-tab]'); if (!b || !SEC[b.dataset.tab]) return;
+#|    e.stopImmediatePropagation(); e.preventDefault();
+#|    $$('#tabs .pill').forEach(x => x.classList.toggle('on', x === b));
+#|    main.innerHTML = '<div class="skel"></div>'; window.scrollTo({ top: 0 }); b.scrollIntoView({ inline: 'center', block: 'nearest', behavior: 'smooth' });
+#|    SEC[b.dataset.tab]();
+#|  }, true);
+#|
+#|  // ───────── центр ─────────
+#|  const SET = [['pm_on', 'Маркет петів увімкнено', 'bool'], ['pm_fee', 'Комісія маркету, %', 'num'], ['pm_min', 'Мін. ціна', 'num'], ['pm_max', 'Макс. ціна', 'num'], ['pm_max_listings', 'Макс. лотів на гравця', 'num'],
+#|    ['pb_on', 'Батли увімкнено', 'bool'], ['pb_fee', 'Комісія батлу з грошової ставки, %', 'num'], ['pb_max_open', 'Макс. відкритих батлів на гравця', 'num'], ['pb_max_offers', 'Макс. пропозицій у батлі', 'num'],
+#|    ['pb_min_money', 'Мін. грошова ставка', 'num'], ['pb_expire_hours', 'Автоскасування батлу через, год (0 = ні)', 'num'], ['pet_wd_fee', 'Комісія виведення пета в гру, %', 'num'], ['reg_required', 'Обовʼязкова реєстрація', 'bool']];
+#|  async function dash() {
+#|    const [o, s] = await Promise.all([api('p/overview'), api('settings')]);
+#|    const k = (v, l, c = '') => `<div class="kpi ${c}"><b>${v}</b><span>${l}</span></div>`;
+#|    main.innerHTML = `<div class="ap-hero"><h2>Центр керування</h2><p>Гравці, пети, маркет, батли — все в одному місці</p></div>
+#|      <div class="kpis ap-kpis">${k(o.regs + ' / ' + o.users, 'Зареєстровано / усього')}${k(o.pets, 'Петів у гравців')}${k(o.catalog, 'Петів у каталозі')}${k(o.battles_open, 'Відкритих батлів', 'hot')}${k(o.battles_done, 'Завершених батлів')}
+#|        ${k(o.sold_n + ' · ' + fmt(o.sold_sum), 'Продажів · обіг')}${k(fmt(o.fees), 'Твоя комісія 💰', 'gold')}${k(o.wd_open, 'Виведення в черзі', o.wd_open ? 'hot' : '')}${k(o.muted, 'У муті')}</div>
+#|      <div class="ap-actions"><button class="ap-btn" data-go="p_users">👥 Гравці</button><button class="ap-btn" data-go="p_card">💳 Закинути на картку</button><button class="ap-btn" data-go="p_cat">➕ Новий пет</button></div>
+#|      <h3 class="ap-h">⚙️ Налаштування</h3><div class="ap-card" id="apSet">${SET.map(([key, l, t]) => t === 'bool'
+#|        ? `<label class="ap-sw"><span>${l}</span><input type="checkbox" data-k="${key}" ${s[key] === '1' ? 'checked' : ''}></label>`
+#|        : `<label class="ap-in"><span>${l}</span><input type="number" step="any" data-k="${key}" value="${esc(s[key] ?? '')}"></label>`).join('')}
+#|        <button class="ap-btn solid" id="apSave">💾 Зберегти</button></div>`;
+#|    $$('[data-go]').forEach(b => b.onclick = () => $(`#tabs [data-tab="${b.dataset.go}"]`).click());
+#|    $('#apSave').onclick = async () => {
+#|      const values = {}; $$('#apSet [data-k]').forEach(i => { values[i.dataset.k] = i.type === 'checkbox' ? (i.checked ? '1' : '0') : String(i.value); });
+#|      const r = await api('settings', { values }); toast(r.ok ? 'Збережено ✅' : 'Помилка');
+#|    };
+#|  }
+#|
+#|  // ───────── каталог ─────────
+#|  let CAT = { game: '', q: '' }, CATL = [];
+#|  async function catalog() {
+#|    const r = await api(`p/cat?game=${CAT.game}&q=${encodeURIComponent(CAT.q)}`); CATL = r.items || [];
+#|    main.innerHTML = `<div class="ap-bar"><input class="input" id="cq" placeholder="🔎 Пошук пета" value="${esc(CAT.q)}"><button class="ap-btn solid" id="cNew">➕ Додати</button></div>
+#|      <div class="ap-seg">${[['', '🌐 Усі'], ['adopt', '🐾 Adopt Me'], ['mm2', '🔪 MM2']].map(([k, n]) => `<button data-g="${k}" class="${CAT.game === k ? 'on' : ''}">${n}</button>`).join('')}</div>
+#|      <div class="ap-note">Тут ти один раз додаєш пета з фото й ціною — гравці вибирають лише з цього каталогу й не можуть ставити свої фото.</div>
+#|      <div class="ap-grid">${CATL.map(p => `<button class="ap-tile ${p.active ? '' : 'off'}" data-id="${p.id}" style="--rc:${RC[p.rarity]}">${thumb(p)}<b>${esc(p.name)}</b><span>${fmt(p.value)} · ${p.rarity.replace('_', ' ')}</span><em>${p.game === 'mm2' ? 'MM2' : 'Adopt'}${p.active ? '' : ' · сховано'}</em></button>`).join('') || '<div class="empty">Каталог порожній — додай першого пета 🐾</div>'}</div>`;
+#|    $('#cNew').onclick = () => catEdit({});
+#|    $$('[data-g]').forEach(b => b.onclick = () => { CAT.game = b.dataset.g; catalog(); });
+#|    $$('.ap-tile').forEach(b => b.onclick = () => catEdit(CATL.find(p => p.id === +b.dataset.id)));
+#|    let tm; $('#cq').addEventListener('input', e => { CAT.q = e.target.value; clearTimeout(tm); tm = setTimeout(catalog, 350); });
+#|  }
+#|  function catEdit(p) {
+#|    sheet(`<h2>${p.id ? '✏️ Редагувати пета' : '➕ Новий пет'}</h2>
+#|      <div class="ap-upl"><div class="ap-th lg" id="cPrev">${p.photo ? `<img alt="" src="${esc(p.photo)}">` : '🐾'}</div><div><input type="file" id="cFile" accept="image/*" hidden><button class="ap-btn" id="cPick">📷 Завантажити фото</button><div class="ap-muted">PNG з прозорим фоном виглядає найкраще</div></div></div>
+#|      <label class="ap-in"><span>Назва</span><input class="input" id="cName" maxlength="60" value="${esc(p.name || '')}" placeholder="Shadow Dragon"></label>
+#|      <div class="ap-two"><label class="ap-in"><span>Гра</span><select class="select" id="cGame"><option value="adopt">🐾 Adopt Me</option><option value="mm2">🔪 MM2</option></select></label>
+#|        <label class="ap-in"><span>Рідкість</span><select class="select" id="cRar">${RAR.map(r => `<option value="${r}">${r.replace('_', ' ')}</option>`).join('')}</select></label></div>
+#|      <div class="ap-two"><label class="ap-in"><span>Орієнтовна ціна (₴)</span><input class="input" id="cVal" type="number" step="any" value="${p.value || ''}"></label>
+#|        <label class="ap-in"><span>Порядок (більше = вище)</span><input class="input" id="cSort" type="number" value="${p.sort || 0}"></label></div>
+#|      <label class="ap-sw"><span>Показувати гравцям</span><input type="checkbox" id="cAct" ${p.active === 0 ? '' : 'checked'}></label>
+#|      <button class="ap-btn solid wide" id="cSave">💾 Зберегти</button>${p.id ? '<button class="ap-btn danger wide" id="cDel">🗑 Видалити</button>' : ''}`);
+#|    $('#cGame').value = p.game || 'adopt'; $('#cRar').value = p.rarity || 'common';
+#|    let photo = p.photo || '';
+#|    $('#cPick').onclick = () => $('#cFile').click();
+#|    $('#cFile').onchange = async e => {
+#|      const f = e.target.files[0]; if (!f) return; const fd = new FormData(); fd.append('file', f);
+#|      const r = await (await fetch('/api/admin/upload', { method: 'POST', headers: hdr(), body: fd })).json().catch(() => ({}));
+#|      if (r.ok) { photo = r.url; $('#cPrev').innerHTML = `<img alt="" src="${esc(photo)}">`; } else toast('Помилка завантаження');
+#|    };
+#|    $('#cSave').onclick = async () => {
+#|      const r = await api('p/cat', { id: p.id || 0, name: $('#cName').value, game: $('#cGame').value, rarity: $('#cRar').value, value: $('#cVal').value, sort: $('#cSort').value, active: $('#cAct').checked ? 1 : 0, photo });
+#|      if (!r.ok) return toast('Вкажи назву'); close(); toast('Збережено ✅'); catalog();
+#|    };
+#|    if (p.id) $('#cDel').onclick = async () => { if (!await ask('Видалити пета з каталогу? Якщо він є у гравців — його лише сховають.')) return; const r = await api('p/cat/del', { id: p.id }); close(); toast(r.res === 'hidden' ? 'Сховано (є у гравців)' : 'Видалено'); catalog(); };
+#|  }
+#|
+#|  // ───────── гравці ─────────
+#|  let UQ = '';
+#|  async function users() {
+#|    const r = await api(`p/users?q=${encodeURIComponent(UQ)}&limit=80`);
+#|    main.innerHTML = `<div class="ap-bar"><input class="input" id="uq" placeholder="🔎 Нік, @юзер, ID або номер картки" value="${esc(UQ)}"></div>
+#|      ${(r.items || []).map(u => `<button class="ap-user ${u.banned ? 'ban' : ''}" data-id="${u.id}"><div class="av">${esc((u.pl_name || u.first_name || '?')[0].toUpperCase())}</div>
+#|        <div class="mid"><b>${esc(u.pl_name || u.first_name || '—')} ${u.username ? '<i>@' + esc(u.username) + '</i>' : ''}</b><span>ID ${u.id} · ${u.card_no ? '💳 ' + u.card_no.replace(/(.{4})/g, '$1 ').trim() : ''}</span>
+#|        <span>${u.reg_done ? '✅' : '⏳ не зареєстр.'} · 🐾 ${u.pets} · було ${dt(u.last_seen)}</span></div>
+#|        <div class="rt"><b>${fmt(u.bal)} ₴</b>${u.banned ? '<em class="b">БАН</em>' : ''}${u.muted ? '<em class="m">МУТ</em>' : ''}</div></button>`).join('') || '<div class="empty">Нікого не знайдено</div>'}`;
+#|    let tm; $('#uq').addEventListener('input', e => { UQ = e.target.value; clearTimeout(tm); tm = setTimeout(users, 350); });
+#|    $$('.ap-user').forEach(b => b.onclick = () => userOpen(+b.dataset.id));
+#|  }
+#|  async function userOpen(id) {
+#|    const [d, c] = await Promise.all([api('p/user/' + id), api('p/cat')]);
+#|    if (!d.ok) return toast('Не знайдено');
+#|    const u = d.user, name = u.pl_name || u.first_name || id, cat = c.items.filter(x => x.active);
+#|    sheet(`<div class="ap-uh"><div class="av lg">${esc(String(name)[0].toUpperCase())}</div><div><h2>${esc(name)}</h2><div class="ap-muted">ID ${u.id} ${u.username ? '· @' + esc(u.username) : ''} · Roblox: ${esc(u.roblox_nick || '—')}</div>
+#|      <div class="ap-muted">Реєстрація: ${u.reg_done ? dt(u.reg_ts) : 'ні'} · бачили ${dt(u.last_seen)}</div></div></div>
+#|      <div class="ap-cardbox"><div><small>КАРТКА</small><b>${d.card.replace(/(.{4})/g, '$1 ').trim()}</b></div><div><small>БАЛАНС</small><b>${fmt(d.bal)} ₴</b></div><button class="ap-mini" id="uCopy">📋</button></div>
+#|      ${d.muted ? `<div class="ap-warn">🔇 У муті ${u.muted_until === -1 ? 'назавжди' : 'до ' + dt(u.muted_until)} ${u.mute_reason ? '· ' + esc(u.mute_reason) : ''}</div>` : ''}${u.banned ? '<div class="ap-warn">⛔ Забанений</div>' : ''}
+#|      <h3 class="ap-h">💰 Гроші</h3><div class="ap-two"><input class="input" id="uAmt" type="number" step="any" placeholder="Сума (мінус = забрати)"><input class="input" id="uNote" placeholder="Нотатка"></div>
+#|      <div class="ap-chips">${[50, 100, 200, 500, 1000].map(v => `<button data-q="${v}">+${v}</button>`).join('')}</div><button class="ap-btn solid wide" id="uMoney">💳 Зарахувати / списати</button>
+#|      <h3 class="ap-h">🐾 Додати пета</h3><select class="select" id="uCat">${cat.map(p => `<option value="${p.id}">${esc(p.name)} (${fmt(p.value)} ₴)</option>`).join('')}</select>
+#|      <div class="ap-two"><input class="input" id="uN" type="number" min="1" max="50" value="1"><div class="ap-flags">${[['mega', 'M'], ['neon', 'N'], ['fly', 'F'], ['ride', 'R']].map(([k, l]) => `<label><input type="checkbox" data-f="${k}"><span>${l}</span></label>`).join('')}</div></div>
+#|      <button class="ap-btn solid wide" id="uPet">🎁 Видати пета</button>
+#|      <h3 class="ap-h">🎒 Інвентар (${d.items.length})</h3>${d.items.map(i => `<div class="ap-row">${thumb(i, 'sm')}<div class="mid"><b>${esc(i.name)}</b><span>${fmt(i.value)} ₴ · ${i.status}</span></div><button class="ap-mini danger" data-take="${i.id}">🗑</button></div>`).join('') || '<div class="ap-muted">Порожньо</div>'}
+#|      <h3 class="ap-h">🛡 Модерація</h3><div class="ap-chips"><button data-mute="60">🔇 1 год</button><button data-mute="1440">🔇 24 год</button><button data-mute="10080">🔇 7 днів</button><button data-mute="-1">🔇 Назавжди</button><button data-mute="0">🔊 Зняти мут</button></div>
+#|      <div class="ap-two"><button class="ap-btn" id="uMsg">✉️ Написати</button><button class="ap-btn ${u.banned ? '' : 'danger'}" id="uBan">${u.banned ? '✅ Розбанити' : '⛔ Забанити'}</button></div>
+#|      <h3 class="ap-h">🧾 Остання історія</h3>${d.hist.map(h => `<div class="ap-line"><span>${esc(h.kind)} <i>${esc(h.note || '')}</i></span><b class="${h.amount > 0 ? 'g' : 'r'}">${h.amount > 0 ? '+' : ''}${fmt(h.amount)}</b></div>`).join('') || '<div class="ap-muted">Порожньо</div>'}`);
+#|    const act = async (a, b = {}) => { const r = await api('p/do', { a, uid: id, ...b }); toast(r.ok ? 'Готово ✅' : 'Помилка'); return r; };
+#|    $('#uCopy').onclick = () => { navigator.clipboard && navigator.clipboard.writeText(d.card); toast('Скопійовано'); };
+#|    $$('[data-q]').forEach(b => b.onclick = () => { $('#uAmt').value = b.dataset.q; });
+#|    $('#uMoney').onclick = async () => { const a = parseFloat($('#uAmt').value); if (!a) return toast('Введи суму'); if (!await ask(`${a > 0 ? 'Зарахувати' : 'Списати'} ${fmt(Math.abs(a))} ₴ гравцю ${name}?`)) return; const r = await act('money', { amount: a, note: $('#uNote').value }); if (r.ok) userOpen(id); };
+#|    $('#uPet').onclick = async () => { const f = {}; $$('[data-f]').forEach(i => { f[i.dataset.f] = i.checked ? 1 : 0; }); const r = await act('give_pet', { cat: +$('#uCat').value, n: +$('#uN').value, ...f }); if (r.ok) userOpen(id); };
+#|    $$('[data-take]').forEach(b => b.onclick = async () => { if (!await ask('Забрати цього пета в гравця?')) return; const r = await act('take_item', { item: +b.dataset.take }); if (r.ok) userOpen(id); });
+#|    $$('[data-mute]').forEach(b => b.onclick = async () => { const reason = +b.dataset.mute ? (prompt('Причина (необовʼязково):') || '') : ''; await act('mute', { minutes: +b.dataset.mute, reason }); userOpen(id); });
+#|    $('#uMsg').onclick = async () => { const t = prompt('Повідомлення гравцю:'); if (t) await act('msg', { text: t }); };
+#|    $('#uBan').onclick = async () => { if (!await ask(u.banned ? 'Розбанити?' : 'Забанити гравця?')) return; await act(u.banned ? 'unban' : 'ban'); userOpen(id); users(); };
+#|  }
+#|
+#|  // ───────── гроші за номером картки ─────────
+#|  function cardTop() {
+#|    main.innerHTML = `<div class="ap-hero"><h2>💳 Поповнення за номером картки</h2><p>Клієнт дав номер своєї віртуальної картки — введи його, перевір власника й закинь гроші.</p></div>
+#|      <div class="ap-card"><label class="ap-in"><span>Номер картки</span><input class="input" id="tcCard" inputmode="numeric" placeholder="7777 0000 0000 0000"></label><div id="tcWho" class="ap-who"></div>
+#|        <label class="ap-in"><span>Сума (₴)</span><input class="input" id="tcAmt" type="number" step="any"></label>
+#|        <div class="ap-chips">${[50, 100, 200, 500, 1000, 2000].map(v => `<button data-q="${v}">${v}</button>`).join('')}</div>
+#|        <label class="ap-in"><span>Нотатка</span><input class="input" id="tcNote" maxlength="80" placeholder="напр. оплата Monobank"></label>
+#|        <button class="ap-btn solid wide" id="tcGo" disabled>💸 Зарахувати</button></div>`;
+#|    let uid = 0, tm;
+#|    $$('[data-q]').forEach(b => b.onclick = () => { $('#tcAmt').value = b.dataset.q; });
+#|    $('#tcCard').addEventListener('input', e => {
+#|      const d = e.target.value.replace(/\D/g, ''); e.target.value = d.replace(/(.{4})/g, '$1 ').trim(); uid = 0; $('#tcGo').disabled = true; clearTimeout(tm);
+#|      if (d.length < 16) { $('#tcWho').textContent = ''; return; }
+#|      tm = setTimeout(async () => { const r = await api('p/users?q=' + d); const u = (r.items || [])[0]; if (u) { uid = u.id; $('#tcWho').innerHTML = `✅ <b>${esc(u.pl_name || u.first_name)}</b> ${u.username ? '@' + esc(u.username) : ''} · баланс ${fmt(u.bal)} ₴`; $('#tcGo').disabled = false; } else $('#tcWho').innerHTML = '❌ Картку не знайдено'; }, 250);
+#|    });
+#|    $('#tcGo').onclick = async () => {
+#|      const a = parseFloat($('#tcAmt').value); if (!a || !uid) return toast('Введи суму');
+#|      if (!await ask(`Зарахувати ${fmt(a)} ₴ на картку?`)) return;
+#|      const r = await api('p/do', { a: 'money', uid, amount: a, note: $('#tcNote').value || 'поповнення адміном' });
+#|      if (r.ok) { toast(`✅ ${fmt(a)} ₴ → ${r.name}`); $('#tcAmt').value = ''; $('#tcCard').value = ''; $('#tcWho').textContent = ''; $('#tcGo').disabled = true; uid = 0; } else toast('Помилка');
+#|    };
+#|  }
+#|
+#|  // ───────── батли / маркет / виведення ─────────
+#|  let BS = 'open';
+#|  async function battles() {
+#|    const r = await api(`p/list?k=battles&scope=${BS}`);
+#|    main.innerHTML = `<div class="ap-seg">${[['open', '⚔️ Відкриті'], ['done', '🏆 Завершені']].map(([k, n]) => `<button data-s="${k}" class="${BS === k ? 'on' : ''}">${n}</button>`).join('')}</div>
+#|      ${(r.items || []).map(b => `<div class="ap-row big">${thumb(b, 'sm')}<div class="mid"><b>#${b.id} · ${esc(b.name)} <i>${fmt(b.value)} ₴</i></b><span>@${esc(b.cname)} ${b.status === 'done' ? `→ переміг ${b.winner === b.creator ? esc(b.cname) : esc(b.oname)} (шанс ${b.chance}%, ролл ${b.roll})` : `· 🤝 ${b.offers_n} · ${b.mode}`}</span></div>
+#|        ${b.status === 'open' ? `<button class="ap-mini danger" data-c="${b.id}">✖</button>` : ''}</div>`).join('') || '<div class="empty">Порожньо</div>'}`;
+#|    $$('[data-s]').forEach(b => b.onclick = () => { BS = b.dataset.s; battles(); });
+#|    $$('[data-c]').forEach(b => b.onclick = async () => { if (!await ask('Скасувати батл? Усі ставки повернуться.')) return; const r = await api('p/do', { a: 'cancel_battle', id: +b.dataset.c }); toast(r.ok ? 'Скасовано' : 'Помилка'); battles(); });
+#|  }
+#|  async function market() {
+#|    const r = await api('p/list?k=market');
+#|    main.innerHTML = (r.items || []).map(l => `<div class="ap-row big">${thumb(l, 'sm')}<div class="mid"><b>#${l.id} · ${esc(l.name)}</b><span>@${esc(l.seller)} · ${fmt(l.price)} ₴ (орієнтир ${fmt(l.value)})</span></div><button class="ap-mini danger" data-c="${l.id}">✖</button></div>`).join('') || '<div class="empty">Лотів немає</div>';
+#|    $$('[data-c]').forEach(b => b.onclick = async () => { if (!await ask('Зняти лот?')) return; const r2 = await api('p/do', { a: 'cancel_listing', id: +b.dataset.c }); toast(r2.ok ? 'Знято' : 'Помилка'); market(); });
+#|  }
+#|  async function withdrawals() {
+#|    const r = await api('p/list?k=wd');
+#|    main.innerHTML = (r.items || []).map(w => `<div class="ap-row big">${thumb(w, 'sm')}<div class="mid"><b>#${w.id} · ${esc(w.name)}</b><span>@${esc(w.uname)} → Roblox: <b>${esc(w.nick)}</b> · ${dt(w.created)}</span></div>
+#|      <button class="ap-mini ok" data-ok="${w.id}">✅</button><button class="ap-mini danger" data-no="${w.id}">↩️</button></div>`).join('') || '<div class="empty">Черга порожня 🎉</div>';
+#|    $$('[data-ok]').forEach(b => b.onclick = async () => { await api('p/do', { a: 'wd', id: +b.dataset.ok, act: 'ok' }); toast('Передано'); withdrawals(); });
+#|    $$('[data-no]').forEach(b => b.onclick = async () => { await api('p/do', { a: 'wd', id: +b.dataset.no, act: 'no' }); toast('Повернуто в інвентар'); withdrawals(); });
+#|  }
+#|
+#|  // стартуємо з нового центру
+#|  setTimeout(() => { const f = $('#tabs [data-tab="p_dash"]'); if (f) f.click(); }, 60);
+#|})();
+#|@@END
+#|@@FILE shopbot/webapp/pets.css
+#|/* ===== Пети · маркет · батли · реєстрація · нова картка ===== */
+#|:root { --rc: #9aa3b2; --pt-r: 18px; }
+#|.tma, .tma button { -webkit-tap-highlight-color: transparent; touch-action: manipulation; }
+#|.tma .page { animation: pagein .3s var(--ease) both; will-change: opacity, transform; }
+#|.tma .page.still { animation: none; }
+#|.tma button { transition: transform .18s var(--ease), background .2s, box-shadow .2s, opacity .2s; }
+#|.tma button:active:not(:disabled) { transform: scale(.96); }
+#|@media (min-width: 900px) { .tma .view { max-width: 980px; } .tma .tabbar { max-width: 720px; } .pt-grid { grid-template-columns: repeat(auto-fill, minmax(168px, 1fr)) !important; } .bt-card { max-width: 760px; margin-left: auto; margin-right: auto; } }
+#|@media (max-width: 380px) { .pt-grid { grid-template-columns: repeat(2, 1fr) !important; gap: 8px !important; } .pc-num { font-size: 17px !important; } }
+#|
+#|/* skeleton */
+#|.pt-skel { display: grid; grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); gap: 10px; padding: 6px 0; }
+#|.pt-skel i { height: 150px; border-radius: var(--pt-r); background: linear-gradient(100deg, var(--glass-2) 30%, var(--glass-3) 50%, var(--glass-2) 70%); background-size: 220% 100%; animation: ptsh 1.2s linear infinite; }
+#|.ar-stage.pt-skel { min-height: 0; } .ar-stage.pt-skel i { height: 90px; }
+#|@keyframes ptsh { to { background-position: -220% 0; } }
+#|
+#|/* header */
+#|.pt-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 2px 0 12px; }
+#|.pt-head h2 { margin: 0; font-size: 19px; } .pt-right { display: flex; gap: 6px; align-items: center; }
+#|.pt-chip { height: 38px; padding: 0 13px; border-radius: 999px; background: var(--glass-2); border: 1px solid var(--stroke); font-weight: 800; font-size: 13px; color: var(--text); }
+#|.pt-chip.hot { background: linear-gradient(135deg, var(--accent), var(--accent2)); color: var(--ink); border: 0; box-shadow: 0 6px 18px color-mix(in srgb, var(--accent2) 45%, transparent); }
+#|.pt-seg { display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; padding: 2px 0 10px; margin-bottom: 2px; }
+#|.pt-seg::-webkit-scrollbar { display: none; }
+#|.pt-seg button { flex: 0 0 auto; height: 38px; padding: 0 14px; border-radius: 999px; background: var(--glass-2); border: 1px solid var(--stroke); font-weight: 800; font-size: 13px; color: var(--text-2); }
+#|.pt-seg button.on { background: linear-gradient(135deg, var(--accent), var(--accent2)); color: var(--ink); border-color: transparent; box-shadow: 0 6px 16px color-mix(in srgb, var(--accent2) 40%, transparent); }
+#|.pt-seg.sm button { height: 32px; padding: 0 11px; font-size: 12px; }
+#|.pt-sec { margin: 16px 2px 8px; font-weight: 800; font-size: 14px; }
+#|.pt-muted { font-size: 12px; color: var(--text-2); margin: 4px 0; } .pt-muted.ctr { text-align: center; margin: 10px 0; }
+#|.pt-note { margin: 12px 0; padding: 11px 13px; border-radius: 14px; background: var(--glass-2); border: 1px dashed var(--stroke); font-size: 12.5px; color: var(--text-2); }
+#|.pt-how { margin: 0 0 12px; padding: 12px 14px; border-radius: 16px; background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 16%, transparent), color-mix(in srgb, #7c4dff 14%, transparent)); font-size: 12.5px; line-height: 1.45; }
+#|.pt-empty { text-align: center; padding: 36px 14px; color: var(--text-2); font-size: 13.5px; line-height: 1.45; } .pt-empty span { display: block; font-size: 46px; margin-bottom: 8px; animation: ptfl 3s ease-in-out infinite; }
+#|@keyframes ptfl { 50% { transform: translateY(-6px); } }
+#|.pt-filters { display: flex; gap: 8px; margin-bottom: 8px; } .pt-filters .input { flex: 1; min-width: 0; } .pt-filters .select { width: 128px; }
+#|.pt-info { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 10px 0; }
+#|.pt-info > div { padding: 12px; border-radius: 16px; background: var(--glass-2); border: 1px solid var(--stroke); text-align: center; }
+#|.pt-info b { display: block; font-size: 17px; font-family: var(--display); word-break: break-word; } .pt-info span { font-size: 11px; color: var(--text-2); }
+#|.pt-btn { min-height: 48px; padding: 0 18px; border-radius: 16px; font-weight: 800; font-size: 14px; background: linear-gradient(135deg, var(--accent), var(--accent2)); color: var(--ink); box-shadow: 0 8px 22px color-mix(in srgb, var(--accent2) 40%, transparent); }
+#|.pt-btn.big { display: block; width: 100%; margin-top: 10px; } .pt-btn.ghost { background: var(--glass-2); color: var(--text); box-shadow: none; border: 1px solid var(--stroke); } .pt-btn:disabled { opacity: .5; }
+#|.pt-field { margin: 12px 0; } .pt-field label { display: block; font-size: 12px; font-weight: 700; margin-bottom: 6px; color: var(--text-2); }
+#|.pt-tags { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0; justify-content: center; } .pt-tags span { padding: 5px 10px; border-radius: 999px; background: var(--glass-2); font-size: 11.5px; font-weight: 700; }
+#|.pt-row { display: flex; align-items: center; gap: 10px; padding: 9px 11px; margin: 6px 0; border-radius: 16px; background: var(--glass-2); border: 1px solid var(--stroke); } .pt-row.win { border-color: var(--good); box-shadow: 0 0 18px color-mix(in srgb, var(--good) 35%, transparent); }
+#|.pt-grow { flex: 1; min-width: 0; } .pt-grow b { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .good { color: var(--good); } .bad { color: var(--bad); }
+#|.pt-mini { width: 38px; height: 38px; border-radius: 12px; font-size: 16px; font-weight: 800; } .pt-mini.ok { background: var(--good); color: #052; } .pt-mini.no { background: var(--glass-3); color: var(--text); }
+#|.pt-fair { margin: 10px 0; font-size: 12px; } .pt-fair .mono, .mono { font-family: ui-monospace, Menlo, monospace; word-break: break-all; font-size: 11px; color: var(--text-2); }
+#|.pt-st { display: inline-block; margin-top: 4px; padding: 3px 8px; border-radius: 999px; background: var(--glass-3); font-size: 10.5px; font-weight: 800; }
+#|
+#|/* пети */
+#|.pt-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+#|@media (max-width: 520px) { .pt-grid { grid-template-columns: repeat(2, 1fr); } }
+#|.pt-tile { position: relative; display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 10px 8px 12px; border-radius: var(--pt-r); text-align: center; color: var(--text);
+#|  background: linear-gradient(180deg, color-mix(in srgb, var(--rc) 20%, var(--glass-2)), var(--glass-2)); border: 1px solid color-mix(in srgb, var(--rc) 50%, transparent); content-visibility: auto; contain-intrinsic-size: 190px; overflow: hidden; }
+#|.pt-tile::before { content: ''; position: absolute; inset: -40% -10% auto; height: 80%; background: radial-gradient(closest-side, color-mix(in srgb, var(--rc) 40%, transparent), transparent); opacity: .55; pointer-events: none; }
+#|.pt-tile:hover { box-shadow: 0 10px 28px color-mix(in srgb, var(--rc) 35%, transparent); transform: translateY(-3px); }
+#|.pt-img { position: relative; width: 100%; aspect-ratio: 1; border-radius: 14px; display: grid; place-items: center; font-size: 40px; overflow: hidden; background: radial-gradient(circle at 50% 35%, color-mix(in srgb, var(--rc) 30%, #0000), #0003); }
+#|.pt-img img { width: 86%; height: 86%; object-fit: contain; filter: drop-shadow(0 6px 10px #0006); transition: transform .35s var(--spring); } .pt-tile:hover .pt-img img { transform: scale(1.08) rotate(-3deg); }
+#|.pt-img.sm { width: 44px; height: 44px; flex: none; font-size: 22px; } .pt-img.md { width: 74px; height: 74px; margin: 0 auto; font-size: 30px; } .pt-img.lg { width: 118px; height: 118px; margin: 0 auto; font-size: 50px; }
+#|.pt-fl { position: absolute; left: 4px; bottom: 4px; display: flex; gap: 2px; } .fl { font-style: normal; font-size: 9px; font-weight: 900; width: 15px; height: 15px; display: grid; place-items: center; border-radius: 5px; color: #111; }
+#|.fl.m { background: #e879f9; } .fl.n { background: #4ade80; } .fl.f { background: #38bdf8; } .fl.r { background: #fbbf24; }
+#|.pt-name { font-size: 12.5px; line-height: 1.2; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; position: relative; } .pt-val { font-size: 11px; color: var(--text-2); position: relative; }
+#|.pt-price { position: relative; font-weight: 900; font-size: 14px; color: var(--accent); } .pt-by { font-size: 10.5px; color: var(--text-2); position: relative; } .pt-x { font-size: 11px; color: var(--bad); font-weight: 800; position: relative; } .pt-star { position: absolute; top: 6px; right: 8px; font-size: 16px; }
+#|.pt-hero { text-align: center; padding: 6px 0 4px; } .pt-hero h2 { margin: 10px 0 2px; } .pt-rar { color: var(--rc); font-weight: 800; font-size: 12px; text-transform: capitalize; }
+#|.pt-hero .pt-img.lg { box-shadow: 0 0 0 2px color-mix(in srgb, var(--rc) 60%, transparent), 0 12px 38px color-mix(in srgb, var(--rc) 50%, transparent); animation: ptfl 3.4s ease-in-out infinite; }
+#|
+#|/* батли */
+#|.bt-card { position: relative; display: grid; grid-template-columns: 1fr 52px 1fr; grid-template-rows: auto auto; gap: 4px 0; width: 100%; padding: 14px 10px 8px; margin-bottom: 10px; border-radius: 22px; text-align: center; color: var(--text); overflow: hidden;
+#|  background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 12%, var(--glass-2)), color-mix(in srgb, #7c4dff 14%, var(--glass-2))); border: 1px solid var(--stroke); content-visibility: auto; contain-intrinsic-size: 220px; }
+#|.bt-card:hover { box-shadow: 0 12px 30px #0004; transform: translateY(-2px); } .bt-card.done { opacity: .88; }
+#|.bt-side { display: flex; flex-direction: column; gap: 2px; align-items: center; min-width: 0; } .bt-side b { font-size: 12.5px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .bt-side span { font-size: 11px; color: var(--text-2); } .bt-side em { font-style: normal; font-size: 11px; color: var(--accent); font-weight: 800; }
+#|.bt-vs { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; } .bt-vs i { font-style: normal; font-family: var(--display); font-weight: 800; font-size: 15px; color: var(--accent); text-shadow: 0 0 14px var(--accent); animation: vsp 1.6s ease-in-out infinite; } .bt-vs small { font-size: 9px; font-weight: 800; color: var(--text-2); }
+#|@keyframes vsp { 50% { transform: scale(1.25) rotate(-4deg); } }
+#|.bt-foot { grid-column: 1 / -1; display: flex; justify-content: space-between; font-size: 11px; color: var(--text-2); margin-top: 6px; padding: 0 6px; }
+#|.bt-arena { display: grid; grid-template-columns: 1fr 50px 1fr; align-items: center; gap: 4px; margin: 6px 0 10px; text-align: center; } .bt-a { display: flex; flex-direction: column; gap: 4px; align-items: center; min-width: 0; } .bt-a b { font-size: 13px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .bt-a span { font-size: 11px; color: var(--accent); font-weight: 800; }
+#|.bt-vs.big i { font-size: 22px; }
+#|
+#|/* колесо */
+#|.pw-ov { position: fixed; inset: 0; z-index: 9998; display: grid; place-items: center; padding: 16px; background: radial-gradient(circle at 50% 30%, #2a1650ee, #05020bf5); animation: pwin .35s var(--ease) both; overflow-y: auto; }
+#|.pw-ov.out { opacity: 0; transition: opacity .3s; } @keyframes pwin { from { opacity: 0; } }
+#|.pw-box { width: 100%; max-width: 420px; text-align: center; color: #fff; } .pw-title { font-family: var(--display); font-weight: 800; font-size: 18px; margin-bottom: 10px; }
+#|.pw-vs { display: grid; grid-template-columns: 1fr 34px 1fr; align-items: center; margin-bottom: 14px; } .pw-vs i { font-style: normal; font-weight: 900; color: #ffb020; font-family: var(--display); }
+#|.pw-p { padding: 8px; border-radius: 14px; } .pw-p b { display: block; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .pw-p span { font-size: 11px; opacity: .75; } .pw-p.a b { color: #ffb020; } .pw-p.b b { color: #b79cff; }
+#|.pw-wheel { position: relative; width: min(78vw, 340px); aspect-ratio: 1; margin: 6px auto 16px; filter: drop-shadow(0 18px 40px #7c4dff66); }
+#|.pw-disc { width: 100%; height: 100%; border-radius: 50%; transform: rotate(0); box-shadow: 0 0 0 6px #ffffff18, 0 0 0 10px #ffffff0c; will-change: transform; } .pw-t { fill: #fff; font: 800 9px var(--body, sans-serif); paint-order: stroke; stroke: #0007; stroke-width: 2px; }
+#|.pw-arrow { position: absolute; left: 50%; top: -14px; width: 0; height: 0; margin-left: -14px; border-left: 14px solid transparent; border-right: 14px solid transparent; border-top: 30px solid #fff; z-index: 3; filter: drop-shadow(0 4px 6px #000a); }
+#|.pw-res { min-height: 92px; display: grid; place-items: center; } .pw-sp { font-weight: 800; letter-spacing: 1px; animation: vsp 1s infinite; }
+#|.pw-win { animation: pwpop .6s var(--spring) both; } .pw-win div { font-size: 44px; } .pw-win b { display: block; font-family: var(--display); font-size: 20px; color: #ffd60a; } .pw-win span { font-size: 13px; opacity: .85; } @keyframes pwpop { from { transform: scale(.3); opacity: 0; } }
+#|.pw-box .pt-btn { margin-top: 10px; color: #fff; }
+#|
+#|/* реєстрація */
+#|.reg-ov { position: fixed; inset: 0; z-index: 9999; display: grid; place-items: center; padding: 18px; background: #07030f; overflow-y: auto; transition: opacity .5s, transform .5s; } .reg-ov.out { opacity: 0; transform: scale(1.05); }
+#|.reg-bg { position: absolute; inset: 0; overflow: hidden; } .reg-bg i { position: absolute; width: 60vmax; height: 60vmax; border-radius: 50%; filter: blur(70px); opacity: .5; animation: regd 14s ease-in-out infinite alternate; }
+#|.reg-bg i:nth-child(1) { background: #ffb020; left: -20vmax; top: -20vmax; } .reg-bg i:nth-child(2) { background: #7c4dff; right: -24vmax; bottom: -24vmax; animation-delay: -5s; } .reg-bg i:nth-child(3) { background: #ff4d8d; width: 34vmax; height: 34vmax; left: 30%; top: 40%; opacity: .25; animation-delay: -9s; }
+#|@keyframes regd { to { transform: translate(8vmax, 6vmax) scale(1.2); } }
+#|.reg-box { position: relative; width: 100%; max-width: 400px; color: #fff; text-align: center; animation: pagein .6s var(--ease) both; } .reg-box h1 { font-family: var(--display); font-size: 24px; margin: 18px 0 8px; } .reg-box p { font-size: 13px; opacity: .8; line-height: 1.5; margin: 0 0 16px; }
+#|.reg-card { position: relative; width: 100%; max-width: 310px; aspect-ratio: 1.586; margin: 0 auto; padding: 16px 18px; border-radius: 20px; text-align: left; overflow: hidden; background: linear-gradient(135deg, #ffd60a, #ff8a00 55%, #ff5e3a); color: #3a2100; box-shadow: 0 24px 60px #ff8a0055; animation: regf 5s ease-in-out infinite; }
+#|.reg-card::after { content: ''; position: absolute; inset: 0; background: linear-gradient(115deg, transparent 30%, #fff8 48%, transparent 66%); transform: translateX(-120%); animation: regs 3.2s ease-in-out infinite; }
+#|.reg-card b { font-size: 14px; letter-spacing: 1px; } .reg-card span { position: absolute; left: 18px; bottom: 16px; font-weight: 800; font-size: 13px; } .reg-card em { position: absolute; left: 18px; bottom: 40px; font-style: normal; font-weight: 800; font-size: 17px; letter-spacing: 2px; }
+#|.reg-chip { position: absolute; left: 18px; top: 46px; width: 40px; height: 30px; border-radius: 7px; background: linear-gradient(135deg, #f6e3a4, #c79a3b); }
+#|@keyframes regf { 50% { transform: translateY(-8px) rotate(-1.2deg); } } @keyframes regs { to { transform: translateX(120%); } }
+#|.reg-in { width: 100%; height: 54px; border-radius: 16px; border: 1.5px solid #ffffff30; background: #ffffff12; color: #fff; padding: 0 16px; font-size: 17px; font-weight: 700; text-align: center; outline: none; } .reg-in:focus { border-color: #ffb020; box-shadow: 0 0 0 4px #ffb02030; }
+#|.reg-hint { font-size: 12px; opacity: .65; margin: 8px 0 12px; } .reg-hint.bad { color: #ff7a7a; opacity: 1; }
+#|.reg-ok { display: flex; gap: 10px; text-align: left; font-size: 12px; opacity: .85; line-height: 1.4; margin-bottom: 14px; } .reg-ok input { width: 20px; height: 20px; flex: none; accent-color: #ffb020; margin-top: 1px; }
+#|.reg-btn { width: 100%; height: 54px; border-radius: 16px; font-weight: 900; font-size: 16px; color: #2b1b00; background: linear-gradient(135deg, #ffd60a, #ff9f0a); box-shadow: 0 10px 30px #ff9f0a55; } .reg-btn:disabled { opacity: .4; box-shadow: none; }
+#|
+#|/* ===== нова віртуальна картка ===== */
+#|.pc-wrap { margin: 6px 0 14px; }
+#|.pc-scene { perspective: 1100px; width: 100%; max-width: 380px; margin: 4px auto 0; touch-action: pan-y; }
+#|.pc { --rx: 0deg; --ry: 0deg; --mx: 50%; --my: 50%; position: relative; width: 100%; aspect-ratio: 1.586; transform-style: preserve-3d; transform: rotateX(var(--rx)) rotateY(var(--ry)); transition: transform .6s var(--spring); animation: pcfloat 6s ease-in-out infinite; cursor: pointer; border-radius: 24px; }
+#|.pc.live { transition: transform .08s linear; animation: none; } .pc.flip { transform: rotateY(180deg); animation: none; }
+#|@keyframes pcfloat { 0%,100% { transform: rotateX(4deg) rotateY(-6deg) translateY(0); } 50% { transform: rotateX(-3deg) rotateY(7deg) translateY(-7px); } }
+#|.pc-face { position: absolute; inset: 0; border-radius: 24px; padding: 18px 20px; overflow: hidden; color: #fff; backface-visibility: hidden; -webkit-backface-visibility: hidden; display: flex; flex-direction: column; justify-content: space-between; box-shadow: 0 28px 60px -12px rgba(0,0,0,.55), 0 0 0 1px #ffffff22 inset; }
+#|.pc-face.back { transform: rotateY(180deg); justify-content: flex-start; gap: 12px; }
+#|.pc-bg { position: absolute; inset: 0; background: var(--g, linear-gradient(135deg, #f7c948, #e8890c 50%, #b85a00)); z-index: 0; } .pc-face > *:not(.pc-bg):not(.pc-orb):not(.pc-holo):not(.pc-glare) { position: relative; z-index: 2; }
+#|.pc-orb { position: absolute; width: 70%; aspect-ratio: 1; border-radius: 50%; filter: blur(34px); opacity: .55; z-index: 1; animation: pco 9s ease-in-out infinite alternate; } .pc-orb.a { background: var(--o1, #fff3); left: -20%; top: -30%; } .pc-orb.b { background: var(--o2, #0003); right: -25%; bottom: -35%; animation-delay: -4s; }
+#|@keyframes pco { to { transform: translate(18%, 12%) scale(1.25); } }
+#|.pc-holo { position: absolute; inset: 0; z-index: 3; mix-blend-mode: color-dodge; opacity: .38; pointer-events: none; background: repeating-linear-gradient(115deg, #ff0080 0, #ff8c00 8%, #ffe600 16%, #00ff9d 24%, #00b8ff 32%, #7a00ff 40%, #ff0080 48%); background-size: 260% 260%; background-position: var(--mx) var(--my); transition: background-position .1s; -webkit-mask: radial-gradient(circle at var(--mx) var(--my), #000 0, transparent 70%); mask: radial-gradient(circle at var(--mx) var(--my), #000 0, transparent 70%); }
+#|.pc-glare { position: absolute; inset: 0; z-index: 4; pointer-events: none; background: radial-gradient(circle at var(--mx) var(--my), #ffffff66, transparent 46%); mix-blend-mode: overlay; }
+#|.pc:not(.live) .pc-glare::after { content: ''; position: absolute; inset: -20%; background: linear-gradient(110deg, transparent 40%, #fff7 50%, transparent 60%); transform: translateX(-100%); animation: pcsh 4.5s ease-in-out infinite; } @keyframes pcsh { 55%, 100% { transform: translateX(100%); } }
+#|.pc-top { display: flex; align-items: center; gap: 8px; } .pc-top b { font-family: var(--display); font-size: 15px; letter-spacing: 1.5px; } .pc-top b em { font-style: normal; opacity: .75; font-weight: 600; } .pc-vip { margin-left: auto; padding: 3px 9px; border-radius: 999px; background: #0003; backdrop-filter: blur(6px); font-size: 11px; font-weight: 800; } .pc-nfc { opacity: .8; }
+#|.pc-chip { width: 46px; height: 35px; border-radius: 8px; position: relative; background: linear-gradient(135deg, #f8e7a8, #c9a13c 55%, #ecd37a); box-shadow: inset 0 0 0 1px #0003; display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr; gap: 2px; padding: 5px; } .pc-chip i { border: 1px solid #0003; border-radius: 3px; }
+#|.pc-num { display: flex; justify-content: space-between; font-family: ui-monospace, 'SF Mono', Menlo, monospace; font-size: clamp(16px, 5.2vw, 22px); font-weight: 700; letter-spacing: 1px; text-shadow: 0 1px 0 #fff6, 0 -1px 0 #0006, 0 3px 8px #0005; }
+#|.pc-bot { display: flex; align-items: flex-end; gap: 16px; } .pc-bot small { display: block; font-size: 8.5px; opacity: .75; letter-spacing: .8px; } .pc-bot b { font-size: 13px; letter-spacing: .5px; text-shadow: 0 2px 6px #0004; } .pc-bot > div:first-child { flex: 1; min-width: 0; } .pc-bot > div:first-child b { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#|.pc-logo { position: relative; width: 42px; height: 28px; margin-left: auto; } .pc-logo i { position: absolute; top: 0; width: 28px; height: 28px; border-radius: 50%; } .pc-logo i:first-child { left: 0; background: #ff3b30cc; } .pc-logo i:last-child { right: 0; background: #ffcc00cc; mix-blend-mode: screen; }
+#|.pc-strip { height: 42px; margin: 6px -20px 0; background: #111; } .pc-sign { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 8px; background: repeating-linear-gradient(45deg, #fff, #fff 6px, #eee 6px, #eee 12px); color: #111; font-size: 11px; } .pc-sign b { margin-left: auto; font-family: ui-monospace, monospace; font-style: italic; font-size: 15px; }
+#|.pc-face.back p { font-size: 11px; line-height: 1.5; opacity: .85; margin: 0; }
+#|.pc-ice { position: absolute !important; inset: 0; display: grid; place-items: center; z-index: 6; background: #bfe9ff55; backdrop-filter: blur(3px); font-weight: 900; letter-spacing: 3px; font-size: 17px; text-shadow: 0 2px 10px #0008; }
+#|.pc.frozen { filter: saturate(.6); }
+#|.pc-actions { display: flex; gap: 8px; justify-content: center; margin: 14px 0 10px; } .pc-actions button { height: 38px; padding: 0 14px; border-radius: 999px; background: var(--glass-2); border: 1px solid var(--stroke); font-weight: 800; font-size: 12.5px; color: var(--text); }
+#|.pc-stats { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; } .pc-stats > div { padding: 10px 12px; border-radius: 16px; background: var(--glass-2); border: 1px solid var(--stroke); } .pc-stats span { display: block; font-size: 10.5px; color: var(--text-2); } .pc-stats b { font-family: var(--display); font-size: 15px; } .pc-stats .in b { color: var(--good); } .pc-stats .out b { color: var(--bad); }
+#|/* теми */
+#|.pc.t-gold { --g: linear-gradient(135deg, #ffe27a, #f2a516 48%, #b8620a); --o1: #fff8; --o2: #7a3b0044; }
+#|.pc.t-night { --g: linear-gradient(135deg, #1b1f4b, #0b0d2a 55%, #2a1458); --o1: #5b6bff55; --o2: #b44bff55; }
+#|.pc.t-ocean { --g: linear-gradient(135deg, #00c6ff, #0072ff 55%, #00296b); --o1: #7ff9ff66; --o2: #003bff55; }
+#|.pc.t-rose { --g: linear-gradient(135deg, #ff9a9e, #f2468a 55%, #8a1c5c); --o1: #fff7; --o2: #ff008466; }
+#|.pc.t-obsidian { --g: linear-gradient(135deg, #3b3b46, #0c0c10 55%, #25252e); --o1: #ffffff2a; --o2: #8888ff33; }
+#|.pc.t-aurora { --g: linear-gradient(135deg, #00f5a0, #00b4d8 45%, #7b2ff7); --o1: #b9ffd8aa; --o2: #c77dffaa; }
+#|.pc.t-neon { --g: linear-gradient(135deg, #12002b, #3b0a77 50%, #08001a); --o1: #ff2bd6aa; --o2: #00f0ffaa; } .pc.t-neon .pc-face { box-shadow: 0 0 40px #ff2bd655, 0 28px 60px -12px #000a, 0 0 0 1px #ff2bd666 inset; }
+#|.pc.t-sakura { --g: linear-gradient(135deg, #ffd1dc, #ff8fb1 52%, #c9477a); --o1: #fffa; --o2: #ff5c8a77; } .pc.t-sakura .pc-face { color: #4a0d28; }
+#|.pc.t-carbon { --g: repeating-linear-gradient(45deg, #1b1b1f 0 4px, #232329 4px 8px); --o1: #ffffff22; --o2: #ff3b3b33; }
+#|.pc.t-holo { --g: linear-gradient(135deg, #a1c4fd, #c2e9fb 30%, #fbc2eb 60%, #a6c1ee); --o1: #fffb; --o2: #ff9cf566; } .pc.t-holo .pc-face { color: #1b1b3a; } .pc.t-holo .pc-holo { opacity: .6; }
+#|.pc.t-royal { --g: linear-gradient(135deg, #4a00e0, #8e2de2 50%, #1c0050); --o1: #ffd70088; --o2: #ff00ff44; }
+#|/* теми для старого вибору */
+#|.ar-th-aurora, .ar-th-neon, .ar-th-sakura, .ar-th-carbon, .ar-th-holo, .ar-th-royal { background: linear-gradient(135deg, #00f5a0, #7b2ff7); }
+#|
+#|@media (prefers-reduced-motion: reduce) { .pc, .pc-orb, .reg-card, .reg-bg i, .bt-vs i, .pt-empty span { animation: none !important; } .tma .page { animation: none; } }
+#|@@END
+#|@@FILE shopbot/webapp/pets.js
+#|/* Пети · інвентар · маркет · батли · реєстрація · нова карта. Працює поверх app.js/arcade.js через window.RK / window.RKX */
+#|(() => {
+#|  'use strict';
+#|  const P = window.PETS = {};
+#|  let R = null;
+#|  const $ = (s, el = document) => el.querySelector(s), $$ = (s, el = document) => [...el.querySelectorAll(s)];
+#|  const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+#|  const Lg = (uk, ru) => (R && R.S.lang === 'ru') ? ru : uk;
+#|  const sleep = ms => new Promise(r => setTimeout(r, ms));
+#|  const rm = () => R && R.reduceMotion && R.reduceMotion();
+#|  const fmt = n => (Math.round(Number(n || 0) * 100) / 100).toLocaleString('uk-UA').replace(/,/g, '.');
+#|  const cur = () => (R && R.S.settings && R.S.settings.currency) || '₴';
+#|  const mny = v => `${fmt(v)} ${cur()}`;
+#|  const ago = ts => { const d = Math.floor(Date.now() / 1000 - ts); return d < 90 ? Lg('щойно', 'только что') : d < 5400 ? `${Math.round(d / 60)} ${Lg('хв', 'мин')}` : d < 129600 ? `${Math.round(d / 3600)} ${Lg('год', 'ч')}` : `${Math.round(d / 86400)} ${Lg('дн', 'дн')}`; };
+#|  const view = html => R.setView(html);
+#|  const api = (p, b) => R.api(p, b);
+#|  const hap = k => { try { R.hap(k); } catch (e) {} };
+#|
+#|  const ERR = {
+#|    reg_required: ['Спершу зареєструйся', 'Сначала зарегистрируйся'], muted: ['Ти в муті — торгівля й батли недоступні', 'Ты в муте — торговля и батлы недоступны'],
+#|    item_busy: ['Цей пет зараз зайнятий', 'Этот пет сейчас занят'], mk_gone: ['Лот вже недоступний', 'Лот уже недоступен'], mk_own: ['Це твоє', 'Это твоё'],
+#|    mk_price: ['Ціна поза лімітами', 'Цена вне лимитов'], mk_limit: ['Забагато активних лотів', 'Слишком много активных лотов'], no_funds: ['Недостатньо коштів на картці', 'Недостаточно средств на карте'],
+#|    pb_gone: ['Батл вже недоступний', 'Батл уже недоступен'], pb_dup: ['Ти вже зробив пропозицію', 'Ты уже сделал предложение'], pb_full: ['У батлі забагато пропозицій', 'В батле слишком много предложений'],
+#|    pb_many: ['Забагато відкритих батлів', 'Слишком много открытых батлов'], off: ['Розділ вимкнено', 'Раздел выключен'], slow: ['Не так швидко 🙂', 'Не так быстро 🙂'],
+#|    reg_name: ['Нік: 3–20 символів, англ. літери, цифри, _', 'Ник: 3–20 символов, англ. буквы, цифры, _'], reg_taken: ['Цей нік уже зайнятий', 'Этот ник уже занят'],
+#|    nick_required: ['Вкажи нік у Roblox', 'Укажи ник в Roblox'], tr_amount: ['Сума поза лімітами', 'Сумма вне лимитов'], bad: ['Перевір дані', 'Проверь данные'], banned: ['Доступ обмежено', 'Доступ ограничен'],
+#|  };
+#|  const errText = r => { const e = ERR[r && r.error]; return e ? Lg(e[0], e[1]) : ((r && r.message) || Lg('Помилка', 'Ошибка')); };
+#|  const fail = r => { R.toast(errText(r), 'error'); hap('error'); return false; };
+#|
+#|  const RAR = { common: '#9aa3b2', uncommon: '#5ad17a', rare: '#4aa3ff', ultra_rare: '#b46bff', legendary: '#ffb020', godly: '#ff4d6d', ancient: '#22e6c8', unique: '#ff7ad9', vintage: '#d9b38c' };
+#|  const rcol = r => RAR[r] || RAR.common;
+#|  const photo = p => (p ? R.photoUrl(p) : '');
+#|
+#|  // ───────────── стан ─────────────
+#|  let ST = { inv: [], fees: {}, wallet: {}, me: {}, catalog: [] };
+#|  async function load() {
+#|    const r = await api('/pets/state');
+#|    if (r && r.ok) ST = r;
+#|    return ST;
+#|  }
+#|  const flags = p => `${p.mega ? '<i class="fl m">M</i>' : ''}${p.neon ? '<i class="fl n">N</i>' : ''}${p.fly ? '<i class="fl f">F</i>' : ''}${p.ride ? '<i class="fl r">R</i>' : ''}`;
+#|  const img = (p, cls = '') => `<div class="pt-img ${cls}" style="--rc:${rcol(p.rarity)}">${p.photo ? `<img loading="lazy" decoding="async" alt="" src="${esc(photo(p.photo))}">` : '<span>🐾</span>'}<div class="pt-fl">${flags(p)}</div></div>`;
+#|  const tile = (p, attrs = '', extra = '') => `<button class="pt-tile" style="--rc:${rcol(p.rarity)}" ${attrs}>${img(p)}<b class="pt-name">${esc(p.name)}</b><span class="pt-val">${mny(p.value)}</span>${extra}</button>`;
+#|  const skel = n => `<div class="pt-skel">${Array.from({ length: n }, () => '<i></i>').join('')}</div>`;
+#|  const empty = (e, t) => `<div class="pt-empty"><span>${e}</span>${esc(t)}</div>`;
+#|  const STATUS = { listed: ['🏪', 'На маркеті', 'На маркете'], battle: ['⚔️', 'У батлі', 'В батле'], offered: ['🤝', 'Запропоновано', 'Предложено'], wd: ['📤', 'Виведення', 'Вывод'] };
+#|  const badge = s => STATUS[s] ? `<span class="pt-st">${STATUS[s][0]} ${Lg(STATUS[s][1], STATUS[s][2])}</span>` : '';
+#|  const head = (title, right = '') => `<div class="pt-head"><h2>${title}</h2><div class="pt-right">${right}<button class="pt-chip" data-go="wallet">💳 <b id="ptBal">${fmt(ST.wallet && ST.wallet.balance)}</b></button></div></div>`;
+#|  const ownedList = () => (ST.inv || []).filter(i => i.status === 'owned');
+#|
+#|  // ───────────── реєстрація ─────────────
+#|  let regResolve = null;
+#|  P.ensureReg = async () => {
+#|    const rg = await api('/reg/state');
+#|    if (!rg || !rg.ok || rg.registered || !rg.required) return true;
+#|    return new Promise(res => { regResolve = res; showReg(rg); });
+#|  };
+#|  P.regLater = () => { if (!$('#regOv')) { regResolve = () => location.reload(); api('/reg/state').then(rg => showReg(rg && rg.ok ? rg : {})); } };
+#|  function showReg(rg) {
+#|    const uk = (rg.lang || (R && R.S.lang) || 'uk') !== 'ru', L = (a, b) => uk ? a : b;
+#|    const o = document.createElement('div'); o.id = 'regOv'; o.className = 'reg-ov';
+#|    o.innerHTML = `<div class="reg-bg"><i></i><i></i><i></i></div><div class="reg-box">
+#|      <div class="reg-card"><div class="reg-chip"></div><b>RKIFY PAY</b><span id="regPrev">${esc((rg.tg_name || 'PLAYER').toUpperCase().slice(0, 18))}</span><em>7777 •••• •••• ••••</em></div>
+#|      <h1>${L('Створи профіль', 'Создай профиль')}</h1>
+#|      <p>${L('Вкажи свій нік у Roblox — його бачитимуть інші гравці в маркеті та батлах. Ми одразу створимо тобі віртуальну картку.', 'Укажи свой ник в Roblox — его будут видеть другие игроки в маркете и батлах. Мы сразу создадим тебе виртуальную карту.')}</p>
+#|      <input id="regNick" class="reg-in" maxlength="20" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Roblox nickname" value="">
+#|      <div class="reg-hint" id="regHint">${L('3–20 символів: A–Z, 0–9, _', '3–20 символов: A–Z, 0–9, _')}</div>
+#|      <label class="reg-ok"><input type="checkbox" id="regAgree"><span>${L('Мені є 13+ років, я погоджуюсь з правилами магазину та маркету. Віртуальна картка діє лише в цьому боті.', 'Мне есть 13+ лет, я согласен с правилами магазина и маркета. Виртуальная карта действует только в этом боте.')}</span></label>
+#|      <button class="reg-btn" id="regGo" disabled>${L('Зареєструватись', 'Зарегистрироваться')}</button></div>`;
+#|    document.body.appendChild(o);
+#|    const inp = $('#regNick'), ag = $('#regAgree'), go = $('#regGo'), hint = $('#regHint');
+#|    const valid = () => /^[A-Za-z0-9_]{3,20}$/.test(inp.value.trim());
+#|    const upd = () => { go.disabled = !(valid() && ag.checked); $('#regPrev').textContent = (inp.value.trim() || rg.tg_name || 'PLAYER').toUpperCase().slice(0, 18); hint.classList.toggle('bad', inp.value.length > 0 && !valid()); };
+#|    inp.addEventListener('input', upd); ag.addEventListener('change', upd);
+#|    go.onclick = async () => {
+#|      go.disabled = true;
+#|      const r = await api('/reg/do', { name: inp.value.trim() });
+#|      if (!r.ok) { hint.textContent = errText(r); hint.classList.add('bad'); upd(); try { navigator.vibrate && navigator.vibrate(60); } catch (e) {} return; }
+#|      o.classList.add('out'); setTimeout(() => o.remove(), 500);
+#|      if (regResolve) { const f = regResolve; regResolve = null; f(true); }
+#|    };
+#|    setTimeout(() => inp.focus(), 300);
+#|  }
+#|
+#|  // ───────────── інвентар ─────────────
+#|  let INV = { f: '' };
+#|  async function invTab() {
+#|    view(`${head('🎒 ' + Lg('Інвентар', 'Инвентарь'))}${skel(6)}`);
+#|    await load();
+#|    const list = (ST.inv || []).filter(i => !INV.f || i.game === INV.f);
+#|    const cnt = (ST.inv || []).length, sum = (ST.inv || []).reduce((a, i) => a + i.value, 0);
+#|    view(`${head('🎒 ' + Lg('Інвентар', 'Инвентарь'))}
+#|      <div class="pt-info"><div><b>${cnt}</b><span>${Lg('петів', 'петов')}</span></div><div><b>${mny(sum)}</b><span>${Lg('орієнтовна вартість', 'ориентировочная стоимость')}</span></div></div>
+#|      <div class="pt-seg">${[['', '🌐 ' + Lg('Усі', 'Все')], ['adopt', '🐾 Adopt Me'], ['mm2', '🔪 MM2']].map(([k, n]) => `<button data-pt="inv_f" data-k="${k}" class="${INV.f === k ? 'on' : ''}">${n}</button>`).join('')}</div>
+#|      ${list.length ? `<div class="pt-grid">${list.map(p => tile(p, `data-pt="inv_open" data-id="${p.id}"`, badge(p.status))).join('')}</div>`
+#|        : empty('🎒', Lg('Тут поки порожньо. Віддай пета адміну в Adopt Me — його додадуть тобі в інвентар.', 'Тут пока пусто. Отдай пета админу в Adopt Me — его добавят в твой инвентарь.'))}
+#|      <div class="pt-note">ℹ️ ${Lg('Пети додаються адміністратором після передачі в грі. Продавати можна лише на маркеті нижче.', 'Петы добавляются администратором после передачи в игре. Продавать можно только на маркете ниже.')}</div>
+#|      <button class="pt-btn big" data-pt="goto" data-to="market">🏪 ${Lg('Відкрити маркет', 'Открыть маркет')}</button>`);
+#|  }
+#|  function invOpen(id) {
+#|    const p = ST.inv.find(i => i.id === id); if (!p) return;
+#|    const fee = (ST.fees && ST.fees.pm_fee) || 0, own = p.status === 'owned';
+#|    R.openSheet(`<div class="pt-sheet"><div class="pt-hero" style="--rc:${rcol(p.rarity)}">${img(p, 'lg')}<h2>${esc(p.name)}</h2><div class="pt-rar">${esc(p.rarity.replace('_', ' '))} · ${mny(p.value)}</div>${badge(p.status)}</div>
+#|      ${own ? `<div class="pt-field"><label>💰 ${Lg('Продати на маркеті', 'Продать на маркете')} (${cur()})</label><input class="input" id="ptPrice" type="number" inputmode="decimal" value="${p.value || ''}" data-fee="${fee}">
+#|        <div class="pt-muted" id="ptGet"></div></div>
+#|        <button class="pt-btn big" data-pt="sell" data-id="${p.id}">🏪 ${Lg('Виставити на маркет', 'Выставить на маркет')}</button>
+#|        <button class="pt-btn ghost big" data-pt="bt_new" data-id="${p.id}">⚔️ ${Lg('Створити батл', 'Создать батл')}</button>
+#|        <button class="pt-btn ghost big" data-pt="wd" data-id="${p.id}">📤 ${Lg('Вивести в гру', 'Вывести в игру')}</button>` : `<div class="pt-note">${Lg('Цей пет зараз зайнятий — доступні дії з’являться, коли він повернеться.', 'Этот пет сейчас занят — действия появятся, когда он вернётся.')}</div>`}</div>`);
+#|    const upd = () => { const e = $('#ptPrice'); if (!e) return; const v = parseFloat(e.value) || 0; $('#ptGet').textContent = Lg(`Комісія маркету ${fee}% · ти отримаєш ${mny(v - v * fee / 100)}`, `Комиссия маркета ${fee}% · ты получишь ${mny(v - v * fee / 100)}`); };
+#|    const e = $('#ptPrice'); if (e) { e.addEventListener('input', upd); upd(); }
+#|  }
+#|
+#|  // ───────────── маркет ─────────────
+#|  const MK = { sub: 'browse', game: '', q: '', sort: 'new', rarity: '', items: [], mine: [], hist: [] };
+#|  async function marketTab() {
+#|    const subs = [['browse', '🏪', Lg('Каталог', 'Каталог')], ['inv', '🎒', Lg('Мої пети', 'Мои петы')], ['mine', '📋', Lg('Мої лоти', 'Мои лоты')], ['hist', '🧾', Lg('Історія', 'История')]];
+#|    view(`${head('🏪 ' + Lg('Маркет петів', 'Маркет петов'))}<div class="pt-seg" id="mkSeg">${subs.map(([k, e, n]) => `<button data-pt="mk_sub" data-k="${k}" class="${MK.sub === k ? 'on' : ''}">${e} ${n}</button>`).join('')}</div><div id="mkBody">${skel(6)}</div>`);
+#|    await Promise.all([load(), loadMarket()]);
+#|    const bal = $('#ptBal'); if (bal) bal.textContent = fmt(ST.wallet.balance);
+#|    renderMk();
+#|  }
+#|  async function loadMarket() {
+#|    const q = new URLSearchParams({ game: MK.game, q: MK.q, sort: MK.sort, rarity: MK.rarity }).toString();
+#|    const r = await api('/pets/market?' + q);
+#|    if (r && r.ok) { MK.items = r.items; MK.mine = r.mine; MK.hist = r.history; }
+#|  }
+#|  function renderMk() {
+#|    const b = $('#mkBody'); if (!b) return;
+#|    $$('#mkSeg button').forEach(x => x.classList.toggle('on', x.dataset.k === MK.sub));
+#|    if (MK.sub === 'browse') {
+#|      b.innerHTML = `<div class="pt-filters"><input class="input" id="mkQ" placeholder="🔎 ${Lg('Пошук пета…', 'Поиск пета…')}" value="${esc(MK.q)}">
+#|        <select class="select" id="mkS"><option value="new">${Lg('Нові', 'Новые')}</option><option value="cheap">${Lg('Дешевші', 'Дешевле')}</option><option value="exp">${Lg('Дорожчі', 'Дороже')}</option></select></div>
+#|        <div class="pt-seg sm">${[['', '🌐'], ['adopt', '🐾 Adopt'], ['mm2', '🔪 MM2']].map(([k, n]) => `<button data-pt="mk_game" data-k="${k}" class="${MK.game === k ? 'on' : ''}">${n}</button>`).join('')}</div>
+#|        <div id="mkList">${listHTML()}</div>`;
+#|      $('#mkS').value = MK.sort;
+#|      let tm; $('#mkQ').addEventListener('input', e => { clearTimeout(tm); tm = setTimeout(async () => { MK.q = e.target.value.trim(); await loadMarket(); $('#mkList').innerHTML = listHTML(); }, 300); });
+#|      $('#mkS').addEventListener('change', async e => { MK.sort = e.target.value; await loadMarket(); $('#mkList').innerHTML = listHTML(); });
+#|    } else if (MK.sub === 'inv') {
+#|      const o = ownedList();
+#|      b.innerHTML = o.length ? `<div class="pt-note">${Lg('Обери пета, щоб виставити його на продаж.', 'Выбери пета, чтобы выставить его на продажу.')}</div><div class="pt-grid">${o.map(p => tile(p, `data-pt="inv_open" data-id="${p.id}"`)).join('')}</div>`
+#|        : empty('🎒', Lg('Немає вільних петів. Віддай пета адміну в грі — і він з’явиться тут.', 'Нет свободных петов. Отдай пета админу в игре — и он появится здесь.'));
+#|    } else if (MK.sub === 'mine') {
+#|      b.innerHTML = MK.mine.length ? `<div class="pt-grid">${MK.mine.map(l => tile(l, `data-pt="unlist" data-id="${l.id}"`, `<span class="pt-price">${mny(l.price)}</span><span class="pt-x">✖ ${Lg('Зняти', 'Снять')}</span>`)).join('')}</div>` : empty('📋', Lg('Активних лотів немає', 'Активных лотов нет'));
+#|    } else {
+#|      b.innerHTML = MK.hist.length ? MK.hist.map(h => `<div class="pt-row">${img(h, 'sm')}<div class="pt-grow"><b>${esc(h.name)}</b><div class="pt-muted">${h.bought ? Lg('Куплено у', 'Куплено у') + ' ' + esc(h.seller) : Lg('Продано', 'Продано') + (h.fee ? ` · ${Lg('комісія', 'комиссия')} ${mny(h.fee)}` : '')} · ${ago(h.created)}</div></div><b class="${h.bought ? 'bad' : 'good'}">${h.bought ? '−' : '+'}${mny(h.price)}</b></div>`).join('') : empty('🧾', Lg('Угод ще не було', 'Сделок ещё не было'));
+#|    }
+#|  }
+#|  const listHTML = () => MK.items.length ? `<div class="pt-grid">${MK.items.map(l => tile(l, `data-pt="mk_open" data-id="${l.id}"`, `<span class="pt-price">${mny(l.price)}</span><span class="pt-by">@${esc(l.seller)}</span>`)).join('')}</div>` : empty('🔍', Lg('Нічого не знайдено', 'Ничего не найдено'));
+#|  function mkOpen(id) {
+#|    const l = MK.items.find(x => x.id === id); if (!l) return;
+#|    const own = l.mine, have = (ST.wallet && ST.wallet.balance) || 0;
+#|    R.openSheet(`<div class="pt-sheet"><div class="pt-hero" style="--rc:${rcol(l.rarity)}">${img(l, 'lg')}<h2>${esc(l.name)}</h2><div class="pt-rar">${esc(l.rarity.replace('_', ' '))} · ${Lg('орієнтир', 'ориентир')} ${mny(l.value)}</div></div>
+#|      <div class="pt-info"><div><b>${mny(l.price)}</b><span>${Lg('ціна', 'цена')}</span></div><div><b>@${esc(l.seller)}</b><span>${Lg('продавець', 'продавец')}</span></div></div>
+#|      ${own ? `<button class="pt-btn ghost big" data-pt="unlist" data-id="${l.id}">✖ ${Lg('Зняти з маркету', 'Снять с маркета')}</button>`
+#|        : `<div class="pt-muted ctr">${Lg('На картці', 'На карте')}: ${mny(have)}</div><button class="pt-btn big" data-pt="buy" data-id="${l.id}">🛒 ${Lg('Купити за', 'Купить за')} ${mny(l.price)}</button>`}</div>`);
+#|  }
+#|
+#|  // ───────────── батли ─────────────
+#|  const BT = { sub: 'open', game: '' };
+#|  const MODE = { fifty: ['🎯 50/50', '🎯 50/50'], value: ['⚖️ За вартістю', '⚖️ По стоимости'] };
+#|  async function battlesTab() {
+#|    const subs = [['open', '⚔️', Lg('Відкриті', 'Открытые')], ['mine', '🎯', Lg('Мої', 'Мои')], ['done', '🏆', Lg('Історія', 'История')]];
+#|    view(`${head('⚔️ ' + Lg('Апгрейд-батли', 'Апгрейд-батлы'), `<button class="pt-chip hot" data-pt="bt_pick">➕ ${Lg('Створити', 'Создать')}</button>`)}
+#|      <div class="pt-seg" id="btSeg">${subs.map(([k, e, n]) => `<button data-pt="bt_sub" data-k="${k}" class="${BT.sub === k ? 'on' : ''}">${e} ${n}</button>`).join('')}</div><div id="btBody">${skel(4)}</div>`);
+#|    const [r] = await Promise.all([api('/pets/battles?scope=' + BT.sub), load()]);
+#|    const b = $('#btBody'); if (!b) return;
+#|    const bal = $('#ptBal'); if (bal) bal.textContent = fmt(ST.wallet.balance);
+#|    if (!r || !r.ok) { b.innerHTML = empty('⚠️', errText(r)); return; }
+#|    let html = '';
+#|    if (BT.sub === 'open') html += `<div class="pt-how">${Lg('Постав пета — інші запропонують пета чи гроші. Приймаєш пропозицію → колесо вирішує, хто забере обидва призи.', 'Поставь пета — другие предложат пета или деньги. Принимаешь предложение → колесо решает, кто заберёт оба приза.')}</div>`;
+#|    html += r.items.length ? r.items.map(btCard).join('') : empty(BT.sub === 'open' ? '⚔️' : '🎯', BT.sub === 'open' ? Lg('Відкритих батлів поки немає — створи перший!', 'Открытых батлов пока нет — создай первый!') : Lg('Нічого немає', 'Ничего нет'));
+#|    if (BT.sub === 'open' && r.recent && r.recent.length) html += `<div class="pt-sec">🏆 ${Lg('Останні результати', 'Последние результаты')}</div>${r.recent.map(btCard).join('')}`;
+#|    b.innerHTML = html;
+#|  }
+#|  const btCard = b => {
+#|    const done = b.status === 'done', win = done && b.winner === b.creator ? b.cname : b.oname;
+#|    return `<button class="bt-card ${done ? 'done' : ''}" data-pt="bt_open" data-id="${b.id}">
+#|      <div class="bt-side">${img(b, 'md')}<b>${esc(b.name)}</b><span>${mny(b.value)}</span><em>@${esc(b.cname)}</em></div>
+#|      <div class="bt-vs"><i>VS</i>${done ? `<small>${b.chance}%</small>` : `<small>${Lg(MODE[b.mode][0], MODE[b.mode][1])}</small>`}</div>
+#|      <div class="bt-side q">${done ? `<div class="pt-img md"><span>🏆</span></div><b>${esc(win || '—')}</b><span>${Lg('переміг', 'победил')}</span><em>@${esc(b.oname)}</em>`
+#|        : b.want_cat ? `<div class="pt-img md" style="--rc:#ffb020">${b.want_photo ? `<img loading="lazy" alt="" src="${esc(photo(b.want_photo))}">` : '<span>🎯</span>'}</div><b>${esc(b.want_name)}</b><span>${Lg('хоче цього', 'хочет этого')}</span>`
+#|          : `<div class="pt-img md"><span>❓</span></div><b>${Lg('Будь-що', 'Что угодно')}</b><span>${Lg('пет або гроші', 'пет или деньги')}</span>`}</div>
+#|      <div class="bt-foot"><span>${b.mine ? '👑 ' + Lg('Твій батл', 'Твой батл') : ''}</span><span>${done ? ago(b.finished) : `🤝 ${b.offers_n} · ${ago(b.created)}`}</span></div></button>`;
+#|  };
+#|  async function btOpen(id) {
+#|    const r = await api('/pets/battle/' + id); if (!r || !r.ok) return fail(r);
+#|    const b = r.battle, done = b.status === 'done', open = b.status === 'open';
+#|    const offs = b.offers.filter(o => open ? o.status === 'pending' : true);
+#|    const oHTML = o => `<div class="pt-row ${o.status === 'accepted' ? 'win' : ''}">${o.kind === 'pet' ? img(o, 'sm') : '<div class="pt-img sm"><span>💰</span></div>'}<div class="pt-grow"><b>${o.kind === 'pet' ? esc(o.name) : mny(o.amount)}</b>
+#|      <div class="pt-muted">@${esc(o.uname)}${o.kind === 'pet' ? ' · ' + mny(o.value) : ''}${o.status !== 'pending' ? ' · ' + ({ accepted: '✅', rejected: '❌', withdrawn: '↩️' }[o.status] || '') : ''}</div></div>
+#|      ${open && o.status === 'pending' && b.mine ? `<button class="pt-mini ok" data-pt="bt_accept" data-id="${o.id}" data-b="${b.id}">✅</button><button class="pt-mini no" data-pt="bt_reject" data-id="${o.id}" data-b="${b.id}">✖</button>` : ''}
+#|      ${open && o.mine && o.status === 'pending' ? `<button class="pt-mini no" data-pt="bt_off_cancel" data-id="${o.id}" data-b="${b.id}">↩️</button>` : ''}</div>`;
+#|    const myOffer = b.offers.some(o => o.mine && o.status === 'pending');
+#|    R.openSheet(`<div class="pt-sheet"><div class="bt-arena"><div class="bt-a">${img(b, 'lg')}<b>${esc(b.name)}</b><span>@${esc(b.cname)}</span></div><div class="bt-vs big"><i>VS</i></div>
+#|      <div class="bt-a">${done && b.won_offer ? (b.won_offer.kind === 'pet' ? img(b.won_offer, 'lg') : '<div class="pt-img lg"><span>💰</span></div>') : b.want_cat ? `<div class="pt-img lg" style="--rc:#ffb020">${b.want_photo ? `<img alt="" src="${esc(photo(b.want_photo))}">` : '<span>🎯</span>'}</div>` : '<div class="pt-img lg"><span>❓</span></div>'}
+#|      <b>${done && b.won_offer ? (b.won_offer.kind === 'pet' ? esc(b.won_offer.name) : mny(b.won_offer.amount)) : b.want_cat ? esc(b.want_name) : Lg('Будь-що', 'Что угодно')}</b><span>${done ? '@' + esc(b.oname) : Lg('очікуємо суперника', 'ждём соперника')}</span></div></div>
+#|      <div class="pt-tags"><span>${Lg(MODE[b.mode][0], MODE[b.mode][1])}</span>${b.note ? `<span>💬 ${esc(b.note)}</span>` : ''}<span>${Lg('Переможець забирає обидва призи', 'Победитель забирает оба приза')}</span></div>
+#|      ${done ? `<div class="pt-info"><div><b>${b.chance}%</b><span>${Lg('шанс творця', 'шанс создателя')}</span></div><div><b>${b.roll}</b><span>ролл</span></div></div>
+#|        <button class="pt-btn big" data-pt="bt_replay" data-id="${b.id}">▶️ ${Lg('Переглянути колесо', 'Посмотреть колесо')}</button>
+#|        <details class="pt-fair"><summary>🛡 ${Lg('Чесність', 'Честность')}</summary><div class="mono">hash: ${esc(b.seed_hash)}<br>seed: ${esc(b.seed || '')}<br>roll = HMAC-SHA256(seed, "battle:${b.id}:${b.won_offer ? b.won_offer.id : ''}")${Lg(' → перші 10 hex ÷ 2⁴⁰ × 100', ' → первые 10 hex ÷ 2⁴⁰ × 100')}</div></details>`
+#|        : `<div class="pt-sec">🤝 ${Lg('Пропозиції', 'Предложения')} (${offs.length})</div>${offs.map(oHTML).join('') || `<div class="pt-muted ctr">${Lg('Поки нічого — будь першим!', 'Пока ничего — будь первым!')}</div>`}
+#|        ${open && b.mine ? `<button class="pt-btn ghost big" data-pt="bt_cancel" data-id="${b.id}">✖ ${Lg('Скасувати батл', 'Отменить батл')}</button>` : ''}
+#|        ${open && !b.mine && !myOffer ? `<button class="pt-btn big" data-pt="bt_off_open" data-id="${b.id}">🤝 ${Lg('Запропонувати', 'Предложить')}</button>` : ''}`}
+#|      ${done ? `<div class="pt-sec">🤝 ${Lg('Пропозиції', 'Предложения')}</div>${offs.map(oHTML).join('')}` : ''}
+#|      <div class="pt-muted ctr">🛡 hash: <span class="mono">${esc(b.seed_hash.slice(0, 18))}…</span></div></div>`);
+#|  }
+#|  function btNew(itemId) {
+#|    const p = ST.inv.find(i => i.id === itemId); if (!p) return;
+#|    const cat = (ST.catalog || []).slice().sort((a, b) => a.name.localeCompare(b.name));
+#|    R.openSheet(`<div class="pt-sheet"><div class="pt-hero" style="--rc:${rcol(p.rarity)}">${img(p, 'lg')}<h2>⚔️ ${Lg('Новий батл', 'Новый батл')}</h2><div class="pt-rar">${esc(p.name)} · ${mny(p.value)}</div></div>
+#|      <div class="pt-field"><label>${Lg('Режим', 'Режим')}</label><div class="pt-seg" id="btMode"><button data-pt="bt_mode" data-k="fifty" class="on">🎯 50/50</button><button data-pt="bt_mode" data-k="value" class="">⚖️ ${Lg('За вартістю', 'По стоимости')}</button></div>
+#|      <div class="pt-muted">${Lg('«За вартістю» — шанс залежить від ціни вашого пета та ставки суперника.', '«По стоимости» — шанс зависит от цены вашего пета и ставки соперника.')}</div></div>
+#|      <div class="pt-field"><label>${Lg('На кого хочеш обмінятись?', 'На кого хочешь обменяться?')}</label><select class="select" id="btWant"><option value="0">${Lg('— Будь-що (пет або гроші) —', '— Что угодно (пет или деньги) —')}</option>${cat.map(c => `<option value="${c.id}">${esc(c.name)} · ${mny(c.value)}</option>`).join('')}</select></div>
+#|      <div class="pt-field"><label>${Lg('Коментар (необовʼязково)', 'Комментарий (необязательно)')}</label><input class="input" id="btNote" maxlength="80"></div>
+#|      <button class="pt-btn big" data-pt="bt_make" data-id="${p.id}" id="btMake">🚀 ${Lg('Створити батл', 'Создать батл')}</button></div>`);
+#|    BT.mode = 'fifty';
+#|  }
+#|  function btPick() {
+#|    const o = ownedList();
+#|    R.openSheet(`<div class="pt-sheet"><h2>⚔️ ${Lg('Обери пета для батлу', 'Выбери пета для батла')}</h2>${o.length ? `<div class="pt-grid">${o.map(p => tile(p, `data-pt="bt_new" data-id="${p.id}"`)).join('')}</div>` : empty('🎒', Lg('Немає вільних петів', 'Нет свободных петов'))}</div>`);
+#|  }
+#|  async function btOffOpen(id) {
+#|    const r = await api('/pets/battle/' + id); if (!r || !r.ok) return fail(r);
+#|    const b = r.battle, o = ownedList(), min = (ST.fees && ST.fees.pb_min_money) || 1;
+#|    const sug = [Math.round(b.value * .5), b.value, Math.round(b.value * 1.5)].filter(v => v >= min);
+#|    R.openSheet(`<div class="pt-sheet"><h2>🤝 ${Lg('Твоя пропозиція', 'Твоё предложение')}</h2><div class="pt-muted">${Lg('Проти', 'Против')}: <b>${esc(b.name)}</b> (${mny(b.value)}) ${b.want_cat ? '· ' + Lg('хоче', 'хочет') + ' <b>' + esc(b.want_name) + '</b>' : ''}</div>
+#|      <div class="pt-sec">🐾 ${Lg('Запропонувати пета', 'Предложить пета')}</div>
+#|      ${o.length ? `<div class="pt-grid">${o.map(p => tile(p, `data-pt="bt_off_pet" data-id="${b.id}" data-item="${p.id}"`, p.cat_id === b.want_cat ? '<span class="pt-star">⭐</span>' : '')).join('')}</div>` : `<div class="pt-muted">${Lg('Немає вільних петів', 'Нет свободных петов')}</div>`}
+#|      <div class="pt-sec">💰 ${Lg('Або запропонувати гроші', 'Или предложить деньги')}</div>
+#|      <div class="pt-seg sm">${sug.map(v => `<button data-pt="bt_q" data-v="${v}">${fmt(v)}</button>`).join('')}</div>
+#|      <input class="input" id="btMoney" type="number" inputmode="decimal" placeholder="${Lg('Сума', 'Сумма')} (${cur()})">
+#|      <div class="pt-muted">${Lg('Гроші списуються з картки одразу й повертаються, якщо пропозицію відхилять.', 'Деньги списываются с карты сразу и возвращаются, если предложение отклонят.')}</div>
+#|      <button class="pt-btn big" data-pt="bt_off_money" data-id="${b.id}">💰 ${Lg('Запропонувати гроші', 'Предложить деньги')}</button></div>`);
+#|  }
+#|
+#|  // ───────────── колесо ─────────────
+#|  const seenGet = () => { try { return JSON.parse(localStorage.getItem('pb_seen') || '[]'); } catch (e) { return []; } };
+#|  const seenAdd = id => { try { const s = seenGet(); s.push(id); localStorage.setItem('pb_seen', JSON.stringify(s.slice(-60))); } catch (e) {} };
+#|  function playWheel(b) {
+#|    if (!b) return;
+#|    $('#pwOv') && $('#pwOv').remove();
+#|    const ch = Math.max(1, Math.min(99, Number(b.chance) || 50)), a1 = ch * 3.6, pt = (a, r = 96) => `${(r * Math.sin(a * Math.PI / 180)).toFixed(2)} ${(-r * Math.cos(a * Math.PI / 180)).toFixed(2)}`;
+#|    const seg = (s, e, col) => `<path d="M0 0 L${pt(s)} A96 96 0 ${e - s > 180 ? 1 : 0} 1 ${pt(e)} Z" fill="${col}"/>`;
+#|    const nm = (a0, a1_, n) => `<text transform="rotate(${(a0 + a1_) / 2}) translate(0 -58)" text-anchor="middle" class="pw-t">${esc(String(n).slice(0, 11))}</text>`;
+#|    const won = b.winner === b.creator, wname = won ? b.cname : b.oname, wo = b.won_offer;
+#|    const prize = `${esc(b.name)} + ${wo ? (wo.kind === 'pet' ? esc(wo.name) : mny(wo.amount)) : ''}`;
+#|    const o = document.createElement('div'); o.id = 'pwOv'; o.className = 'pw-ov';
+#|    o.innerHTML = `<div class="pw-box"><div class="pw-title">⚔️ ${Lg('Батл', 'Батл')} #${b.id}</div>
+#|      <div class="pw-vs"><div class="pw-p a"><b>${esc(b.cname)}</b><span>${esc(b.name)}</span></div><i>VS</i><div class="pw-p b"><b>${esc(b.oname)}</b><span>${wo ? (wo.kind === 'pet' ? esc(wo.name) : mny(wo.amount)) : ''}</span></div></div>
+#|      <div class="pw-wheel"><div class="pw-arrow"></div><svg class="pw-disc" viewBox="-100 -100 200 200" id="pwDisc"><circle r="99" fill="#111"/>${seg(0, a1, '#ffb020')}${seg(a1, 360, '#7c4dff')}${nm(0, a1, b.cname)}${nm(a1, 360, b.oname)}<circle r="14" fill="#0b0712" stroke="#fff3" stroke-width="2"/></svg></div>
+#|      <div class="pw-res" id="pwRes"><span class="pw-sp">${Lg('Крутимо…', 'Крутим…')}</span></div><button class="pt-btn ghost hidden" id="pwClose">${Lg('Закрити', 'Закрыть')}</button></div>`;
+#|    document.body.appendChild(o);
+#|    const disc = $('#pwDisc'), end = () => { $('#pwRes').innerHTML = `<div class="pw-win"><div>🏆</div><b>${esc(wname)}</b><span>${Lg('забирає', 'забирает')}: ${prize}</span></div>`; $('#pwClose').classList.remove('hidden'); hap('success'); try { window.Effects && Effects.burst && Effects.burst(innerWidth / 2, innerHeight * .5, { count: 90, spread: 1.6 }); } catch (e) {} };
+#|    $('#pwClose').onclick = () => { o.classList.add('out'); setTimeout(() => o.remove(), 300); };
+#|    const target = 360 * 7 + (360 - ((Number(b.roll) || 0) * 3.6) % 360);
+#|    if (rm()) { disc.style.transform = `rotate(${target}deg)`; end(); return; }
+#|    let n = 0; const tick = setInterval(() => { hap('light'); if (++n > 30) clearInterval(tick); }, 170);
+#|    requestAnimationFrame(() => requestAnimationFrame(() => { disc.style.transition = 'transform 6s cubic-bezier(.1,.75,.12,1)'; disc.style.transform = `rotate(${target}deg)`; }));
+#|    setTimeout(() => { clearInterval(tick); end(); }, 6200);
+#|  }
+#|  async function watchDone() {
+#|    if (document.hidden || $('#pwOv') || $('#regOv')) return;
+#|    const r = await api('/pets/battles?scope=mine&limit=6'); if (!r || !r.ok) return;
+#|    const seen = seenGet();
+#|    for (const b of r.items) {
+#|      if (b.status !== 'done' || seen.includes(b.id)) continue;
+#|      seenAdd(b.id);
+#|      if (Date.now() / 1000 - b.finished > 240) continue;
+#|      const d = await api('/pets/battle/' + b.id); if (d && d.ok) { playWheel(d.battle); break; }
+#|    }
+#|  }
+#|
+#|  // ───────────── дії ─────────────
+#|  const refreshTab = () => { const t = R.S.tab; if (t === 'upg') battlesTab(); else if (t === 'market') marketTab(); else if (t === 'inv') invTab(); };
+#|  const doit = async (a, b = {}) => { const r = await api('/pets/do', { a, ...b }); if (!r.ok) fail(r); return r; };
+#|  const H = {
+#|    inv_f: el => { INV.f = el.dataset.k; invTab(); },
+#|    inv_open: el => invOpen(+el.dataset.id),
+#|    goto: el => R.go(el.dataset.to),
+#|    sell: async el => { const r = await doit('sell', { item: +el.dataset.id, price: $('#ptPrice').value }); if (!r.ok) return; hap('success'); R.closeSheet(); R.toast(Lg('Пета виставлено на маркет 🏪', 'Пет выставлен на маркет 🏪'), 'success'); MK.sub = 'mine'; R.go('market'); },
+#|    wd: el => { const p = ST.inv.find(i => i.id === +el.dataset.id), fee = (ST.fees.pet_wd_fee || 0);
+#|      R.openSheet(`<div class="pt-sheet"><h2>📤 ${Lg('Вивести в гру', 'Вывести в игру')}</h2><div class="pt-muted">${Lg('Адмін передасть пета на твій акаунт Roblox.', 'Админ передаст пета на твой аккаунт Roblox.')}${fee ? ' ' + Lg('Комісія', 'Комиссия') + ' ' + fee + '%.' : ''}</div>
+#|        <div class="pt-field"><label>${Lg('Нік у Roblox', 'Ник в Roblox')}</label><input class="input" id="wdNick" maxlength="30" value="${esc(ST.me.name || '')}"></div><button class="pt-btn big" data-pt="wd_go" data-id="${p.id}">📤 ${Lg('Запросити виведення', 'Запросить вывод')}</button></div>`); },
+#|    wd_go: async el => { const r = await doit('wd', { item: +el.dataset.id, nick: $('#wdNick').value }); if (!r.ok) return; R.closeSheet(); R.toast(Lg('Заявку надіслано адміну 📤', 'Заявка отправлена админу 📤'), 'success'); invTab(); },
+#|    mk_sub: el => { MK.sub = el.dataset.k; renderMk(); },
+#|    mk_game: async el => { MK.game = el.dataset.k; await loadMarket(); renderMk(); },
+#|    mk_open: el => mkOpen(+el.dataset.id),
+#|    unlist: async el => { const r = await doit('unlist', { id: +el.dataset.id }); if (r.ok) { R.closeSheet(); R.toast(Lg('Лот знято', 'Лот снят')); marketTab(); } },
+#|    buy: async el => { el.disabled = true; const r = await doit('buy', { id: +el.dataset.id }); if (!r.ok) { el.disabled = false; return; } hap('success'); R.closeSheet(); R.toast(Lg(`Куплено: ${r.res.name} 🎉`, `Куплено: ${r.res.name} 🎉`), 'success'); try { Effects.burst(innerWidth / 2, innerHeight * .5, { count: 60 }); } catch (e) {} MK.sub = 'inv'; marketTab(); },
+#|    bt_sub: el => { BT.sub = el.dataset.k; battlesTab(); },
+#|    bt_open: el => btOpen(+el.dataset.id),
+#|    bt_pick: btPick,
+#|    bt_new: el => btNew(+el.dataset.id),
+#|    bt_mode: el => { BT.mode = el.dataset.k; $$('#btMode button').forEach(b => b.classList.toggle('on', b === el)); },
+#|    bt_make: async el => { el.disabled = true; const r = await doit('bt_create', { item: +el.dataset.id, want: +$('#btWant').value, mode: BT.mode || 'fifty', note: $('#btNote').value }); if (!r.ok) { el.disabled = false; return; } hap('success'); R.closeSheet(); R.toast(Lg('Батл створено ⚔️', 'Батл создан ⚔️'), 'success'); BT.sub = 'mine'; R.go('upg'); },
+#|    bt_cancel: async el => { const r = await doit('bt_cancel', { id: +el.dataset.id }); if (r.ok) { R.closeSheet(); R.toast(Lg('Батл скасовано, пета повернуто', 'Батл отменён, пет возвращён')); battlesTab(); } },
+#|    bt_off_open: el => btOffOpen(+el.dataset.id),
+#|    bt_q: el => { $('#btMoney').value = el.dataset.v; },
+#|    bt_off_pet: async el => { const r = await doit('bt_offer', { id: +el.dataset.id, kind: 'pet', item: +el.dataset.item }); if (r.ok) { hap('success'); R.closeSheet(); R.toast(Lg('Пропозицію надіслано 🤝', 'Предложение отправлено 🤝'), 'success'); battlesTab(); } },
+#|    bt_off_money: async el => { const r = await doit('bt_offer', { id: +el.dataset.id, kind: 'money', amount: $('#btMoney').value }); if (r.ok) { hap('success'); R.closeSheet(); R.toast(Lg('Пропозицію надіслано 🤝', 'Предложение отправлено 🤝'), 'success'); battlesTab(); } },
+#|    bt_off_cancel: async el => { const r = await doit('bt_offer_cancel', { id: +el.dataset.id }); if (r.ok) { R.closeSheet(); battlesTab(); } },
+#|    bt_reject: async el => { const r = await doit('bt_reject', { id: +el.dataset.id }); if (r.ok) btOpen(+el.dataset.b); },
+#|    bt_accept: async el => {
+#|      el.disabled = true; const r = await doit('bt_accept', { id: +el.dataset.id }); if (!r.ok) { el.disabled = false; return; }
+#|      R.closeSheet(); seenAdd(r.res.id); const d = await api('/pets/battle/' + r.res.id); if (d && d.ok) playWheel(d.battle); battlesTab();
+#|    },
+#|    bt_replay: async el => { const d = await api('/pets/battle/' + el.dataset.id); if (d && d.ok) { R.closeSheet(); playWheel(d.battle); } },
+#|    copy: el => { const t = el.dataset.t; (navigator.clipboard ? navigator.clipboard.writeText(t) : Promise.reject()).catch(() => { const a = document.createElement('textarea'); a.value = t; document.body.appendChild(a); a.select(); try { document.execCommand('copy'); } catch (e) {} a.remove(); }); R.toast(Lg('Скопійовано ✅', 'Скопировано ✅'), 'success'); hap('light'); },
+#|    flip: () => { const c = $('#pc'); if (c) { c.classList.toggle('flip'); hap('light'); } },
+#|  };
+#|  document.addEventListener('click', e => { const el = e.target.closest('[data-pt]'); if (!el || !H[el.dataset.pt]) return; e.preventDefault(); H[el.dataset.pt](el); });
+#|
+#|  // ───────────── нова віртуальна картка ─────────────
+#|  const grp = n => String(n || '').replace(/\D/g, '').replace(/(.{4})/g, '$1 ').trim();
+#|  function cardHTML(w) {
+#|    return `<div class="pc-scene" id="pcScene"><div class="pc t-${esc(w.theme)} ${w.frozen ? 'frozen' : ''}" id="pc" data-pt="flip">
+#|      <div class="pc-face front"><div class="pc-bg"></div><div class="pc-orb a"></div><div class="pc-orb b"></div><div class="pc-holo"></div><div class="pc-glare"></div>
+#|        <div class="pc-top"><b>RKIFY <em>PAY</em></b><span class="pc-vip">${esc(w.vip.icon)} ${esc(w.vip.name)}</span>
+#|          <svg class="pc-nfc" viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M8 6a8 8 0 0 1 0 12M12 4a12 12 0 0 1 0 16M16 2a16 16 0 0 1 0 20"/></svg></div>
+#|        <div class="pc-chip"><i></i><i></i><i></i><i></i></div>
+#|        <div class="pc-num">${grp(w.card).split(' ').map(g => `<span>${g}</span>`).join('')}</div>
+#|        <div class="pc-bot"><div><small>${Lg('ВЛАСНИК', 'ВЛАДЕЛЕЦ')}</small><b>${esc(w.holder || 'PLAYER')}</b></div><div><small>VALID</small><b>${esc(w.exp)}</b></div><div class="pc-logo"><i></i><i></i></div></div>
+#|        ${w.frozen ? `<div class="pc-ice">❄️ ${Lg('ЗАМОРОЖЕНО', 'ЗАМОРОЖЕНО')}</div>` : ''}</div>
+#|      <div class="pc-face back"><div class="pc-bg"></div><div class="pc-strip"></div><div class="pc-sign"><span>${Lg('Підпис', 'Подпись')}</span><b>${esc(w.cvv)}</b></div>
+#|        <p>${Lg('Віртуальна картка діє лише в цьому боті: оплата замовлень, маркет петів, перекази. Це не банківська картка.', 'Виртуальная карта действует только в этом боте: оплата заказов, маркет петов, переводы. Это не банковская карта.')}</p></div></div></div>
+#|      <div class="pc-actions"><button data-pt="copy" data-t="${esc(String(w.card))}">📋 ${Lg('Номер картки', 'Номер карты')}</button><button data-pt="flip">🔄 ${Lg('Перевернути', 'Перевернуть')}</button></div>
+#|      <div class="pc-stats"><div class="in"><span>⬇️ ${Lg('Надходження за 30 дн', 'Поступления за 30 дн')}</span><b>+${mny(w.month_in)}</b></div><div class="out"><span>⬆️ ${Lg('Витрати за 30 дн', 'Расходы за 30 дн')}</span><b>−${mny(w.month_out)}</b></div></div>`;
+#|  }
+#|  function tilt() {
+#|    const sc = $('#pcScene'), c = $('#pc'); if (!sc || !c || rm()) return;
+#|    let raf = 0;
+#|    const set = (x, y) => { cancelAnimationFrame(raf); raf = requestAnimationFrame(() => { c.style.setProperty('--ry', (x * 16).toFixed(2) + 'deg'); c.style.setProperty('--rx', (-y * 12).toFixed(2) + 'deg'); c.style.setProperty('--mx', ((x + 1) * 50).toFixed(1) + '%'); c.style.setProperty('--my', ((y + 1) * 50).toFixed(1) + '%'); }); };
+#|    sc.addEventListener('pointermove', e => { const r = sc.getBoundingClientRect(); c.classList.add('live'); set(((e.clientX - r.left) / r.width) * 2 - 1, ((e.clientY - r.top) / r.height) * 2 - 1); });
+#|    const rst = () => { c.classList.remove('live'); c.style.setProperty('--rx', '0deg'); c.style.setProperty('--ry', '0deg'); };
+#|    sc.addEventListener('pointerleave', rst); sc.addEventListener('pointerup', () => setTimeout(rst, 600));
+#|    if (window.DeviceOrientationEvent) window.addEventListener('deviceorientation', ev => { if (!document.body.contains(c) || ev.gamma == null) return; c.classList.add('live'); set(Math.max(-1, Math.min(1, ev.gamma / 30)), Math.max(-1, Math.min(1, ((ev.beta || 0) - 45) / 30))); }, { passive: true });
+#|  }
+#|  async function enhanceWallet() {
+#|    const w = await api('/vault/state'); if (!w || !w.ok) return;
+#|    const old = $('.ar-scene'); if (!old) return;
+#|    const box = document.createElement('div'); box.className = 'pc-wrap'; box.innerHTML = cardHTML(w);
+#|    old.replaceWith(box); tilt();
+#|    const big = $('#walBig'); if (big && !rm()) { const to = w.balance, t0 = performance.now(); const step = t => { const k = Math.min(1, (t - t0) / 900), v = to * (1 - Math.pow(1 - k, 3)); big.textContent = `${fmt(v)} ${w.cur}`; if (k < 1 && document.body.contains(big)) requestAnimationFrame(step); }; requestAnimationFrame(step); }
+#|  }
+#|  // попередній перегляд отримувача при переказі
+#|  new MutationObserver(() => {
+#|    const i = $('#trC'); if (!i || i.dataset.pv) return; i.dataset.pv = 1;
+#|    const pv = document.createElement('div'); pv.className = 'pt-muted'; pv.id = 'trPv'; i.after(pv); let tm;
+#|    i.addEventListener('input', () => { clearTimeout(tm); const d = i.value.replace(/\D/g, ''); if (d.length < 16) { pv.textContent = ''; return; } tm = setTimeout(async () => { const r = await api('/card/lookup?card=' + d); pv.innerHTML = r && r.ok ? `✅ ${Lg('Отримувач', 'Получатель')}: <b>${esc(r.to.name)}</b>` : `❌ ${Lg('Картку не знайдено', 'Карта не найдена')}`; }, 300); });
+#|  }).observe(document.body, { childList: true, subtree: true });
+#|
+#|  // ───────────── підключення ─────────────
+#|  P.boot = () => {
+#|    R = window.RK;
+#|    if (R.S.texts) R.S.texts.tab_upg = Lg('Батли', 'Батлы');
+#|    const tu = $('#t_upg'); if (tu) tu.textContent = Lg('Батли', 'Батлы');
+#|    const bt = $('#tabbar [data-tab="upg"]'); if (bt) { bt.classList.remove('hidden'); const s = bt.querySelector('span'); if (s) s.textContent = '⚔️'; }
+#|    const X = window.RKX; X.tabs.upg = battlesTab; X.tabs.inv = invTab;
+#|    window.__marketTab = marketTab;
+#|    const ow = window.__walletTab; if (ow && !ow.__pw) { window.__walletTab = async function () { await ow.apply(this, arguments); await enhanceWallet(); }; window.__walletTab.__pw = 1; }
+#|    load();
+#|    setTimeout(() => { api('/pets/battles?scope=mine&limit=10').then(r => { if (r && r.ok) r.items.forEach(b => { if (b.status === 'done' && Date.now() / 1000 - b.finished > 240) seenAdd(b.id); }); }); }, 800);
+#|    setInterval(watchDone, 9000);
+#|  };
+#|  R = window.RK;
+#|  if (window.RKX) { const oi = window.RKX.init; window.RKX.init = function (rk) { oi.call(this, rk); try { P.boot(); } catch (e) { console.warn('pets boot', e); } }; }
+#|  if (window.__petsResolve) window.__petsResolve();
+#|})();
 #|@@END
